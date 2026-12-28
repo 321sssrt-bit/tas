@@ -1,0 +1,174 @@
+// TAS 0.1.0 Core Language & Supercompiler Tests
+
+enum Shape {
+    Unit,
+    Pair(i64, i64),
+}
+
+pub fn shape_score(s: Shape) -> i64 {
+    match s {
+        .Unit => 7,
+        .Pair(a, b) => a * 10 + b,
+    }
+}
+
+pub fn sum_tail(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    become sum_tail(n - 1, acc + n)
+}
+
+pub fn lcg_tail(n: i64, state: i64) -> i64 {
+    if n <= 0 { return state }
+    let next = (state * 1103515245 + 12345) & 2147483647
+    become lcg_tail(n - 1, next)
+}
+
+pub fn fact_tail(n: i64, acc: i64) -> i64 {
+    if n <= 1 { return acc }
+    become fact_tail(n - 1, acc * n)
+}
+
+pub fn collatz_steps(start: i64) -> i64 {
+    var n = start
+    var steps: i64 = 0
+    while n != 1 {
+        if n % 2 == 0 {
+            n = n / 2
+        } else {
+            n = n * 3 + 1
+        }
+        steps += 1
+    }
+    steps
+}
+
+pub fn qsort(mut a: Vec[i64], lo0: i64, hi0: i64) {
+    var lo: i64 = lo0
+    var hi: i64 = hi0
+    while lo < hi {
+        let mid: i64 = lo + ((hi - lo) >> 1)
+        let pivot: i64 = a[mid]
+        var i: i64 = lo
+        var j: i64 = hi
+        while i <= j {
+            while a[i] < pivot { i += 1 }
+            while a[j] > pivot { j -= 1 }
+            if i <= j {
+                let tmp: i64 = a[i]
+                a[i] = a[j]
+                a[j] = tmp
+                i += 1
+                j -= 1
+            }
+        }
+        if j - lo < hi - i {
+            if lo < j { qsort(mut a, lo, j) }
+            lo = i
+        } else {
+            if i < hi { qsort(mut a, i, hi) }
+            hi = j
+        }
+    }
+}
+
+test "arithmetic, bitwise, hex literals, and precedence" {
+    let a: i64 = 10 + 20 * 3
+    assert_eq(a, 70)
+    assert_eq((0x7fff & 0x00ff), 255)
+    assert_eq((1 << 10) >> 2, 256)
+    assert_eq(-42 + 50, 8)
+    assert !(1 == 2)
+    assert true && !false
+}
+
+test "loops: while, for exclusive, for inclusive" {
+    var s1: i64 = 0
+    for i in 0..10 { s1 += i }
+    assert_eq(s1, 45)
+
+    var s2: i64 = 0
+    for i in 1..=10 { s2 += i }
+    assert_eq(s2, 55)
+
+    var x: i64 = 1
+    var k: i64 = 0
+    while k < 5 {
+        x *= 2
+        k += 1
+    }
+    assert_eq(x, 32)
+}
+
+test "stage1 closed-form sum_tail and general become tail call" {
+    assert_eq(sum_tail(0, 99), 99)
+    assert_eq(sum_tail(100, 0), 5050)
+    assert_eq(sum_tail(50_000_000, 0), 1250000025000000)
+    assert_eq(fact_tail(12, 1), 479001600)
+}
+
+test "stage1 affine modular LCG binary doubling matches iterative" {
+    var st: i64 = 42
+    for _ in 0..25 {
+        st = (st * 1103515245 + 12345) & 2147483647
+    }
+    assert_eq(lcg_tail(25, 42), st)
+    assert_eq(lcg_tail(50_000_000, 42), 1042931114)
+}
+
+test "general enum and pattern matching" {
+    let u = Shape.Unit
+    let p = Shape.Pair(4, 2)
+    assert_eq(shape_score(u), 7)
+    assert_eq(shape_score(p), 42)
+}
+
+test "Vec and Bytes operations + qsort with negative fallback" {
+    var v = Vec.new()
+    v.push(5)
+    v.push(-3)
+    v.push(10)
+    v.push(0)
+    v.push(-100)
+    qsort(mut v, 0, v.len() - 1)
+    assert_eq(v[0], -100)
+    assert_eq(v[1], -3)
+    assert_eq(v[2], 0)
+    assert_eq(v[3], 5)
+    assert_eq(v[4], 10)
+
+    var b = Bytes.zeroed(8)
+    b[3] = 200
+    assert_eq(b[0], 0)
+    assert_eq(b[3], 200)
+    assert_eq(b.len(), 8)
+}
+
+test "deterministic task.race and virtual Clock" {
+    with task.deterministic(seed: 0) {
+        let w1 = task.race(
+            { task.sleep(40.ms); 1 },
+            { task.sleep(10.ms); 2 },
+        )
+        assert_eq(w1, 2)
+        assert_eq(Clock.now(), 10.ms)
+
+        let w2 = task.race(
+            { task.sleep(5.ms); 10 },
+            { task.sleep(25.ms); 20 },
+        )
+        assert_eq(w2, 10)
+        assert_eq(Clock.now(), 15.ms)
+    }
+}
+
+test "collatz small exact check" {
+    assert_eq(collatz_steps(1), 0)
+    assert_eq(collatz_steps(6), 8)
+    assert_eq(collatz_steps(27), 111)
+    var tot: i64 = 0
+    for i in 1..=10 {
+        tot += collatz_steps(i)
+    }
+    // steps(1..10): 0+1+7+2+5+8+16+3+19+6 = 67
+    assert_eq(tot, 67)
+}

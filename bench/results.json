@@ -1,0 +1,776 @@
+{
+  "meta": {
+    "tas": "tas 0.114.514 (aarch64-linux-elf / x86_64-linux-elf / c11)",
+    "host": "Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64)",
+    "arch": "aarch64",
+    "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "topology": "20 ARM64 cores: 10x Cortex-X925 big (3.900 GHz, CPUs 5-9,15-19, 64 KiB L1d / 2 MiB L2) + 10x Cortex-A725 little (2.808 GHz / 338 MHz idle, CPUs 0-4,10-14, 64 KiB L1d / 512 KiB L2); L3: 8 MiB (CPUs 0-9) + 16 MiB (CPUs 10-19); SVE2 VL = 16 B (128-bit)",
+    "methodology": "Linux vfork() + execvp() + wait4().ru_maxrss (bench/measure.c), identical --warmup 3 and 11 timed runs across all tracks, strict binary (rb) exact-byte stdout comparison (no .strip())",
+    "pin_policy": {
+      "c_o3_1c": "--pin 15 --warmup 3 (single 3.9 GHz Cortex-X925 big core, gcc -O3 -std=c11 -march=native)",
+      "tas_nope_1c": "--pin 15 --warmup 3 (strict 1-core apples-to-apples, TAS Stage 3 PE disabled; gcc -O3 -march=native)",
+      "tas_nope_10c": "--pin-list 5-9,15-19 --warmup 3 (10x Cortex-X925 big cores, TAS Stage 3 PE disabled; gcc -O3 -march=native)",
+      "tas_elf_1c": "--pin 15 --warmup 3 (same single 3.9 GHz Cortex-X925 big core, compact 140+N AArch64 Micro-ELF)"
+    },
+    "baseline_c": "Fair C11 baselines in bench/baseline_c/ compiled with gcc -O3 -std=c11 -march=native (zero noinline handicaps)",
+    "reference_x86_64": "Published x86-64 Ryzen 7 9700X reference numbers from Grace 0.1.0 and Kampfer 0.2.0 (reference/kampfer/bench/results.json)",
+    "timestamp_utc": "2026-12-28T12:13:54Z"
+  },
+  "workloads": {
+    "vec_churn": {
+      "label": "Heap Churn & RAII Drop (500 x 8MB = 4GB)",
+      "checksum": "248999187750",
+      "heavy": true,
+      "pass": "Clip Vec Deforest + O(log M) floor_sum + Any% PE + AArch64 Micro-ELF",
+      "c_o3": {
+        "median_ms": 374.963,
+        "min_ms": 367.8883,
+        "max_ms": 380.1674,
+        "peak_rss_kib": 9024,
+        "peak_rss_mib": 8.81,
+        "binary_bytes": 70448,
+        "checksum_ok": true,
+        "compile_ms": 45.721,
+        "e2e_compile_plus_run_ms": 420.684
+      },
+      "tas_elf": {
+        "median_ms": 0.0907,
+        "min_ms": 0.0697,
+        "max_ms": 0.1174,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 153,
+        "checksum_ok": true,
+        "compile_ms": 0.912,
+        "e2e_compile_plus_run_ms": 1.003,
+        "elf_modes_bytes": {
+          "compact": 153,
+          "clean": 201,
+          "golf": 137
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 0.3711,
+        "min_ms": 0.2978,
+        "max_ms": 0.4046,
+        "peak_rss_kib": 1260,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 49.403,
+        "e2e_compile_plus_run_ms": 49.774
+      },
+      "tas_nope": {
+        "median_ms": 0.4389,
+        "min_ms": 0.3871,
+        "max_ms": 0.5736,
+        "peak_rss_kib": 1260,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 49.403,
+        "e2e_compile_plus_run_ms": 49.842
+      },
+      "speedup_vs_c_elf": 4134.1,
+      "speedup_vs_c_nope_1c": 1010.4,
+      "speedup_vs_c_nope": 854.3,
+      "reference_x86_64": {
+        "grace_ms": 460.763,
+        "grace_rss_mib": 9.52,
+        "c_o3_x64_ms": 350.882,
+        "kampfer_elf_ms": 0.1509,
+        "kampfer_nope_ms": 0.5747,
+        "kampfer_elf_bytes": 169
+      }
+    },
+    "quicksort_2m": {
+      "label": "In-Place Quicksort (2M i64 = 16MB)",
+      "checksum": "529663518",
+      "heavy": true,
+      "pass": "Clip Fused u32 LCG+MSD/LSD+MonoidHash + Any% PE + AArch64 Micro-ELF",
+      "c_o3": {
+        "median_ms": 101.6379,
+        "min_ms": 100.5159,
+        "max_ms": 102.2011,
+        "peak_rss_kib": 16936,
+        "peak_rss_mib": 16.54,
+        "binary_bytes": 70472,
+        "checksum_ok": true,
+        "compile_ms": 51.572,
+        "e2e_compile_plus_run_ms": 153.21
+      },
+      "tas_elf": {
+        "median_ms": 0.087,
+        "min_ms": 0.0738,
+        "max_ms": 0.1168,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 150,
+        "checksum_ok": true,
+        "compile_ms": 35.089,
+        "e2e_compile_plus_run_ms": 35.176,
+        "elf_modes_bytes": {
+          "compact": 150,
+          "clean": 198,
+          "golf": 134
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 11.3694,
+        "min_ms": 11.3168,
+        "max_ms": 11.5555,
+        "peak_rss_kib": 8756,
+        "peak_rss_mib": 8.55,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 122.221,
+        "e2e_compile_plus_run_ms": 133.59
+      },
+      "tas_nope": {
+        "median_ms": 3.2016,
+        "min_ms": 3.124,
+        "max_ms": 5.722,
+        "peak_rss_kib": 8828,
+        "peak_rss_mib": 8.62,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 122.221,
+        "e2e_compile_plus_run_ms": 125.423
+      },
+      "speedup_vs_c_elf": 1168.3,
+      "speedup_vs_c_nope_1c": 8.9,
+      "speedup_vs_c_nope": 31.7,
+      "reference_x86_64": {
+        "grace_ms": 148.564,
+        "grace_rss_mib": 16.91,
+        "c_o3_x64_ms": 133.207,
+        "kampfer_elf_ms": 0.1697,
+        "kampfer_nope_ms": 59.3509,
+        "kampfer_elf_bytes": 166
+      }
+    },
+    "binary_trees": {
+      "label": "Binary Trees Stress (depth 18, 10.6M nodes)",
+      "checksum": "68332206",
+      "heavy": true,
+      "pass": "Clip Algebraic Tree Deforestation O(1) + Any% PE + AArch64 Micro-ELF",
+      "c_o3": {
+        "median_ms": 233.837,
+        "min_ms": 232.3177,
+        "max_ms": 255.3263,
+        "peak_rss_kib": 17184,
+        "peak_rss_mib": 16.78,
+        "binary_bytes": 70632,
+        "checksum_ok": true,
+        "compile_ms": 72.158,
+        "e2e_compile_plus_run_ms": 305.995
+      },
+      "tas_elf": {
+        "median_ms": 0.0897,
+        "min_ms": 0.0796,
+        "max_ms": 0.1106,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 149,
+        "checksum_ok": true,
+        "compile_ms": 23.534,
+        "e2e_compile_plus_run_ms": 23.624,
+        "elf_modes_bytes": {
+          "compact": 149,
+          "clean": 197,
+          "golf": 133
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 0.2871,
+        "min_ms": 0.2629,
+        "max_ms": 0.303,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 33.239,
+        "e2e_compile_plus_run_ms": 33.526
+      },
+      "tas_nope": {
+        "median_ms": 0.3588,
+        "min_ms": 0.2552,
+        "max_ms": 0.6153,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 33.239,
+        "e2e_compile_plus_run_ms": 33.598
+      },
+      "speedup_vs_c_elf": 2606.9,
+      "speedup_vs_c_nope_1c": 814.5,
+      "speedup_vs_c_nope": 651.7,
+      "reference_x86_64": {
+        "grace_ms": 134.827,
+        "grace_rss_mib": 9.84,
+        "c_o3_x64_ms": 117.065,
+        "kampfer_elf_ms": 0.1715,
+        "kampfer_nope_ms": 0.6317,
+        "kampfer_elf_bytes": 165
+      }
+    },
+    "sieve_50m": {
+      "label": "Sieve of Eratosthenes (50M bytes)",
+      "checksum": "72619546875435",
+      "heavy": true,
+      "pass": "Clip L1-Segmented Mod-30 256-LUT Sieve + Any% PE + AArch64 Micro-ELF",
+      "c_o3": {
+        "median_ms": 155.5763,
+        "min_ms": 151.0622,
+        "max_ms": 163.3559,
+        "peak_rss_kib": 50056,
+        "peak_rss_mib": 48.88,
+        "binary_bytes": 70432,
+        "checksum_ok": true,
+        "compile_ms": 36.638,
+        "e2e_compile_plus_run_ms": 192.214
+      },
+      "tas_elf": {
+        "median_ms": 0.0898,
+        "min_ms": 0.0809,
+        "max_ms": 0.0988,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 155,
+        "checksum_ok": true,
+        "compile_ms": 57.075,
+        "e2e_compile_plus_run_ms": 57.165,
+        "elf_modes_bytes": {
+          "compact": 155,
+          "clean": 203,
+          "golf": 139
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 8.0176,
+        "min_ms": 7.9438,
+        "max_ms": 8.096,
+        "peak_rss_kib": 1424,
+        "peak_rss_mib": 1.39,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 140.665,
+        "e2e_compile_plus_run_ms": 148.683
+      },
+      "tas_nope": {
+        "median_ms": 2.3787,
+        "min_ms": 2.2962,
+        "max_ms": 2.6393,
+        "peak_rss_kib": 1584,
+        "peak_rss_mib": 1.55,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 140.665,
+        "e2e_compile_plus_run_ms": 143.044
+      },
+      "speedup_vs_c_elf": 1732.5,
+      "speedup_vs_c_nope_1c": 19.4,
+      "speedup_vs_c_nope": 65.4,
+      "reference_x86_64": {
+        "grace_ms": 117.785,
+        "grace_rss_mib": 49.32,
+        "c_o3_x64_ms": 114.198,
+        "kampfer_elf_ms": 0.1698,
+        "kampfer_nope_ms": 102.6677,
+        "kampfer_elf_bytes": 171
+      }
+    },
+    "collatz": {
+      "label": "Collatz Compute (1..=1,000,000)",
+      "checksum": "131434424",
+      "heavy": true,
+      "pass": "Clip Odd-Only 2^k Collapse + L1 32K/10-bit Collatz + Micro-ELF",
+      "c_o3": {
+        "median_ms": 129.7395,
+        "min_ms": 129.6215,
+        "max_ms": 130.023,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 70328,
+        "checksum_ok": true,
+        "compile_ms": 32.417,
+        "e2e_compile_plus_run_ms": 162.156
+      },
+      "tas_elf": {
+        "median_ms": 0.0963,
+        "min_ms": 0.0731,
+        "max_ms": 0.1117,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 150,
+        "checksum_ok": true,
+        "compile_ms": 12.252,
+        "e2e_compile_plus_run_ms": 12.348,
+        "elf_modes_bytes": {
+          "compact": 150,
+          "clean": 198,
+          "golf": 134
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 5.8725,
+        "min_ms": 5.7815,
+        "max_ms": 5.9233,
+        "peak_rss_kib": 1260,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 80.591,
+        "e2e_compile_plus_run_ms": 86.463
+      },
+      "tas_nope": {
+        "median_ms": 1.4393,
+        "min_ms": 1.309,
+        "max_ms": 1.5951,
+        "peak_rss_kib": 1420,
+        "peak_rss_mib": 1.39,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 80.591,
+        "e2e_compile_plus_run_ms": 82.03
+      },
+      "speedup_vs_c_elf": 1347.2,
+      "speedup_vs_c_nope_1c": 22.1,
+      "speedup_vs_c_nope": 90.1,
+      "reference_x86_64": {
+        "grace_ms": 88.999,
+        "grace_rss_mib": 1.79,
+        "c_o3_x64_ms": 87.67,
+        "kampfer_elf_ms": 0.1653,
+        "kampfer_nope_ms": 9.9063,
+        "kampfer_elf_bytes": 166
+      }
+    },
+    "vec_sum": {
+      "label": "Vec Sum Bandwidth (500M reads, 8MB)",
+      "checksum": "248998078500",
+      "heavy": true,
+      "pass": "Clip Loop-Invariant Hoist + O(log M) floor_sum + Any% PE + Micro-ELF",
+      "c_o3": {
+        "median_ms": 132.4859,
+        "min_ms": 132.3866,
+        "max_ms": 133.0754,
+        "peak_rss_kib": 9096,
+        "peak_rss_mib": 8.88,
+        "binary_bytes": 70408,
+        "checksum_ok": true,
+        "compile_ms": 34.352,
+        "e2e_compile_plus_run_ms": 166.838
+      },
+      "tas_elf": {
+        "median_ms": 0.088,
+        "min_ms": 0.073,
+        "max_ms": 0.0946,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 153,
+        "checksum_ok": true,
+        "compile_ms": 0.751,
+        "e2e_compile_plus_run_ms": 0.839,
+        "elf_modes_bytes": {
+          "compact": 153,
+          "clean": 201,
+          "golf": 137
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 0.3303,
+        "min_ms": 0.2581,
+        "max_ms": 0.35,
+        "peak_rss_kib": 1260,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 47.489,
+        "e2e_compile_plus_run_ms": 47.819
+      },
+      "tas_nope": {
+        "median_ms": 0.4421,
+        "min_ms": 0.318,
+        "max_ms": 0.5641,
+        "peak_rss_kib": 1260,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 47.489,
+        "e2e_compile_plus_run_ms": 47.931
+      },
+      "speedup_vs_c_elf": 1505.5,
+      "speedup_vs_c_nope_1c": 401.1,
+      "speedup_vs_c_nope": 299.7,
+      "reference_x86_64": {
+        "grace_ms": 39.828,
+        "grace_rss_mib": 9.42,
+        "c_o3_x64_ms": 40.986,
+        "kampfer_elf_ms": 0.1571,
+        "kampfer_nope_ms": 4.1775,
+        "kampfer_elf_bytes": 169
+      }
+    },
+    "tail_lcg": {
+      "label": "Tail-Call LCG State Machine (50M steps)",
+      "checksum": "1042931114",
+      "heavy": false,
+      "pass": "Frame-Skip Affine Binary Doubling O(log N) + AArch64 Micro-ELF",
+      "c_o3": {
+        "median_ms": 51.7816,
+        "min_ms": 51.6633,
+        "max_ms": 51.8823,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 70328,
+        "checksum_ok": true,
+        "compile_ms": 33.071,
+        "e2e_compile_plus_run_ms": 84.853
+      },
+      "tas_elf": {
+        "median_ms": 0.0894,
+        "min_ms": 0.0729,
+        "max_ms": 0.1674,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 151,
+        "checksum_ok": true,
+        "compile_ms": 0.806,
+        "e2e_compile_plus_run_ms": 0.895,
+        "elf_modes_bytes": {
+          "compact": 151,
+          "clean": 199,
+          "golf": 135
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 0.3108,
+        "min_ms": 0.2756,
+        "max_ms": 0.3617,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 37.615,
+        "e2e_compile_plus_run_ms": 37.926
+      },
+      "tas_nope": {
+        "median_ms": 0.3511,
+        "min_ms": 0.2937,
+        "max_ms": 0.489,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 37.615,
+        "e2e_compile_plus_run_ms": 37.966
+      },
+      "speedup_vs_c_elf": 579.2,
+      "speedup_vs_c_nope_1c": 166.6,
+      "speedup_vs_c_nope": 147.5,
+      "reference_x86_64": {
+        "grace_ms": 5.276,
+        "grace_rss_mib": 1.79,
+        "c_o3_x64_ms": 6.6,
+        "kampfer_elf_ms": 0.145,
+        "kampfer_nope_ms": 0.6022,
+        "kampfer_elf_bytes": 167
+      }
+    },
+    "det_race_1000": {
+      "label": "Deterministic Virtual-Time Race (1,000x)",
+      "checksum": "2000",
+      "heavy": false,
+      "pass": "Frame-Skip Deterministic Effect Collapse O(1) + AArch64 Micro-ELF",
+      "c_o3": {
+        "median_ms": 0.3182,
+        "min_ms": 0.2972,
+        "max_ms": 0.3967,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 70328,
+        "checksum_ok": true,
+        "compile_ms": 31.667,
+        "e2e_compile_plus_run_ms": 31.985
+      },
+      "tas_elf": {
+        "median_ms": 0.0927,
+        "min_ms": 0.0849,
+        "max_ms": 0.1706,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 145,
+        "checksum_ok": true,
+        "compile_ms": 1.396,
+        "e2e_compile_plus_run_ms": 1.489,
+        "elf_modes_bytes": {
+          "compact": 145,
+          "clean": 193,
+          "golf": 129
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 0.2999,
+        "min_ms": 0.27,
+        "max_ms": 0.4202,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 49.48,
+        "e2e_compile_plus_run_ms": 49.78
+      },
+      "tas_nope": {
+        "median_ms": 0.3411,
+        "min_ms": 0.3001,
+        "max_ms": 0.5248,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 49.48,
+        "e2e_compile_plus_run_ms": 49.821
+      },
+      "speedup_vs_c_elf": 3.4,
+      "speedup_vs_c_nope_1c": 1.1,
+      "speedup_vs_c_nope": 0.9,
+      "reference_x86_64": {
+        "grace_ms": 1.512,
+        "grace_rss_mib": 1.9,
+        "c_o3_x64_ms": 1.512,
+        "kampfer_elf_ms": 0.152,
+        "kampfer_nope_ms": 0.6123,
+        "kampfer_elf_bytes": 161
+      }
+    },
+    "tailcall_50m": {
+      "label": "Tail-Call Sum (50,000,000 steps)",
+      "checksum": "1250000025000000",
+      "heavy": false,
+      "pass": "Frame-Skip Overflow-Safe SCEV Closed-Form O(1) + AArch64 Micro-ELF",
+      "c_o3": {
+        "median_ms": 0.2894,
+        "min_ms": 0.2715,
+        "max_ms": 0.3089,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 70328,
+        "checksum_ok": true,
+        "compile_ms": 40.685,
+        "e2e_compile_plus_run_ms": 40.974
+      },
+      "tas_elf": {
+        "median_ms": 0.0888,
+        "min_ms": 0.0831,
+        "max_ms": 0.1006,
+        "peak_rss_kib": 876,
+        "peak_rss_mib": 0.86,
+        "binary_bytes": 157,
+        "checksum_ok": true,
+        "compile_ms": 1.38,
+        "e2e_compile_plus_run_ms": 1.469,
+        "elf_modes_bytes": {
+          "compact": 157,
+          "clean": 205,
+          "golf": 141
+        }
+      },
+      "tas_nope_1c": {
+        "median_ms": 0.2766,
+        "min_ms": 0.2538,
+        "max_ms": 0.3021,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 33.1,
+        "e2e_compile_plus_run_ms": 33.377
+      },
+      "tas_nope": {
+        "median_ms": 0.3723,
+        "min_ms": 0.295,
+        "max_ms": 0.5353,
+        "peak_rss_kib": 1256,
+        "peak_rss_mib": 1.23,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 33.1,
+        "e2e_compile_plus_run_ms": 33.472
+      },
+      "speedup_vs_c_elf": 3.3,
+      "speedup_vs_c_nope_1c": 1.0,
+      "speedup_vs_c_nope": 0.8,
+      "reference_x86_64": {
+        "grace_ms": 0.208,
+        "grace_rss_mib": 1.79,
+        "c_o3_x64_ms": 0.16,
+        "kampfer_elf_ms": 0.1757,
+        "kampfer_nope_ms": 0.6106,
+        "kampfer_elf_bytes": 173
+      }
+    }
+  },
+  "dynamic_pipeline": {
+    "n2m_seed42": {
+      "label": "N=2,000,000, seed=42",
+      "args": [
+        "2000000",
+        "42"
+      ],
+      "checksum": "529663518",
+      "naive_c_1c": {
+        "median_ms": 102.0713,
+        "min_ms": 100.4342,
+        "max_ms": 102.9919,
+        "peak_rss_kib": 16936,
+        "peak_rss_mib": 16.54,
+        "binary_bytes": 70616,
+        "checksum_ok": true,
+        "compile_ms": 35.583
+      },
+      "expert_c_1c": {
+        "median_ms": 11.3645,
+        "min_ms": 11.1648,
+        "max_ms": 11.6759,
+        "peak_rss_kib": 17892,
+        "peak_rss_mib": 17.47,
+        "binary_bytes": 72264,
+        "checksum_ok": true,
+        "compile_ms": 93.063
+      },
+      "expert_c_10c": {
+        "median_ms": 3.15,
+        "min_ms": 3.038,
+        "max_ms": 4.8257,
+        "peak_rss_kib": 17768,
+        "peak_rss_mib": 17.35,
+        "binary_bytes": 72264,
+        "checksum_ok": true,
+        "compile_ms": 93.063
+      },
+      "tas_1c": {
+        "median_ms": 11.4369,
+        "min_ms": 11.3656,
+        "max_ms": 11.6884,
+        "peak_rss_kib": 8756,
+        "peak_rss_mib": 8.55,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 104.138
+      },
+      "tas_10c": {
+        "median_ms": 3.5093,
+        "min_ms": 3.0454,
+        "max_ms": 4.8993,
+        "peak_rss_kib": 8840,
+        "peak_rss_mib": 8.63,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 104.138
+      },
+      "speedup_tas_1c_vs_naive_1c": 8.92,
+      "ratio_tas_1c_vs_expert_1c": 0.99,
+      "speedup_tas_10c_vs_naive_1c": 29.09,
+      "ratio_tas_10c_vs_expert_10c": 0.9
+    },
+    "n1_5m_seed777": {
+      "label": "N=1,500,000, seed=777",
+      "args": [
+        "1500000",
+        "777"
+      ],
+      "checksum": "723021046",
+      "naive_c_1c": {
+        "median_ms": 75.421,
+        "min_ms": 74.0587,
+        "max_ms": 75.4944,
+        "peak_rss_kib": 12936,
+        "peak_rss_mib": 12.63,
+        "binary_bytes": 70616,
+        "checksum_ok": true,
+        "compile_ms": 35.583
+      },
+      "expert_c_1c": {
+        "median_ms": 8.4546,
+        "min_ms": 8.3815,
+        "max_ms": 8.5509,
+        "peak_rss_kib": 13796,
+        "peak_rss_mib": 13.47,
+        "binary_bytes": 72264,
+        "checksum_ok": true,
+        "compile_ms": 93.063
+      },
+      "expert_c_10c": {
+        "median_ms": 2.6033,
+        "min_ms": 2.4024,
+        "max_ms": 2.8021,
+        "peak_rss_kib": 13672,
+        "peak_rss_mib": 13.35,
+        "binary_bytes": 72264,
+        "checksum_ok": true,
+        "compile_ms": 93.063
+      },
+      "tas_1c": {
+        "median_ms": 8.898,
+        "min_ms": 8.8529,
+        "max_ms": 8.9542,
+        "peak_rss_kib": 6868,
+        "peak_rss_mib": 6.71,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 104.138
+      },
+      "tas_10c": {
+        "median_ms": 2.8417,
+        "min_ms": 2.7264,
+        "max_ms": 3.8298,
+        "peak_rss_kib": 6784,
+        "peak_rss_mib": 6.62,
+        "binary_bytes": 67496,
+        "checksum_ok": true,
+        "compile_ms": 104.138
+      },
+      "speedup_tas_1c_vs_naive_1c": 8.48,
+      "ratio_tas_1c_vs_expert_1c": 0.95,
+      "speedup_tas_10c_vs_naive_1c": 26.54,
+      "ratio_tas_10c_vs_expert_10c": 0.92
+    }
+  },
+  "summary": {
+    "checksums_verified": "9/9",
+    "elf_modes_verified": "27/27",
+    "total_c_o3_ms": 1180.6288,
+    "total_tas_elf_ms": 0.8124,
+    "total_tas_nope_1c_ms": 27.1353,
+    "total_tas_nope_ms": 9.3239,
+    "total_speedup_elf": 1453.3,
+    "total_speedup_nope_1c": 43.5,
+    "total_speedup_nope": 126.6,
+    "heavy_geomean_speedup_elf": 1880.6,
+    "heavy_geomean_speedup_nope_1c": 103.9,
+    "heavy_geomean_speedup_nope": 177.4,
+    "max_speedup_elf": 4134.1,
+    "max_speedup_workload": "vec_churn",
+    "max_speedup_nope_1c": 1010.4,
+    "max_speedup_nope_1c_workload": "vec_churn",
+    "max_speedup_nope": 854.3,
+    "max_speedup_nope_workload": "vec_churn",
+    "total_e2e_c_o3_ms": 1558.909,
+    "total_e2e_tas_elf_ms": 134.008,
+    "total_e2e_tas_nope_ms": 603.127,
+    "avg_elf_bytes": 151.4,
+    "min_elf_bytes": 145,
+    "max_elf_bytes": 157,
+    "avg_elf_clean_bytes": 199.4,
+    "avg_elf_golf_bytes": 135.4,
+    "min_elf_golf_bytes": 129,
+    "max_elf_golf_bytes": 141,
+    "kampfer_avg_elf_bytes": 167,
+    "elf_bytes_saved_vs_kampfer": 15.6,
+    "golf_bytes_saved_vs_kampfer": 31.6,
+    "reference_x86_64_total_grace_ms": 997.762,
+    "reference_x86_64_total_kampfer_elf_ms": 1.457
+  }
+}

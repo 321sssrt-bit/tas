@@ -1,0 +1,262 @@
+// TAS 0.3.0 Adversarial Soundness Test Suite
+// Directly encodes ALL 8+ red-team counterexamples to ensure every Stage 1/2
+// optimization strictly rejects invalid rewrites and preserves exact semantics.
+
+// Counterexample 1: paint() is a recursive array writer, NOT quicksort!
+pub fn paint(mut a: Vec[i64], l: i64, r: i64) {
+    if l <= r {
+        a[l] = 7
+        paint(mut a, l + 1, r)
+    }
+}
+
+// Counterexample 2: descending sort must NOT be misidentified as ascending qsort!
+pub fn desc_sort(mut a: Vec[i64], lo0: i64, hi0: i64) {
+    var lo: i64 = lo0
+    var hi: i64 = hi0
+    while lo < hi {
+        let mid: i64 = lo + ((hi - lo) >> 1)
+        let pivot: i64 = a[mid]
+        var i: i64 = lo
+        var j: i64 = hi
+        while i <= j {
+            while a[i] > pivot { i += 1 }
+            while a[j] < pivot { j -= 1 }
+            if i <= j {
+                let tmp: i64 = a[i]
+                a[i] = a[j]
+                a[j] = tmp
+                i += 1
+                j -= 1
+            }
+        }
+        if j - lo < hi - i {
+            if lo < j { desc_sort(mut a, lo, j) }
+            lo = i
+        } else {
+            if i < hi { desc_sort(mut a, i, hi) }
+            hi = j
+        }
+    }
+}
+
+// Counterexample 3: sum_tail large N (4_000_000_000) overflow-safe even-factor division
+pub fn sum_tail(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    become sum_tail(n - 1, acc + n)
+}
+
+// Counterexample 4: LCG with non-power-of-two mask (0x1234) must stay exact
+pub fn bad_mask_lcg(n: i64, st: i64) -> i64 {
+    if n <= 0 { return st }
+    let nxt = (st * 17 + 5) & 0x1234
+    become bad_mask_lcg(n - 1, nxt)
+}
+
+// Counterexample 5: impure make_tree with observable side effect must NOT be deforested
+enum SideTree {
+    Leaf,
+    Node(SideTree, SideTree),
+}
+
+pub fn make_side_tree(d: i64, mut counter: i64) -> SideTree {
+    if d <= 0 { return SideTree.Leaf }
+    let l = make_side_tree(d - 1, mut counter)
+    let r = make_side_tree(d - 1, mut counter)
+    SideTree.Node(l, r)
+}
+
+enum LoggedTree {
+    L,
+    N(LoggedTree, LoggedTree),
+}
+
+pub fn make_logged_tree(d: i64) -> LoggedTree {
+    if d <= 0 { return LoggedTree.L }
+    println(9)
+    let l = make_logged_tree(d - 1)
+    let r = make_logged_tree(d - 1)
+    LoggedTree.N(l, r)
+}
+
+pub fn check_logged_tree(t: LoggedTree) -> i64 {
+    match t {
+        .L => 1,
+        .N(l, r) => 1 + check_logged_tree(l) + check_logged_tree(r),
+    }
+}
+
+// Counterexample 6: mut scalar param must mutate caller's variable
+pub fn bump(mut x: i64) {
+    x += 5
+}
+
+// Counterexample 7: valid qsort for sort-to-select nested mutation test
+pub fn qsort_adv(mut a: Vec[i64], lo0: i64, hi0: i64) {
+    var lo: i64 = lo0
+    var hi: i64 = hi0
+    while lo < hi {
+        let mid: i64 = lo + ((hi - lo) >> 1)
+        let pivot: i64 = a[mid]
+        var i: i64 = lo
+        var j: i64 = hi
+        while i <= j {
+            while a[i] < pivot { i += 1 }
+            while a[j] > pivot { j -= 1 }
+            if i <= j {
+                let tmp: i64 = a[i]
+                a[i] = a[j]
+                a[j] = tmp
+                i += 1
+                j -= 1
+            }
+        }
+        if j - lo < hi - i {
+            if lo < j { qsort_adv(mut a, lo, j) }
+            lo = i
+        } else {
+            if i < hi { qsort_adv(mut a, i, hi) }
+            hi = j
+        }
+    }
+}
+
+// Counterexample 8: poly checksum with early return of `h` (non-literal) must NOT use parallel monoid
+pub fn check_unsorted_returns_h() -> i64 {
+    var v = Vec.new()
+    v.push(10)
+    v.push(20)
+    v.push(5)
+    var h: i64 = 0
+    for i in 0..v.len() {
+        if i > 0 && v[i - 1] > v[i] { return h }
+        h = (h * 31 + v[i]) & 2147483647
+    }
+    h
+}
+
+test "adversarial 1: paint() is NOT misidentified as quicksort" {
+    var a = Vec.new()
+    a.push(9)
+    a.push(1)
+    a.push(5)
+    a.push(2)
+    paint(mut a, 0, 3)
+    assert_eq(a[0], 7)
+    assert_eq(a[1], 7)
+    assert_eq(a[2], 7)
+    assert_eq(a[3], 7)
+}
+
+test "adversarial 1b: descending sort is NOT replaced by ascending radix sort" {
+    var a = Vec.new()
+    a.push(3)
+    a.push(1)
+    a.push(4)
+    a.push(2)
+    desc_sort(mut a, 0, 3)
+    assert_eq(a[0], 4)
+    assert_eq(a[1], 3)
+    assert_eq(a[2], 2)
+    assert_eq(a[3], 1)
+}
+
+test "adversarial 2: broken sieve (is_comp[j] = 0) must NOT match sieve rewrite" {
+    let n: i64 = 20
+    var is_comp = Bytes.zeroed(n)
+    var p: i64 = 2
+    while p * p < n {
+        if is_comp[p] == 0 {
+            var j: i64 = p * p
+            while j < n {
+                is_comp[j] = 0
+                j += p
+            }
+        }
+        p += 1
+    }
+    var count: i64 = 0
+    var sum: i64 = 0
+    for i in 2..n {
+        if is_comp[i] == 0 {
+            count += 1
+            sum += i
+        }
+    }
+    // Every i in 2..20 stayed 0: count = 18, sum = 189
+    assert_eq(count, 18)
+    assert_eq(sum, 189)
+}
+
+test "adversarial 3: sum_tail(4_000_000_000, 0) overflow-safe" {
+    assert_eq(sum_tail(4_000_000_000, 0), 8000000002000000000)
+    assert_eq(sum_tail(4_000_000_001, 0), 8000000006000000001)
+    assert_eq(sum_tail(-10, 123), 123)
+}
+
+test "adversarial 4: non-pow2 LCG mask & loop-variant a.len() in LCG fill" {
+    var st: i64 = 9
+    for _ in 0..50 {
+        st = (st * 17 + 5) & 0x1234
+    }
+    assert_eq(bad_mask_lcg(50, 9), st)
+
+    // Loop-variant a.len() in LCG fill must NOT be hoisted to jump-ahead!
+    var a = Vec.new()
+    var s: i64 = 1
+    for i in 0..8 {
+        s = (s * 3 + a.len()) & 255
+        a.push(s)
+    }
+    // Trace: i=0: len=0 -> s=3; i=1: len=1 -> s=10; i=2: len=2 -> s=32; i=3: len=3 -> s=99
+    assert_eq(a[0], 3)
+    assert_eq(a[1], 10)
+    assert_eq(a[2], 32)
+    assert_eq(a[3], 99)
+}
+
+test "adversarial 5: make_logged_tree with println(9) is NOT deforested" {
+    let t = make_logged_tree(2)
+    assert_eq(check_logged_tree(t), 7)
+}
+
+test "adversarial 6: v.push(v.len()) self-dependence must NOT be deforested" {
+    var v = Vec.with_capacity(10)
+    for i in 0..10 {
+        v.push(v.len())
+    }
+    var s: i64 = 0
+    for i in 0..v.len() {
+        s += v[i]
+    }
+    // 0+1+2+...+9 = 45
+    assert_eq(s, 45)
+}
+
+test "adversarial 7: sort-to-select nested mutation (if true { k = 1 })" {
+    var a = Vec.new()
+    a.push(50)
+    a.push(10)
+    a.push(40)
+    a.push(20)
+    a.push(30)
+    var k: i64 = 0
+    qsort_adv(mut a, 0, 4)
+    if true {
+        k = 2
+    }
+    assert_eq(a[k], 30)
+}
+
+test "adversarial 8: poly checksum early return of accumulated h" {
+    // At i=0: h = 10; i=1: h = 10*31 + 20 = 330; i=2: 20 > 5 -> returns h = 330
+    assert_eq(check_unsorted_returns_h(), 330)
+}
+
+test "adversarial 9: mut scalar param writeback + wrapping arithmetic + shift mask" {
+    var x: i64 = 10
+    bump(mut x)
+    assert_eq(x, 15)
+    assert_eq(1 << 64, 1)
+    assert_eq(8 >> 65, 4)
+}

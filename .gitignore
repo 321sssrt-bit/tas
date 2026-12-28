@@ -1,0 +1,15 @@
+# Build artifacts
+build/
+bench/bin/
+*.o
+*.a
+*.so
+*.out
+
+# Reference repos (cloned locally, not committed)
+reference/
+
+# Temporary executables & scratch outputs
+tmp/
+*.tmp
+a.out

@@ -1,0 +1,41 @@
+CC      ?= gcc
+CFLAGS  ?= -std=c11 -O3 -Wall -Wextra -Werror
+BUILD   := build
+BIN     := $(BUILD)/tas
+
+SRCS := src/ast.c \
+        src/lexer.c \
+        src/parser.c \
+        src/supercompiler.c \
+        src/elf_arm64.c \
+        src/elf_x64.c \
+        src/codegen_c.c \
+        src/main.c
+
+OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
+HDRS := src/tas.h src/backend.h
+
+.PHONY: all test bench clean
+
+all: $(BIN)
+
+$(BUILD):
+	@mkdir -p $(BUILD)
+
+$(BUILD)/%.o: src/%.c $(HDRS) | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BIN): $(OBJS)
+	$(CC) $(CFLAGS) $(OBJS) -o $@
+
+test: $(BIN)
+	@./$(BIN) test tests/core_tests.tas
+	@./$(BIN) test tests/perturbed_tests.tas
+	@./$(BIN) test tests/adversarial_tests.tas
+	@bash tests/run_diff_tests.sh ./$(BIN)
+
+bench: $(BIN)
+	@bash bench/run_bench.sh
+
+clean:
+	rm -rf $(BUILD) bench/bin
