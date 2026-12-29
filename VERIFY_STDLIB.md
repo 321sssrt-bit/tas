@@ -77,3 +77,31 @@ All four contenders compiled and measured in the same 15-round ABBA interleaved 
 - **Embedded `STDLIB_DATA` & Same-Host ARM64 Parity**: Verified **13 / 13** `summary` fields, **18 / 18** `same_host_arm64.summary` fields, and **182 / 182** workload/same-host fields (Local C11, TAS `--glitchless` auto-Clang 18 + SVE2, Grace 0.2.12 best-of-`o3`/`native`, Kampfer 0.5.0 7/8 + `base64` `BUILD_FAIL`, and published x86-64 refs) in `docs/index.html` match `bench/results_stdlib.json` identically → **PASS**.
 - **Existing `RESULTS_DATA` Integrity**: Verified all **33 / 33** existing summary fields in `docs/index.html` remain intact against `bench/results.json` → **PASS**.
 - **`README.md` Parity**: Verified all locked Phase 3.5 numbers (`357.974 ms`, `124.111 ms`, `1,113.556 ms`, `3.11×`, `1.37×`, `3.62×`, `7.11×`, `4.71×`, `40.80×`, `5.508 ms`, `233.863 ms`, `689.555 ms`, `1.98×`, `2.09×`) and fairness footnotes match `bench/results_stdlib.json` → **PASS**.
+
+---
+
+## Same-Host 5-Way Addendum: Official Blood 0.0.26 (Linux ARM64)
+
+Measured on the exact same pinned Cortex-X925 core (`--pin 15`, 3 warmup + 15 ABBA interleaved rounds, strict raw-byte stdout parity) with the official Linux ARM64 release **`blood 0.0.26 (#be87d287)`** (`--release`, plus `@overflow(wrap)` on `churn` and all 7 core workloads):
+
+### 8-Workload Glitchless Stdlib Arena (5-Way Single-Session ABBA, `bench/results_stdlib.json`)
+
+| Workload | Local C11 `-O3` (ms) | Blood 0.0.26 (ms) | Grace 0.2.12 (ms) | Kampfer 0.5.0 (ms) | **TAS `--glitchless` (ms)** | TAS vs Blood | TAS vs Grace |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `crc32c` | 225.168 | 59.785 | 5.823 | 48.553 | **5.442** | **10.98×** | **1.07×** |
+| `base64` | 69.232 | 41.352 | 10.503 | *BUILD_FAIL* | **9.825** | **4.21×** | **1.07×** |
+| `sort` | 102.251 | 26.816 | 14.325 | 29.652 | **12.050** | **2.23×** | **1.19×** |
+| `mapint` | 37.384 | 34.894 | 30.562 | 32.931 | **16.318** | **2.14×** | **1.87×** |
+| `heap` | 77.085 | 81.380 | 38.633 | 53.373 | **33.390** | **2.44×** | **1.16×** |
+| `sha256` | 360.478 | 65.471 | 37.762 | 65.238 | **37.782** | **1.73×** | `1.00×` (tie) |
+| `json` | 9.970 | 14.479 | 8.688 | 7.013 | **8.898** | **1.63×** | `0.98×` |
+| `churn` | 367.794 | 429.298 *(wrap 341.3)* | 858.104 | 404.965 | **202.946** | **2.12×** *(1.68× wrap)* | **4.23×** |
+| **7 Stdlib Kernels** | 881.568 | 324.177 | 146.296 | — | **123.705** | **2.62×** | **1.18×** |
+| **All 8 Total** | **1,249.363** | **753.475** | **1,004.400** | **641.726** *(7/8)* | **326.651** | **2.31×** (`2.74×` GM, **8/8**) | **3.07×** (`1.37×` GM) |
+
+### 7-Workload Core Arena vs Blood 0.0.26 (11-Round ABBA on CPU 15, Raw-Byte Exact)
+
+- **Blood 0.0.26 default**: `1,470.48 ms` (`@overflow(wrap)`: `1,208.68 ms`)
+- **TAS `--no-pe` 1-core**: **`28.17 ms`** — **`52.2×`** vs Blood default (`42.9×` vs wrap; peak `1,354.2×` on `vec_churn`)
+- **TAS `--no-pe` 10-core**: **`9.22 ms`** — **`159.5×`** vs Blood default (`131.1×` vs wrap; peak `983.0×` on `binary_trees`)
+- **TAS Micro-ELF 1-core (`151 B`)**: **`0.810 ms`** — **`1,815.0×`** vs Blood default (`1,491.8×` vs wrap; peak **`3,976.6×`** on `vec_churn`, `3,771.2×` on `binary_trees`)

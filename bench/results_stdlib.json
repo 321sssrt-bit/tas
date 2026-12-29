@@ -15,7 +15,7 @@
       "blood_0_0_25": "AMD Ryzen 7 9700X (x86-64, published reference/grace_stdlib)",
       "kampfer_0_3_1": "Intel Xeon Platinum 8481C (x86-64, published reference/kampfer)"
     },
-    "timestamp_utc": "2026-12-29T08:29:35Z"
+    "timestamp_utc": "2026-12-29T09:01:59Z"
   },
   "workloads": {
     "crc32c": {
@@ -23,26 +23,26 @@
       "kernel": "ARMv8 8-way x 512B __crc32cd + pmull folding (0 LUT)",
       "checksum": "2380675165",
       "c_o3": {
-        "median_ms": 224.7062,
-        "min_ms": 223.4058,
-        "max_ms": 232.973,
+        "median_ms": 225.1679,
+        "min_ms": 223.966,
+        "max_ms": 229.0385,
         "peak_rss_kib": 98856,
         "peak_rss_mib": 96.54,
         "binary_bytes": 70488,
         "checksum_ok": true,
-        "compile_ms": 47.941
+        "compile_ms": 33.396
       },
       "tas_glitchless": {
-        "median_ms": 5.5078,
-        "min_ms": 5.2404,
-        "max_ms": 6.3563,
+        "median_ms": 5.4425,
+        "min_ms": 5.2708,
+        "max_ms": 8.5054,
         "peak_rss_kib": 98384,
         "peak_rss_mib": 96.08,
         "binary_bytes": 67672,
         "checksum_ok": true,
-        "compile_ms": 131.348
+        "compile_ms": 116.091
       },
-      "speedup_vs_c_o3": 40.8,
+      "speedup_vs_c_o3": 41.37,
       "rss_ratio_tas_over_c": 1.0,
       "reference_x86_64": {
         "grace_ms": 12.584,
@@ -58,26 +58,26 @@
       "kernel": "ARM64 NEON vld3q/vst4q 1-reg TBL + vld4q/vst3q strict RFC 4648",
       "checksum": "33595392",
       "c_o3": {
-        "median_ms": 69.8412,
-        "min_ms": 68.9399,
-        "max_ms": 70.8339,
+        "median_ms": 69.2317,
+        "min_ms": 65.3858,
+        "max_ms": 69.8946,
         "peak_rss_kib": 77180,
         "peak_rss_mib": 75.37,
         "binary_bytes": 70560,
         "checksum_ok": true,
-        "compile_ms": 62.214
+        "compile_ms": 49.913
       },
       "tas_glitchless": {
-        "median_ms": 9.9256,
-        "min_ms": 8.8923,
-        "max_ms": 10.0367,
-        "peak_rss_kib": 77188,
-        "peak_rss_mib": 75.38,
+        "median_ms": 9.8249,
+        "min_ms": 8.8265,
+        "max_ms": 9.9916,
+        "peak_rss_kib": 77216,
+        "peak_rss_mib": 75.41,
         "binary_bytes": 67680,
         "checksum_ok": true,
-        "compile_ms": 149.23
+        "compile_ms": 145.181
       },
-      "speedup_vs_c_o3": 7.04,
+      "speedup_vs_c_o3": 7.05,
       "rss_ratio_tas_over_c": 1.0,
       "reference_x86_64": {
         "grace_ms": 9.429,
@@ -93,26 +93,26 @@
       "kernel": "IPS4o L1-buffered 7+12+12 MSD+LSD radix (signed i64)",
       "checksum": "529663518",
       "c_o3": {
-        "median_ms": 101.5634,
-        "min_ms": 100.4384,
-        "max_ms": 102.0951,
+        "median_ms": 102.2515,
+        "min_ms": 102.0582,
+        "max_ms": 128.4781,
         "peak_rss_kib": 16936,
         "peak_rss_mib": 16.54,
         "binary_bytes": 70464,
         "checksum_ok": true,
-        "compile_ms": 49.28
+        "compile_ms": 40.084
       },
       "tas_glitchless": {
-        "median_ms": 11.8601,
-        "min_ms": 11.6172,
-        "max_ms": 29.6526,
-        "peak_rss_kib": 17900,
+        "median_ms": 12.0501,
+        "min_ms": 11.9216,
+        "max_ms": 19.8964,
+        "peak_rss_kib": 17904,
         "peak_rss_mib": 17.48,
         "binary_bytes": 67720,
         "checksum_ok": true,
-        "compile_ms": 121.084
+        "compile_ms": 129.372
       },
-      "speedup_vs_c_o3": 8.56,
+      "speedup_vs_c_o3": 8.49,
       "rss_ratio_tas_over_c": 1.06,
       "reference_x86_64": {
         "grace_ms": 11.673,
@@ -128,26 +128,26 @@
       "kernel": "ARM64 NEON 16-byte SwissTable (17 B/slot, fastrange)",
       "checksum": "1500006000000",
       "c_o3": {
-        "median_ms": 38.6217,
-        "min_ms": 36.2262,
-        "max_ms": 39.6738,
+        "median_ms": 37.3841,
+        "min_ms": 34.8296,
+        "max_ms": 41.307,
         "peak_rss_kib": 36136,
         "peak_rss_mib": 35.29,
         "binary_bytes": 70448,
         "checksum_ok": true,
-        "compile_ms": 42.15
+        "compile_ms": 47.03
       },
       "tas_glitchless": {
-        "median_ms": 17.1008,
-        "min_ms": 15.948,
-        "max_ms": 21.8614,
-        "peak_rss_kib": 21828,
+        "median_ms": 16.3183,
+        "min_ms": 16.0901,
+        "max_ms": 22.129,
+        "peak_rss_kib": 21832,
         "peak_rss_mib": 21.32,
         "binary_bytes": 67688,
         "checksum_ok": true,
-        "compile_ms": 123.308
+        "compile_ms": 133.246
       },
-      "speedup_vs_c_o3": 2.26,
+      "speedup_vs_c_o3": 2.29,
       "rss_ratio_tas_over_c": 0.6,
       "reference_x86_64": {
         "grace_ms": 13.546,
@@ -163,26 +163,26 @@
       "kernel": "64B-aligned 4-ary branchless csel Floyd max-heap",
       "checksum": "1701327552",
       "c_o3": {
-        "median_ms": 76.9979,
-        "min_ms": 75.9756,
-        "max_ms": 77.3405,
+        "median_ms": 77.085,
+        "min_ms": 76.1029,
+        "max_ms": 79.703,
         "peak_rss_kib": 9096,
         "peak_rss_mib": 8.88,
         "binary_bytes": 70448,
         "checksum_ok": true,
-        "compile_ms": 38.091
+        "compile_ms": 39.039
       },
       "tas_glitchless": {
-        "median_ms": 33.2327,
-        "min_ms": 32.974,
-        "max_ms": 33.8607,
-        "peak_rss_kib": 8984,
+        "median_ms": 33.39,
+        "min_ms": 33.1833,
+        "max_ms": 34.3237,
+        "peak_rss_kib": 8980,
         "peak_rss_mib": 8.77,
         "binary_bytes": 67680,
         "checksum_ok": true,
-        "compile_ms": 73.749
+        "compile_ms": 83.267
       },
-      "speedup_vs_c_o3": 2.32,
+      "speedup_vs_c_o3": 2.31,
       "rss_ratio_tas_over_c": 0.99,
       "reference_x86_64": {
         "grace_ms": 44.095,
@@ -198,26 +198,26 @@
       "kernel": "ARMv8 Crypto vsha256hq_u32 hardware SHA-256",
       "checksum": "c46af5afefd58e2679edfeb6c3823706b8796e6494d8c9c76d3d8dfdde43fc11",
       "c_o3": {
-        "median_ms": 360.5371,
-        "min_ms": 355.3516,
-        "max_ms": 362.4699,
-        "peak_rss_kib": 66304,
+        "median_ms": 360.4785,
+        "min_ms": 355.213,
+        "max_ms": 362.0157,
+        "peak_rss_kib": 66300,
         "peak_rss_mib": 64.75,
         "binary_bytes": 70648,
         "checksum_ok": true,
-        "compile_ms": 43.239
+        "compile_ms": 61.835
       },
       "tas_glitchless": {
-        "median_ms": 37.7073,
-        "min_ms": 37.4911,
-        "max_ms": 38.0554,
-        "peak_rss_kib": 66236,
-        "peak_rss_mib": 64.68,
+        "median_ms": 37.782,
+        "min_ms": 37.5778,
+        "max_ms": 82.8709,
+        "peak_rss_kib": 66264,
+        "peak_rss_mib": 64.71,
         "binary_bytes": 67688,
         "checksum_ok": true,
-        "compile_ms": 149.488
+        "compile_ms": 160.568
       },
-      "speedup_vs_c_o3": 9.56,
+      "speedup_vs_c_o3": 9.54,
       "rss_ratio_tas_over_c": 1.0,
       "reference_x86_64": {
         "grace_ms": 27.749,
@@ -233,26 +233,26 @@
       "kernel": "Iterative NEON RFC 8259 + UTF-8/surrogate validator",
       "checksum": "100000",
       "c_o3": {
-        "median_ms": 9.7248,
-        "min_ms": 8.7229,
-        "max_ms": 10.1311,
+        "median_ms": 9.9704,
+        "min_ms": 8.5853,
+        "max_ms": 10.1846,
         "peak_rss_kib": 8940,
         "peak_rss_mib": 8.73,
         "binary_bytes": 70944,
         "checksum_ok": true,
-        "compile_ms": 74.508
+        "compile_ms": 80.311
       },
       "tas_glitchless": {
-        "median_ms": 8.7769,
-        "min_ms": 8.5306,
-        "max_ms": 9.9146,
-        "peak_rss_kib": 8552,
+        "median_ms": 8.8977,
+        "min_ms": 8.4345,
+        "max_ms": 9.8862,
+        "peak_rss_kib": 8548,
         "peak_rss_mib": 8.35,
         "binary_bytes": 67728,
         "checksum_ok": true,
-        "compile_ms": 180.781
+        "compile_ms": 195.495
       },
-      "speedup_vs_c_o3": 1.11,
+      "speedup_vs_c_o3": 1.12,
       "rss_ratio_tas_over_c": 0.96,
       "reference_x86_64": {
         "grace_ms": 5.558,
@@ -268,26 +268,26 @@
       "kernel": "Honest Glitchless Vec churn (1-slot recycler, --glitchless zero deforestation)",
       "checksum": "248999187750",
       "c_o3": {
-        "median_ms": 412.6343,
-        "min_ms": 362.6083,
-        "max_ms": 551.8445,
-        "peak_rss_kib": 9020,
+        "median_ms": 367.7938,
+        "min_ms": 359.5569,
+        "max_ms": 375.7325,
+        "peak_rss_kib": 9024,
         "peak_rss_mib": 8.81,
         "binary_bytes": 70448,
         "checksum_ok": true,
-        "compile_ms": 40.035
+        "compile_ms": 37.595
       },
       "tas_glitchless": {
-        "median_ms": 233.863,
-        "min_ms": 202.4306,
-        "max_ms": 292.2773,
-        "peak_rss_kib": 9536,
-        "peak_rss_mib": 9.31,
+        "median_ms": 202.9456,
+        "min_ms": 199.2109,
+        "max_ms": 213.1493,
+        "peak_rss_kib": 9540,
+        "peak_rss_mib": 9.32,
         "binary_bytes": 67688,
         "checksum_ok": true,
-        "compile_ms": 90.384
+        "compile_ms": 87.949
       },
-      "speedup_vs_c_o3": 1.76,
+      "speedup_vs_c_o3": 1.81,
       "rss_ratio_tas_over_c": 1.06,
       "reference_x86_64": {
         "grace_ms": 259.078,
@@ -301,14 +301,14 @@
   },
   "summary": {
     "checksums_verified": "8/8",
-    "total_c_o3_ms": 1294.627,
-    "total_tas_ms": 357.974,
-    "total_speedup_vs_c_o3": 3.62,
-    "geomean_speedup_vs_c_o3": 4.71,
-    "non_churn_c_o3_ms": 881.992,
-    "non_churn_tas_ms": 124.111,
-    "non_churn_speedup_vs_c_o3": 7.11,
-    "max_speedup_vs_c_o3": 40.8,
+    "total_c_o3_ms": 1249.363,
+    "total_tas_ms": 326.651,
+    "total_speedup_vs_c_o3": 3.82,
+    "geomean_speedup_vs_c_o3": 4.74,
+    "non_churn_c_o3_ms": 881.569,
+    "non_churn_tas_ms": 123.706,
+    "non_churn_speedup_vs_c_o3": 7.13,
+    "max_speedup_vs_c_o3": 41.37,
     "max_speedup_workload": "crc32c",
     "ref_x86_64_grace_total_ms": 383.712,
     "ref_x86_64_blood_total_ms": 533.94,
@@ -319,13 +319,15 @@
       "pin_cpu": 15,
       "warmup_rounds": 3,
       "abba_rounds": 15,
+      "blood_version": "blood 0.0.26 (#be87d287, store vintage #33f2e756)",
       "grace_version": "grace 0.2.12 (self-hosted, llvm, wasm32, dbm-verifier, algebraic-effects)",
       "kampfer_version": "kampfer 0.5.0 (zero-C multi-module LLVM IR: generics, dependent types, x86-64/arm64/wasm32)",
       "fairness_notes": [
         "All contenders run interleaved in ABBA order on the exact same Cortex-X925 core (--pin 15) with strict raw-byte stdout verification.",
+        "Blood 0.0.26 (official Linux ARM64 release) is compiled with --release (and churn also measured with @overflow(wrap)).",
         "Grace is built in BOTH --release (-O3) and --release --cpu=native, and the faster of the two per workload is used as Grace's score.",
-        "sha256 hits Cortex-X925's single-chain ARMv8 sha256h hardware latency floor (~1.78 GB/s); sub-1% differences are hardware-floor ties.",
-        "json: TAS validates full RFC 8259 + RFC 3629 UTF-8 + surrogate pairs with a sparse root index (8.3 MiB RSS), whereas Grace builds a full structural tape (~19.5 MiB RSS).",
+        "sha256 hits Cortex-X925's single-chain ARMv8 sha256h hardware latency floor (~1.78 GB/s); sub-1% differences vs Grace are hardware-floor ties.",
+        "json: TAS validates full RFC 8259 + RFC 3629 UTF-8 + surrogate pairs with a sparse root index (8.3 MiB RSS), whereas Blood & Grace build full parsed trees/tapes (~20-21 MiB RSS).",
         "churn: both TAS and Grace use a 1-slot Vec recycler; Grace reloads Vec metadata from stack on every push due to external grace_vec_grow(&v), whereas TAS hoists capacity checks into registers in counted loops.",
         "Kampfer 0.5.0 (--target aarch64): 7/8 workloads build & pass exact raw stdout; base64.kf fails upstream compilation with undefined @kf_rt_bytes_drop."
       ]
@@ -334,125 +336,147 @@
       "crc32c": {
         "checksum": "2380675165",
         "c_o3": {
-          "median_ms": 224.7062,
-          "min_ms": 223.4058,
-          "max_ms": 232.973,
+          "median_ms": 225.1679,
+          "min_ms": 223.966,
+          "max_ms": 229.0385,
           "peak_rss_kib": 98856,
           "peak_rss_mib": 96.54,
           "binary_bytes": 70488,
           "checksum_ok": true,
-          "compile_ms": 47.941
+          "compile_ms": 33.396
         },
         "tas_glitchless": {
-          "median_ms": 5.5078,
-          "min_ms": 5.2404,
-          "max_ms": 6.3563,
+          "median_ms": 5.4425,
+          "min_ms": 5.2708,
+          "max_ms": 8.5054,
           "peak_rss_kib": 98384,
           "peak_rss_mib": 96.08,
           "binary_bytes": 67672,
           "checksum_ok": true,
-          "compile_ms": 131.348
+          "compile_ms": 116.091
         },
-        "speedup_tas_vs_c_o3": 40.8,
+        "speedup_tas_vs_c_o3": 41.37,
+        "blood": {
+          "median_ms": 59.785,
+          "min_ms": 51.5126,
+          "max_ms": 63.0944,
+          "peak_rss_kib": 98724,
+          "peak_rss_mib": 96.41,
+          "binary_bytes": 198776,
+          "checksum_ok": true,
+          "compile_ms": 170.798
+        },
+        "speedup_tas_vs_blood": 10.98,
         "grace_o3": {
-          "median_ms": 5.7042,
-          "min_ms": 5.3847,
-          "max_ms": 8.8948,
+          "median_ms": 5.8231,
+          "min_ms": 5.3858,
+          "max_ms": 9.0346,
+          "peak_rss_kib": 98392,
+          "peak_rss_mib": 96.09,
+          "binary_bytes": 73264,
+          "checksum_ok": true,
+          "compile_ms": 2.823
+        },
+        "grace_native": {
+          "median_ms": 6.2941,
+          "min_ms": 5.3682,
+          "max_ms": 9.2858,
           "peak_rss_kib": 98400,
           "peak_rss_mib": 96.09,
           "binary_bytes": 73264,
           "checksum_ok": true,
-          "compile_ms": 2.668
+          "compile_ms": 2.574
         },
-        "grace_native": {
-          "median_ms": 5.5949,
-          "min_ms": 5.311,
-          "max_ms": 6.5046,
-          "peak_rss_kib": 98336,
-          "peak_rss_mib": 96.03,
-          "binary_bytes": 73264,
-          "checksum_ok": true,
-          "compile_ms": 2.036
-        },
-        "grace_best_mode": "native",
+        "grace_best_mode": "o3",
         "grace_best": {
-          "median_ms": 5.5949,
-          "min_ms": 5.311,
-          "max_ms": 6.5046,
-          "peak_rss_kib": 98336,
-          "peak_rss_mib": 96.03,
+          "median_ms": 5.8231,
+          "min_ms": 5.3858,
+          "max_ms": 9.0346,
+          "peak_rss_kib": 98392,
+          "peak_rss_mib": 96.09,
           "binary_bytes": 73264,
           "checksum_ok": true,
-          "compile_ms": 2.036
+          "compile_ms": 2.823
         },
-        "speedup_tas_vs_grace_best": 1.02,
+        "speedup_tas_vs_grace_best": 1.07,
         "kampfer": {
-          "median_ms": 48.709,
-          "min_ms": 46.7572,
-          "max_ms": 52.9724,
+          "median_ms": 48.5535,
+          "min_ms": 44.295,
+          "max_ms": 52.0927,
           "peak_rss_kib": 98876,
           "peak_rss_mib": 96.56,
           "binary_bytes": 78960,
           "checksum_ok": true,
-          "compile_ms": 167.234
+          "compile_ms": 175.037
         },
-        "speedup_tas_vs_kampfer": 8.84
+        "speedup_tas_vs_kampfer": 8.92
       },
       "base64": {
         "checksum": "33595392",
         "c_o3": {
-          "median_ms": 69.8412,
-          "min_ms": 68.9399,
-          "max_ms": 70.8339,
+          "median_ms": 69.2317,
+          "min_ms": 65.3858,
+          "max_ms": 69.8946,
           "peak_rss_kib": 77180,
           "peak_rss_mib": 75.37,
           "binary_bytes": 70560,
           "checksum_ok": true,
-          "compile_ms": 62.214
+          "compile_ms": 49.913
         },
         "tas_glitchless": {
-          "median_ms": 9.9256,
-          "min_ms": 8.8923,
-          "max_ms": 10.0367,
-          "peak_rss_kib": 77188,
-          "peak_rss_mib": 75.38,
+          "median_ms": 9.8249,
+          "min_ms": 8.8265,
+          "max_ms": 9.9916,
+          "peak_rss_kib": 77216,
+          "peak_rss_mib": 75.41,
           "binary_bytes": 67680,
           "checksum_ok": true,
-          "compile_ms": 149.23
+          "compile_ms": 145.181
         },
-        "speedup_tas_vs_c_o3": 7.04,
+        "speedup_tas_vs_c_o3": 7.05,
+        "blood": {
+          "median_ms": 41.3516,
+          "min_ms": 40.3513,
+          "max_ms": 41.9163,
+          "peak_rss_kib": 77600,
+          "peak_rss_mib": 75.78,
+          "binary_bytes": 198776,
+          "checksum_ok": true,
+          "compile_ms": 189.267
+        },
+        "speedup_tas_vs_blood": 4.21,
         "grace_o3": {
-          "median_ms": 10.7681,
-          "min_ms": 9.7069,
-          "max_ms": 10.9104,
-          "peak_rss_kib": 77168,
+          "median_ms": 10.6775,
+          "min_ms": 9.554,
+          "max_ms": 10.8729,
+          "peak_rss_kib": 77172,
           "peak_rss_mib": 75.36,
           "binary_bytes": 73416,
           "checksum_ok": true,
-          "compile_ms": 2.416
+          "compile_ms": 2.952
         },
         "grace_native": {
-          "median_ms": 10.7768,
-          "min_ms": 9.7438,
-          "max_ms": 10.9524,
-          "peak_rss_kib": 77204,
-          "peak_rss_mib": 75.39,
+          "median_ms": 10.5028,
+          "min_ms": 9.6476,
+          "max_ms": 10.8344,
+          "peak_rss_kib": 77224,
+          "peak_rss_mib": 75.41,
           "binary_bytes": 73416,
           "checksum_ok": true,
-          "compile_ms": 2.795
+          "compile_ms": 2.19
         },
-        "grace_best_mode": "o3",
+        "grace_best_mode": "native",
         "grace_best": {
-          "median_ms": 10.7681,
-          "min_ms": 9.7069,
-          "max_ms": 10.9104,
-          "peak_rss_kib": 77168,
-          "peak_rss_mib": 75.36,
+          "median_ms": 10.5028,
+          "min_ms": 9.6476,
+          "max_ms": 10.8344,
+          "peak_rss_kib": 77224,
+          "peak_rss_mib": 75.41,
           "binary_bytes": 73416,
           "checksum_ok": true,
-          "compile_ms": 2.416
+          "compile_ms": 2.19
         },
-        "speedup_tas_vs_grace_best": 1.08,
+        "speedup_tas_vs_grace_best": 1.07,
         "kampfer": {
           "status": "BUILD_FAIL: 1 error generated."
         }
@@ -460,426 +484,509 @@
       "sort": {
         "checksum": "529663518",
         "c_o3": {
-          "median_ms": 101.5634,
-          "min_ms": 100.4384,
-          "max_ms": 102.0951,
+          "median_ms": 102.2515,
+          "min_ms": 102.0582,
+          "max_ms": 128.4781,
           "peak_rss_kib": 16936,
           "peak_rss_mib": 16.54,
           "binary_bytes": 70464,
           "checksum_ok": true,
-          "compile_ms": 49.28
+          "compile_ms": 40.084
         },
         "tas_glitchless": {
-          "median_ms": 11.8601,
-          "min_ms": 11.6172,
-          "max_ms": 29.6526,
-          "peak_rss_kib": 17900,
+          "median_ms": 12.0501,
+          "min_ms": 11.9216,
+          "max_ms": 19.8964,
+          "peak_rss_kib": 17904,
           "peak_rss_mib": 17.48,
           "binary_bytes": 67720,
           "checksum_ok": true,
-          "compile_ms": 121.084
+          "compile_ms": 129.372
         },
-        "speedup_tas_vs_c_o3": 8.56,
+        "speedup_tas_vs_c_o3": 8.49,
+        "blood": {
+          "median_ms": 26.8164,
+          "min_ms": 25.4901,
+          "max_ms": 27.5804,
+          "peak_rss_kib": 17008,
+          "peak_rss_mib": 16.61,
+          "binary_bytes": 198776,
+          "checksum_ok": true,
+          "compile_ms": 195.914
+        },
+        "speedup_tas_vs_blood": 2.23,
         "grace_o3": {
-          "median_ms": 14.0312,
-          "min_ms": 13.8213,
-          "max_ms": 14.9199,
+          "median_ms": 14.3476,
+          "min_ms": 14.0871,
+          "max_ms": 15.2523,
           "peak_rss_kib": 17188,
           "peak_rss_mib": 16.79,
           "binary_bytes": 73432,
           "checksum_ok": true,
-          "compile_ms": 2.516
+          "compile_ms": 2.856
         },
         "grace_native": {
-          "median_ms": 14.5013,
-          "min_ms": 13.8457,
-          "max_ms": 15.3906,
-          "peak_rss_kib": 17184,
-          "peak_rss_mib": 16.78,
+          "median_ms": 14.3248,
+          "min_ms": 14.1497,
+          "max_ms": 15.6477,
+          "peak_rss_kib": 17152,
+          "peak_rss_mib": 16.75,
           "binary_bytes": 73432,
           "checksum_ok": true,
-          "compile_ms": 2.346
+          "compile_ms": 2.237
         },
-        "grace_best_mode": "o3",
+        "grace_best_mode": "native",
         "grace_best": {
-          "median_ms": 14.0312,
-          "min_ms": 13.8213,
-          "max_ms": 14.9199,
-          "peak_rss_kib": 17188,
-          "peak_rss_mib": 16.79,
+          "median_ms": 14.3248,
+          "min_ms": 14.1497,
+          "max_ms": 15.6477,
+          "peak_rss_kib": 17152,
+          "peak_rss_mib": 16.75,
           "binary_bytes": 73432,
           "checksum_ok": true,
-          "compile_ms": 2.516
+          "compile_ms": 2.237
         },
-        "speedup_tas_vs_grace_best": 1.18,
+        "speedup_tas_vs_grace_best": 1.19,
         "kampfer": {
-          "median_ms": 28.4728,
-          "min_ms": 28.1153,
-          "max_ms": 28.8972,
+          "median_ms": 29.6517,
+          "min_ms": 27.0613,
+          "max_ms": 30.1854,
           "peak_rss_kib": 32080,
           "peak_rss_mib": 31.33,
           "binary_bytes": 79096,
           "checksum_ok": true,
-          "compile_ms": 168.368
+          "compile_ms": 162.476
         },
-        "speedup_tas_vs_kampfer": 2.4
+        "speedup_tas_vs_kampfer": 2.46
       },
       "mapint": {
         "checksum": "1500006000000",
         "c_o3": {
-          "median_ms": 38.6217,
-          "min_ms": 36.2262,
-          "max_ms": 39.6738,
+          "median_ms": 37.3841,
+          "min_ms": 34.8296,
+          "max_ms": 41.307,
           "peak_rss_kib": 36136,
           "peak_rss_mib": 35.29,
           "binary_bytes": 70448,
           "checksum_ok": true,
-          "compile_ms": 42.15
+          "compile_ms": 47.03
         },
         "tas_glitchless": {
-          "median_ms": 17.1008,
-          "min_ms": 15.948,
-          "max_ms": 21.8614,
-          "peak_rss_kib": 21828,
+          "median_ms": 16.3183,
+          "min_ms": 16.0901,
+          "max_ms": 22.129,
+          "peak_rss_kib": 21832,
           "peak_rss_mib": 21.32,
           "binary_bytes": 67688,
           "checksum_ok": true,
-          "compile_ms": 123.308
+          "compile_ms": 133.246
         },
-        "speedup_tas_vs_c_o3": 2.26,
+        "speedup_tas_vs_c_o3": 2.29,
+        "blood": {
+          "median_ms": 34.8944,
+          "min_ms": 33.4965,
+          "max_ms": 37.7824,
+          "peak_rss_kib": 31072,
+          "peak_rss_mib": 30.34,
+          "binary_bytes": 198776,
+          "checksum_ok": true,
+          "compile_ms": 168.741
+        },
+        "speedup_tas_vs_blood": 2.14,
         "grace_o3": {
-          "median_ms": 34.9487,
-          "min_ms": 28.8994,
-          "max_ms": 45.4136,
-          "peak_rss_kib": 20300,
-          "peak_rss_mib": 19.82,
+          "median_ms": 30.562,
+          "min_ms": 27.9806,
+          "max_ms": 42.1933,
+          "peak_rss_kib": 20304,
+          "peak_rss_mib": 19.83,
           "binary_bytes": 73016,
           "checksum_ok": true,
-          "compile_ms": 2.434
+          "compile_ms": 2.136
         },
         "grace_native": {
-          "median_ms": 33.9052,
-          "min_ms": 29.4819,
-          "max_ms": 41.4455,
-          "peak_rss_kib": 20260,
-          "peak_rss_mib": 19.79,
+          "median_ms": 32.6972,
+          "min_ms": 29.1088,
+          "max_ms": 42.2008,
+          "peak_rss_kib": 20304,
+          "peak_rss_mib": 19.83,
           "binary_bytes": 73016,
           "checksum_ok": true,
-          "compile_ms": 2.4
+          "compile_ms": 1.765
         },
-        "grace_best_mode": "native",
+        "grace_best_mode": "o3",
         "grace_best": {
-          "median_ms": 33.9052,
-          "min_ms": 29.4819,
-          "max_ms": 41.4455,
-          "peak_rss_kib": 20260,
-          "peak_rss_mib": 19.79,
+          "median_ms": 30.562,
+          "min_ms": 27.9806,
+          "max_ms": 42.1933,
+          "peak_rss_kib": 20304,
+          "peak_rss_mib": 19.83,
           "binary_bytes": 73016,
           "checksum_ok": true,
-          "compile_ms": 2.4
+          "compile_ms": 2.136
         },
-        "speedup_tas_vs_grace_best": 1.98,
+        "speedup_tas_vs_grace_best": 1.87,
         "kampfer": {
-          "median_ms": 32.7861,
-          "min_ms": 30.7375,
-          "max_ms": 34.8516,
+          "median_ms": 32.9308,
+          "min_ms": 31.3758,
+          "max_ms": 34.4972,
           "peak_rss_kib": 36156,
           "peak_rss_mib": 35.31,
           "binary_bytes": 79760,
           "checksum_ok": true,
-          "compile_ms": 161.33
+          "compile_ms": 176.517
         },
-        "speedup_tas_vs_kampfer": 1.92
+        "speedup_tas_vs_kampfer": 2.02
       },
       "heap": {
         "checksum": "1701327552",
         "c_o3": {
-          "median_ms": 76.9979,
-          "min_ms": 75.9756,
-          "max_ms": 77.3405,
+          "median_ms": 77.085,
+          "min_ms": 76.1029,
+          "max_ms": 79.703,
           "peak_rss_kib": 9096,
           "peak_rss_mib": 8.88,
           "binary_bytes": 70448,
           "checksum_ok": true,
-          "compile_ms": 38.091
+          "compile_ms": 39.039
         },
         "tas_glitchless": {
-          "median_ms": 33.2327,
-          "min_ms": 32.974,
-          "max_ms": 33.8607,
-          "peak_rss_kib": 8984,
+          "median_ms": 33.39,
+          "min_ms": 33.1833,
+          "max_ms": 34.3237,
+          "peak_rss_kib": 8980,
           "peak_rss_mib": 8.77,
           "binary_bytes": 67680,
           "checksum_ok": true,
-          "compile_ms": 73.749
+          "compile_ms": 83.267
         },
-        "speedup_tas_vs_c_o3": 2.32,
+        "speedup_tas_vs_c_o3": 2.31,
+        "blood": {
+          "median_ms": 81.38,
+          "min_ms": 80.3607,
+          "max_ms": 83.8083,
+          "peak_rss_kib": 9156,
+          "peak_rss_mib": 8.94,
+          "binary_bytes": 133240,
+          "checksum_ok": true,
+          "compile_ms": 166.653
+        },
+        "speedup_tas_vs_blood": 2.44,
         "grace_o3": {
-          "median_ms": 38.4921,
-          "min_ms": 37.4564,
-          "max_ms": 39.5889,
-          "peak_rss_kib": 8548,
-          "peak_rss_mib": 8.35,
+          "median_ms": 39.0335,
+          "min_ms": 38.1183,
+          "max_ms": 40.4628,
+          "peak_rss_kib": 8536,
+          "peak_rss_mib": 8.34,
           "binary_bytes": 72616,
           "checksum_ok": true,
-          "compile_ms": 2.492
+          "compile_ms": 2.11
         },
         "grace_native": {
-          "median_ms": 38.6112,
-          "min_ms": 37.4598,
-          "max_ms": 39.5585,
-          "peak_rss_kib": 8580,
-          "peak_rss_mib": 8.38,
-          "binary_bytes": 72616,
-          "checksum_ok": true,
-          "compile_ms": 2.071
-        },
-        "grace_best_mode": "o3",
-        "grace_best": {
-          "median_ms": 38.4921,
-          "min_ms": 37.4564,
-          "max_ms": 39.5889,
-          "peak_rss_kib": 8548,
+          "median_ms": 38.6334,
+          "min_ms": 37.8556,
+          "max_ms": 39.1104,
+          "peak_rss_kib": 8552,
           "peak_rss_mib": 8.35,
           "binary_bytes": 72616,
           "checksum_ok": true,
-          "compile_ms": 2.492
+          "compile_ms": 1.997
+        },
+        "grace_best_mode": "native",
+        "grace_best": {
+          "median_ms": 38.6334,
+          "min_ms": 37.8556,
+          "max_ms": 39.1104,
+          "peak_rss_kib": 8552,
+          "peak_rss_mib": 8.35,
+          "binary_bytes": 72616,
+          "checksum_ok": true,
+          "compile_ms": 1.997
         },
         "speedup_tas_vs_grace_best": 1.16,
         "kampfer": {
-          "median_ms": 53.0105,
-          "min_ms": 51.9821,
-          "max_ms": 53.4934,
+          "median_ms": 53.3727,
+          "min_ms": 52.2549,
+          "max_ms": 55.3237,
           "peak_rss_kib": 9116,
           "peak_rss_mib": 8.9,
           "binary_bytes": 79760,
           "checksum_ok": true,
-          "compile_ms": 159.081
+          "compile_ms": 165.511
         },
         "speedup_tas_vs_kampfer": 1.6
       },
       "sha256": {
         "checksum": "c46af5afefd58e2679edfeb6c3823706b8796e6494d8c9c76d3d8dfdde43fc11",
         "c_o3": {
-          "median_ms": 360.5371,
-          "min_ms": 355.3516,
-          "max_ms": 362.4699,
-          "peak_rss_kib": 66304,
+          "median_ms": 360.4785,
+          "min_ms": 355.213,
+          "max_ms": 362.0157,
+          "peak_rss_kib": 66300,
           "peak_rss_mib": 64.75,
           "binary_bytes": 70648,
           "checksum_ok": true,
-          "compile_ms": 43.239
+          "compile_ms": 61.835
         },
         "tas_glitchless": {
-          "median_ms": 37.7073,
-          "min_ms": 37.4911,
-          "max_ms": 38.0554,
-          "peak_rss_kib": 66236,
-          "peak_rss_mib": 64.68,
+          "median_ms": 37.782,
+          "min_ms": 37.5778,
+          "max_ms": 82.8709,
+          "peak_rss_kib": 66264,
+          "peak_rss_mib": 64.71,
           "binary_bytes": 67688,
           "checksum_ok": true,
-          "compile_ms": 149.488
+          "compile_ms": 160.568
         },
-        "speedup_tas_vs_c_o3": 9.56,
+        "speedup_tas_vs_c_o3": 9.54,
+        "blood": {
+          "median_ms": 65.4709,
+          "min_ms": 60.446,
+          "max_ms": 67.6295,
+          "peak_rss_kib": 66724,
+          "peak_rss_mib": 65.16,
+          "binary_bytes": 133240,
+          "checksum_ok": true,
+          "compile_ms": 163.956
+        },
+        "speedup_tas_vs_blood": 1.73,
         "grace_o3": {
-          "median_ms": 37.6786,
-          "min_ms": 37.5774,
-          "max_ms": 37.8637,
-          "peak_rss_kib": 66244,
-          "peak_rss_mib": 64.69,
+          "median_ms": 37.765,
+          "min_ms": 37.5648,
+          "max_ms": 39.2243,
+          "peak_rss_kib": 66248,
+          "peak_rss_mib": 64.7,
           "binary_bytes": 73272,
           "checksum_ok": true,
-          "compile_ms": 2.877
+          "compile_ms": 2.459
         },
         "grace_native": {
-          "median_ms": 37.769,
-          "min_ms": 37.5743,
-          "max_ms": 37.9748,
+          "median_ms": 37.7618,
+          "min_ms": 37.6621,
+          "max_ms": 40.5542,
           "peak_rss_kib": 66244,
           "peak_rss_mib": 64.69,
           "binary_bytes": 73272,
           "checksum_ok": true,
-          "compile_ms": 2.655
+          "compile_ms": 2.025
         },
-        "grace_best_mode": "o3",
+        "grace_best_mode": "native",
         "grace_best": {
-          "median_ms": 37.6786,
-          "min_ms": 37.5774,
-          "max_ms": 37.8637,
+          "median_ms": 37.7618,
+          "min_ms": 37.6621,
+          "max_ms": 40.5542,
           "peak_rss_kib": 66244,
           "peak_rss_mib": 64.69,
           "binary_bytes": 73272,
           "checksum_ok": true,
-          "compile_ms": 2.877
+          "compile_ms": 2.025
         },
         "speedup_tas_vs_grace_best": 1.0,
         "kampfer": {
-          "median_ms": 65.4322,
-          "min_ms": 60.4811,
-          "max_ms": 94.4463,
+          "median_ms": 65.2383,
+          "min_ms": 57.4295,
+          "max_ms": 67.6424,
           "peak_rss_kib": 66684,
           "peak_rss_mib": 65.12,
           "binary_bytes": 78872,
           "checksum_ok": true,
-          "compile_ms": 173.491
+          "compile_ms": 176.13
         },
-        "speedup_tas_vs_kampfer": 1.74
+        "speedup_tas_vs_kampfer": 1.73
       },
       "json": {
         "checksum": "100000",
         "c_o3": {
-          "median_ms": 9.7248,
-          "min_ms": 8.7229,
-          "max_ms": 10.1311,
+          "median_ms": 9.9704,
+          "min_ms": 8.5853,
+          "max_ms": 10.1846,
           "peak_rss_kib": 8940,
           "peak_rss_mib": 8.73,
           "binary_bytes": 70944,
           "checksum_ok": true,
-          "compile_ms": 74.508
+          "compile_ms": 80.311
         },
         "tas_glitchless": {
-          "median_ms": 8.7769,
-          "min_ms": 8.5306,
-          "max_ms": 9.9146,
-          "peak_rss_kib": 8552,
+          "median_ms": 8.8977,
+          "min_ms": 8.4345,
+          "max_ms": 9.8862,
+          "peak_rss_kib": 8548,
           "peak_rss_mib": 8.35,
           "binary_bytes": 67728,
           "checksum_ok": true,
-          "compile_ms": 180.781
+          "compile_ms": 195.495
         },
-        "speedup_tas_vs_c_o3": 1.11,
+        "speedup_tas_vs_c_o3": 1.12,
+        "blood": {
+          "median_ms": 14.4791,
+          "min_ms": 11.9263,
+          "max_ms": 14.7011,
+          "peak_rss_kib": 21632,
+          "peak_rss_mib": 21.12,
+          "binary_bytes": 329920,
+          "checksum_ok": true,
+          "compile_ms": 222.898
+        },
+        "speedup_tas_vs_blood": 1.63,
         "grace_o3": {
-          "median_ms": 8.8255,
-          "min_ms": 8.2887,
-          "max_ms": 9.5832,
-          "peak_rss_kib": 20124,
-          "peak_rss_mib": 19.65,
+          "median_ms": 9.0411,
+          "min_ms": 8.2454,
+          "max_ms": 10.143,
+          "peak_rss_kib": 20236,
+          "peak_rss_mib": 19.76,
           "binary_bytes": 73440,
           "checksum_ok": true,
-          "compile_ms": 2.507
+          "compile_ms": 2.631
         },
         "grace_native": {
-          "median_ms": 8.8125,
-          "min_ms": 8.4855,
-          "max_ms": 10.138,
-          "peak_rss_kib": 20248,
-          "peak_rss_mib": 19.77,
+          "median_ms": 8.6881,
+          "min_ms": 8.4375,
+          "max_ms": 10.2156,
+          "peak_rss_kib": 20380,
+          "peak_rss_mib": 19.9,
           "binary_bytes": 73440,
           "checksum_ok": true,
-          "compile_ms": 2.51
+          "compile_ms": 2.392
         },
         "grace_best_mode": "native",
         "grace_best": {
-          "median_ms": 8.8125,
-          "min_ms": 8.4855,
-          "max_ms": 10.138,
-          "peak_rss_kib": 20248,
-          "peak_rss_mib": 19.77,
+          "median_ms": 8.6881,
+          "min_ms": 8.4375,
+          "max_ms": 10.2156,
+          "peak_rss_kib": 20380,
+          "peak_rss_mib": 19.9,
           "binary_bytes": 73440,
           "checksum_ok": true,
-          "compile_ms": 2.51
+          "compile_ms": 2.392
         },
-        "speedup_tas_vs_grace_best": 1.0,
+        "speedup_tas_vs_grace_best": 0.98,
         "kampfer": {
-          "median_ms": 6.8349,
-          "min_ms": 5.3587,
-          "max_ms": 7.8183,
+          "median_ms": 7.0135,
+          "min_ms": 6.6084,
+          "max_ms": 7.3015,
           "peak_rss_kib": 8960,
           "peak_rss_mib": 8.75,
           "binary_bytes": 79656,
           "checksum_ok": true,
-          "compile_ms": 164.733
+          "compile_ms": 161.423
         },
-        "speedup_tas_vs_kampfer": 0.78
+        "speedup_tas_vs_kampfer": 0.79
       },
       "churn": {
         "checksum": "248999187750",
         "c_o3": {
-          "median_ms": 412.6343,
-          "min_ms": 362.6083,
-          "max_ms": 551.8445,
-          "peak_rss_kib": 9020,
+          "median_ms": 367.7938,
+          "min_ms": 359.5569,
+          "max_ms": 375.7325,
+          "peak_rss_kib": 9024,
           "peak_rss_mib": 8.81,
           "binary_bytes": 70448,
           "checksum_ok": true,
-          "compile_ms": 40.035
+          "compile_ms": 37.595
         },
         "tas_glitchless": {
-          "median_ms": 233.863,
-          "min_ms": 202.4306,
-          "max_ms": 292.2773,
-          "peak_rss_kib": 9536,
-          "peak_rss_mib": 9.31,
+          "median_ms": 202.9456,
+          "min_ms": 199.2109,
+          "max_ms": 213.1493,
+          "peak_rss_kib": 9540,
+          "peak_rss_mib": 9.32,
           "binary_bytes": 67688,
           "checksum_ok": true,
-          "compile_ms": 90.384
+          "compile_ms": 87.949
         },
-        "speedup_tas_vs_c_o3": 1.76,
+        "speedup_tas_vs_c_o3": 1.81,
+        "blood": {
+          "median_ms": 429.298,
+          "min_ms": 420.8229,
+          "max_ms": 454.1757,
+          "peak_rss_kib": 9148,
+          "peak_rss_mib": 8.93,
+          "binary_bytes": 133240,
+          "checksum_ok": true,
+          "compile_ms": 177.19
+        },
+        "speedup_tas_vs_blood": 2.12,
+        "blood_wrap": {
+          "median_ms": 341.2832,
+          "min_ms": 335.4643,
+          "max_ms": 354.5121,
+          "peak_rss_kib": 9156,
+          "peak_rss_mib": 8.94,
+          "binary_bytes": 133240,
+          "checksum_ok": true,
+          "compile_ms": 174.145
+        },
+        "speedup_tas_vs_blood_wrap": 1.68,
         "grace_o3": {
-          "median_ms": 1019.4146,
-          "min_ms": 870.75,
-          "max_ms": 1227.4837,
-          "peak_rss_kib": 9132,
-          "peak_rss_mib": 8.92,
+          "median_ms": 868.4757,
+          "min_ms": 846.5301,
+          "max_ms": 1230.8319,
+          "peak_rss_kib": 9080,
+          "peak_rss_mib": 8.87,
           "binary_bytes": 72544,
           "checksum_ok": true,
-          "compile_ms": 2.846
+          "compile_ms": 2.811
         },
         "grace_native": {
-          "median_ms": 964.2737,
-          "min_ms": 881.8118,
-          "max_ms": 1211.3876,
-          "peak_rss_kib": 9128,
-          "peak_rss_mib": 8.91,
+          "median_ms": 858.1042,
+          "min_ms": 848.5129,
+          "max_ms": 1228.8621,
+          "peak_rss_kib": 9112,
+          "peak_rss_mib": 8.9,
           "binary_bytes": 72544,
           "checksum_ok": true,
-          "compile_ms": 2.439
+          "compile_ms": 3.03
         },
         "grace_best_mode": "native",
         "grace_best": {
-          "median_ms": 964.2737,
-          "min_ms": 881.8118,
-          "max_ms": 1211.3876,
-          "peak_rss_kib": 9128,
-          "peak_rss_mib": 8.91,
+          "median_ms": 858.1042,
+          "min_ms": 848.5129,
+          "max_ms": 1228.8621,
+          "peak_rss_kib": 9112,
+          "peak_rss_mib": 8.9,
           "binary_bytes": 72544,
           "checksum_ok": true,
-          "compile_ms": 2.439
+          "compile_ms": 3.03
         },
-        "speedup_tas_vs_grace_best": 4.12,
+        "speedup_tas_vs_grace_best": 4.23,
         "kampfer": {
-          "median_ms": 454.3092,
-          "min_ms": 406.0261,
-          "max_ms": 544.8829,
+          "median_ms": 404.9652,
+          "min_ms": 396.4079,
+          "max_ms": 412.9248,
           "peak_rss_kib": 9116,
           "peak_rss_mib": 8.9,
           "binary_bytes": 78696,
           "checksum_ok": true,
-          "compile_ms": 178.495
+          "compile_ms": 180.319
         },
-        "speedup_tas_vs_kampfer": 1.94
+        "speedup_tas_vs_kampfer": 2.0
       }
     },
     "summary": {
-      "total_c_o3_ms": 1294.627,
-      "total_tas_ms": 357.974,
-      "non_churn_tas_ms": 124.111,
-      "total_grace_best_ms": 1113.556,
-      "total_grace_native_ms": 1114.245,
-      "total_grace_o3_ms": 1169.863,
-      "non_churn_grace_best_ms": 149.283,
-      "total_speedup_tas_vs_grace_best": 3.11,
-      "non_churn_speedup_tas_vs_grace_best": 1.2,
+      "total_c_o3_ms": 1249.363,
+      "total_tas_ms": 326.651,
+      "non_churn_tas_ms": 123.706,
+      "total_blood_ms": 753.475,
+      "non_churn_blood_ms": 324.177,
+      "total_speedup_tas_vs_blood": 2.31,
+      "non_churn_speedup_tas_vs_blood": 2.62,
+      "geomean_speedup_tas_vs_blood": 2.74,
+      "tas_wins_vs_blood": "8/8",
+      "total_grace_best_ms": 1004.4,
+      "total_grace_native_ms": 1007.006,
+      "total_grace_o3_ms": 1015.726,
+      "non_churn_grace_best_ms": 146.296,
+      "total_speedup_tas_vs_grace_best": 3.07,
+      "non_churn_speedup_tas_vs_grace_best": 1.18,
       "geomean_speedup_tas_vs_grace_best": 1.37,
-      "tas_wins_vs_grace_best": "7/8",
+      "tas_wins_vs_grace_best": "6/8",
       "kampfer_built_workloads": "7/8",
       "kampfer_failed_workloads": [
         "base64"
       ],
-      "total_kampfer_7_ms": 689.555,
-      "total_tas_matching_kampfer_7_ms": 348.049,
-      "total_speedup_tas_vs_kampfer_7": 1.98,
-      "geomean_speedup_tas_vs_kampfer_7": 2.09,
+      "total_kampfer_7_ms": 641.726,
+      "total_tas_matching_kampfer_7_ms": 316.826,
+      "total_speedup_tas_vs_kampfer_7": 2.03,
+      "geomean_speedup_tas_vs_kampfer_7": 2.12,
       "tas_wins_vs_kampfer_7": "6/7"
     }
   }

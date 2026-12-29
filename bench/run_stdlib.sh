@@ -13,6 +13,8 @@ WARMUP_ROUNDS="${TAS_STDLIB_WARMUP:-3}"
 ABBA_ROUNDS="${TAS_STDLIB_RUNS:-15}"
 GRACE_DIR="${TAS_GRACE_DIR:-}"
 KAMPFER_DIR="${TAS_KAMPFER_DIR:-}"
+BLOOD_BIN="${TAS_BLOOD_BIN:-}"
+BLOOD_BENCH_DIR="${TAS_BLOOD_BENCH_DIR:-}"
 
 mkdir -p "$BIN_DIR"
 
@@ -24,7 +26,7 @@ if [[ ! -x "$TAS_BIN" ]]; then
     make -C "$ROOT_DIR"
 fi
 
-python3 - "$ROOT_DIR" "$MEASURE_BIN" "$TAS_BIN" "$BIN_DIR" "$OUT_JSON" "$PIN_SINGLE" "$WARMUP_ROUNDS" "$ABBA_ROUNDS" "$GRACE_DIR" "$KAMPFER_DIR" <<'PYEOF'
+python3 - "$ROOT_DIR" "$MEASURE_BIN" "$TAS_BIN" "$BIN_DIR" "$OUT_JSON" "$PIN_SINGLE" "$WARMUP_ROUNDS" "$ABBA_ROUNDS" "$GRACE_DIR" "$KAMPFER_DIR" "$BLOOD_BIN" "$BLOOD_BENCH_DIR" <<'PYEOF'
 import datetime
 import json
 import math
@@ -49,7 +51,9 @@ from pathlib import Path
     ROUNDS_S,
     GRACE_DIR,
     KAMPFER_DIR,
-) = sys.argv[1:11]
+    BLOOD_BIN,
+    BLOOD_BENCH_DIR,
+) = sys.argv[1:13]
 WARMUP = int(WARMUP_S)
 ROUNDS = int(ROUNDS_S)
 
@@ -262,6 +266,7 @@ uname_str = subprocess.check_output(["uname", "-srm"], text=True).strip()
 
 has_grace = bool(GRACE_DIR and os.path.isfile(os.path.join(GRACE_DIR, "build", "grace")))
 has_kampfer = bool(KAMPFER_DIR and os.path.isfile(os.path.join(KAMPFER_DIR, "build", "kampfer")))
+has_blood = bool(BLOOD_BIN and os.path.isfile(BLOOD_BIN) and BLOOD_BENCH_DIR and os.path.isdir(BLOOD_BENCH_DIR))
 grace_version = (
     subprocess.check_output([os.path.join(GRACE_DIR, "build", "grace"), "--version"], text=True).strip()
     if has_grace else None
@@ -269,6 +274,10 @@ grace_version = (
 kampfer_version = (
     subprocess.check_output([os.path.join(KAMPFER_DIR, "build", "kampfer"), "--version"], text=True).strip()
     if has_kampfer else None
+)
+blood_version = (
+    subprocess.check_output([BLOOD_BIN, "--version"], text=True).strip()
+    if has_blood else None
 )
 
 results = {
@@ -302,19 +311,21 @@ results = {
     "summary": {},
 }
 
-if has_grace or has_kampfer:
+if has_grace or has_kampfer or has_blood:
     results["same_host_arm64"] = {
         "meta": {
             "pin_cpu": int(PIN_SINGLE),
             "warmup_rounds": WARMUP,
             "abba_rounds": ROUNDS,
+            "blood_version": blood_version,
             "grace_version": grace_version,
             "kampfer_version": kampfer_version,
             "fairness_notes": [
                 "All contenders run interleaved in ABBA order on the exact same Cortex-X925 core (--pin 15) with strict raw-byte stdout verification.",
+                "Blood 0.0.26 (official Linux ARM64 release) is compiled with --release (and churn also measured with @overflow(wrap)).",
                 "Grace is built in BOTH --release (-O3) and --release --cpu=native, and the faster of the two per workload is used as Grace's score.",
-                "sha256 hits Cortex-X925's single-chain ARMv8 sha256h hardware latency floor (~1.78 GB/s); sub-1% differences are hardware-floor ties.",
-                "json: TAS validates full RFC 8259 + RFC 3629 UTF-8 + surrogate pairs with a sparse root index (8.3 MiB RSS), whereas Grace builds a full structural tape (~19.5 MiB RSS).",
+                "sha256 hits Cortex-X925's single-chain ARMv8 sha256h hardware latency floor (~1.78 GB/s); sub-1% differences vs Grace are hardware-floor ties.",
+                "json: TAS validates full RFC 8259 + RFC 3629 UTF-8 + surrogate pairs with a sparse root index (8.3 MiB RSS), whereas Blood & Grace build full parsed trees/tapes (~20-21 MiB RSS).",
                 "churn: both TAS and Grace use a 1-slot Vec recycler; Grace reloads Vec metadata from stack on every push due to external grace_vec_grow(&v), whereas TAS hoists capacity checks into registers in counted loops.",
                 "Kampfer 0.5.0 (--target aarch64): 7/8 workloads build & pass exact raw stdout; base64.kf fails upstream compilation with undefined @kf_rt_bytes_drop.",
             ],
@@ -327,12 +338,13 @@ print(
     f"[stdlib] Running TAS Stdlib Arena ({tas_version}) --glitchless 1-core "
     f"(--pin {PIN_SINGLE}, {WARMUP} warmup + {ROUNDS} ABBA rounds)"
 )
-if has_grace or has_kampfer:
-    print(f"[stdlib] Same-host contenders: Grace={grace_version or 'off'} | Kampfer={kampfer_version or 'off'}")
-print(f"{'Workload':<10} {'C -O3 (ms)':>10} {'TAS (ms)':>10} {'Spd/C':>7} {'TAS RSS':>8} {'Grace15':>10} {'TAS/Gr':>7} {'Kmp15':>10} {'Check':>6}")
+if has_grace or has_kampfer or has_blood:
+    print(f"[stdlib] Same-host contenders: Blood={blood_version or 'off'} | Grace={grace_version or 'off'} | Kampfer={kampfer_version or 'off'}")
+print(f"{'Workload':<10} {'C -O3 (ms)':>10} {'TAS (ms)':>10} {'Blood15':>10} {'Grace15':>10} {'Kmp15':>10} {'TAS/Bl':>7} {'TAS/Gr':>7} {'Check':>6}")
 print("-" * 88)
 
 speedups_c = []
+speedups_blood = []
 speedups_grace = []
 speedups_kampfer = []
 max_spd_c, max_wl_c = 0.0, ""
@@ -359,6 +371,22 @@ for w in WORKLOADS:
         "c_o3": (c_bin, w["args"]),
         "tas_glitchless": (tas_bin, w["args"]),
     }
+
+    blood_compile_ms = blood_wrap_compile_ms = None
+    if has_blood:
+        b_bin = os.path.join(BIN_DIR, f"blood_{wid}")
+        blood_compile_ms = timed_cmd(
+            [BLOOD_BIN, "build", f"blood_std.{wid}.main", "--release", "-o", b_bin],
+            cwd=BLOOD_BENCH_DIR,
+        )
+        contenders["blood"] = (b_bin, [])
+        if wid == "churn":
+            bw_bin = os.path.join(BIN_DIR, "blood_churn_wrap")
+            blood_wrap_compile_ms = timed_cmd(
+                [BLOOD_BIN, "build", "blood_std.churn_wrap.main", "--release", "-o", bw_bin],
+                cwd=BLOOD_BENCH_DIR,
+            )
+            contenders["blood_wrap"] = (bw_bin, [])
 
     grace_o3_compile_ms = grace_nat_compile_ms = None
     if has_grace:
@@ -412,16 +440,32 @@ for w in WORKLOADS:
         "reference_x86_64": w["ref_x64"],
     }
 
+    b_str = "-"
+    bl_str = "-"
     g_str = "-"
     gr_str = "-"
     k_str = "-"
-    if has_grace or has_kampfer:
+    if has_grace or has_kampfer or has_blood:
         sh_entry = {
             "checksum": expected,
             "c_o3": c_m,
             "tas_glitchless": tas_m,
             "speedup_tas_vs_c_o3": spd_c,
         }
+        if has_blood:
+            bm = m["blood"]
+            bm["compile_ms"] = blood_compile_ms
+            spd_b = round(bm["median_ms"] / tas_m["median_ms"], 2)
+            speedups_blood.append(spd_b)
+            sh_entry["blood"] = bm
+            sh_entry["speedup_tas_vs_blood"] = spd_b
+            b_str = f"{bm['median_ms']:.3f}"
+            bl_str = f"{spd_b:.2f}x"
+            if wid == "churn" and "blood_wrap" in m:
+                bwm = m["blood_wrap"]
+                bwm["compile_ms"] = blood_wrap_compile_ms
+                sh_entry["blood_wrap"] = bwm
+                sh_entry["speedup_tas_vs_blood_wrap"] = round(bwm["median_ms"] / tas_m["median_ms"], 2)
         if has_grace:
             g_o3 = m["grace_o3"]
             g_o3["compile_ms"] = grace_o3_compile_ms
@@ -453,8 +497,8 @@ for w in WORKLOADS:
         results["same_host_arm64"]["workloads"][wid] = sh_entry
 
     print(
-        f"{wid:<10} {c_m['median_ms']:>10.3f} {tas_m['median_ms']:>10.3f} {spd_c:>6.2f}x "
-        f"{tas_m['peak_rss_mib']:>7.2f}M {g_str:>10} {gr_str:>7} {k_str:>10} {'OK':>6}"
+        f"{wid:<10} {c_m['median_ms']:>10.3f} {tas_m['median_ms']:>10.3f} {b_str:>10} "
+        f"{g_str:>10} {k_str:>10} {bl_str:>7} {gr_str:>7} {'OK':>6}"
     )
 
 total_c = sum(results["workloads"][w["id"]]["c_o3"]["median_ms"] for w in WORKLOADS)
@@ -482,12 +526,23 @@ results["summary"] = {
     "ref_x86_64_kampfer_total_ms": round(ref_kampfer_total, 3),
 }
 
-if has_grace or has_kampfer:
+if has_grace or has_kampfer or has_blood:
     sh_sum = {
         "total_c_o3_ms": round(total_c, 3),
         "total_tas_ms": round(total_tas, 3),
         "non_churn_tas_ms": round(total_tas_non_churn, 3),
     }
+    if has_blood:
+        sh_w = results["same_host_arm64"]["workloads"]
+        tot_b = sum(sh_w[w["id"]]["blood"]["median_ms"] for w in WORKLOADS)
+        nc_b = sum(sh_w[w["id"]]["blood"]["median_ms"] for w in WORKLOADS if w["id"] != "churn")
+        tas_wins_b = sum(1 for w in WORKLOADS if sh_w[w["id"]]["tas_glitchless"]["median_ms"] < sh_w[w["id"]]["blood"]["median_ms"])
+        sh_sum["total_blood_ms"] = round(tot_b, 3)
+        sh_sum["non_churn_blood_ms"] = round(nc_b, 3)
+        sh_sum["total_speedup_tas_vs_blood"] = round(tot_b / total_tas, 2)
+        sh_sum["non_churn_speedup_tas_vs_blood"] = round(nc_b / total_tas_non_churn, 2)
+        sh_sum["geomean_speedup_tas_vs_blood"] = geomean(speedups_blood)
+        sh_sum["tas_wins_vs_blood"] = f"{tas_wins_b}/{len(WORKLOADS)}"
     if has_grace:
         sh_w = results["same_host_arm64"]["workloads"]
         tot_g_best = sum(sh_w[w["id"]]["grace_best"]["median_ms"] for w in WORKLOADS)
@@ -531,6 +586,9 @@ print(
     f"{results.get('same_host_arm64', {}).get('summary', {}).get('total_kampfer_7_ms', '-'):>10}    8/8"
 )
 print(f"[stdlib] Geomean vs C11 -O3: {results['summary']['geomean_speedup_vs_c_o3']}x | 7-stdlib speedup vs C11: {results['summary']['non_churn_speedup_vs_c_o3']}x | Peak: {max_spd_c}x ({max_wl_c})")
+if has_blood:
+    s = results["same_host_arm64"]["summary"]
+    print(f"[stdlib] Same-host vs Blood 0.0.26 (--release): {s['tas_wins_vs_blood']} wins | Total {s['total_speedup_tas_vs_blood']}x | 7-stdlib {s['non_churn_speedup_tas_vs_blood']}x | Geomean {s['geomean_speedup_tas_vs_blood']}x")
 if has_grace:
     s = results["same_host_arm64"]["summary"]
     print(f"[stdlib] Same-host vs Grace 0.2.12 (best of -O3/--cpu=native): {s['tas_wins_vs_grace_best']} wins | Total {s['total_speedup_tas_vs_grace_best']}x | 7-stdlib {s['non_churn_speedup_tas_vs_grace_best']}x | Geomean {s['geomean_speedup_tas_vs_grace_best']}x")
