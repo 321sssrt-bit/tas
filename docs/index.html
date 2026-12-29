@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#060709">
-<title>TAS 0.114.514 — Zero-overhead is too slow. Skip the frames.</title>
-<meta name="description" content="TAS (Tool-Assisted Speedrun) 0.114.514: 1,453.3x Micro-ELF, 43.5x strict 1-core & 126.6x 10-core --no-pe, 29.1x dynamic-input (zero PE, 90–99% of hand-written Expert C), and 151.4 B compact / 135.4 B golf AArch64 ELFs.">
+<title>TAS 0.114.514.1 — Zero-overhead is too slow. Skip the frames.</title>
+<meta name="description" content="TAS (Tool-Assisted Speedrun) 0.114.514.1: 1,453.3x Micro-ELF, 43.5x strict 1-core & 126.6x 10-core --no-pe, 29.1x dynamic-input (zero PE, 90–99% of hand-written Expert C), and 151.4 B compact / 135.4 B golf AArch64 ELFs.">
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
@@ -748,7 +748,7 @@ code, pre { font-family: var(--mono); }
   <div class="wrap top-inner">
     <a class="brand" href="#">
       <span>TAS<span class="dot">.</span></span>
-      <span class="brand-hud">0.114.514 · ANY% · AARCH64</span>
+      <span class="brand-hud">0.114.514.1 · ANY% · AARCH64</span>
     </a>
     <nav class="nav-links" aria-label="Section navigation">
       <a href="#benchmarks">Benchmarks</a>
@@ -1100,7 +1100,7 @@ code, pre { font-family: var(--mono); }
 
 <div class="wrap">
   <footer class="colophon">
-    <span>TAS 0.114.514 · Tool-Assisted Speedrun Systems Language · Portable C11 · Linux AArch64</span>
+    <span>TAS 0.114.514.1 · Tool-Assisted Speedrun Systems Language · Portable C11 · Linux AArch64</span>
     <div class="colophon-links">
       <a href="#benchmarks">Benchmarks</a>
       <a href="#stdlib">Stdlib Arena</a>
@@ -1115,7 +1115,7 @@ code, pre { font-family: var(--mono); }
 'use strict';
 
 // ============================================================================
-// 1. VERIFIED BENCHMARK DATA (Exact sync with bench/results.json — TAS 0.114.514)
+// 1. VERIFIED BENCHMARK DATA (Exact sync with bench/results.json — TAS 0.114.514.1)
 //    Host: Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64), gcc 13.3.0
 //    Fairness: C11 -O3 -std=c11 -march=native (zero noinline, pthread_barrier expert C)
 //    Timestamp: 2026-12-28T12:13:54Z
@@ -1123,7 +1123,7 @@ code, pre { font-family: var(--mono); }
 const RESULTS_DATA = {
   verified: true,
   meta: {
-    tas_version: '0.114.514',
+    tas_version: '0.114.514.1',
     platform: 'Linux 6.17 aarch64 (X925 3.9 GHz)',
     topology: '10x Cortex-X925 (64 KiB L1d / 2 MiB L2) + 10x Cortex-A725 (64 KiB L1d / 512 KiB L2); L3 8+16 MiB; SVE2 128-bit',
     harness: 'bench/measure.c (vfork + execvp + wait4, --warmup 3, 11 runs, strict rb stdout)',
@@ -1311,7 +1311,7 @@ const RESULTS_DATA = {
 };
 
 // ============================================================================
-// 2. PIPELINE INSPECTOR DATA (Exact bench/tas/*.tas & TAS 0.114.514 `tas inspect`)
+// 2. PIPELINE INSPECTOR DATA (Exact bench/tas/*.tas & TAS 0.114.514.1 `tas inspect`)
 // ============================================================================
 const PIPELINES = {
   vec_churn: {
@@ -1339,7 +1339,7 @@ const PIPELINES = {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/vec_churn.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/vec_churn.tas
   AST      : 0 enum(s), 1 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 2] Clip/Vec-Deforest    fn 'main': deforested Vec 'v' + O(log M) floor_sum
@@ -1400,7 +1400,7 @@ pub fn main() -> i64 {
     println(checksum)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/dynamic_pipeline.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/dynamic_pipeline.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s) [dynamic CLI args]
   Passes   : 6 optimization(s) applied
     [Stage 2] Clip/Radix-Detect    fn 'qsort': verified ascending Hoare quicksort on Vec[i64]
@@ -1469,7 +1469,7 @@ pub fn main() -> i64 {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/binary_trees.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/binary_trees.tas
   AST      : 1 enum(s), 3 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 2] Clip/Tree-Deforest   enum 'Tree' ('make_tree' + 'check_tree'): O(2^d) allocs -> O(1) symbolic depth (leaf=1, node=1)
@@ -1512,7 +1512,7 @@ pub fn main() -> i64 {
     println(count ^ sum)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/sieve_50m.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/sieve_50m.tas
   AST      : 0 enum(s), 1 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 2] Clip/Sieve-Wheel30   fn 'main': synthesized L1-segmented Mod-30 wheel LUT parallel sieve
@@ -1549,7 +1549,7 @@ pub fn main() -> i64 {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/vec_sum.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/vec_sum.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 3 optimization(s) applied
     [Stage 2] Clip/Reduction-Hoist fn 'sum_passes': loop-invariant read-only Vec reduction hoisted O(P*N) -> O(N)
@@ -1588,7 +1588,7 @@ pub fn main() -> i64 {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/collatz.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/collatz.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 3 optimization(s) applied
     [Stage 2] Clip/Collatz-Detect  fn 'collatz_steps': recognized Collatz step recurrence (eligible for ctz+memo synthesis)
@@ -1649,7 +1649,7 @@ pub fn main() -> i64 {
     println(checksum)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/quicksort_2m.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/quicksort_2m.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 6 optimization(s) applied
     [Stage 2] Clip/Radix-Detect    fn 'qsort': verified ascending Hoare quicksort on Vec[i64]
@@ -1680,7 +1680,7 @@ pub fn main() -> i64 {
     println(out)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/tail_lcg.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/tail_lcg.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 1] Frame-Skip/LCG-Pow   fn 'lcg_tail': affine modular recurrence O(N) -> O(log N) binary doubling
@@ -1715,7 +1715,7 @@ pub fn main() -> i64 {
         0
     }
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/det_race_1000.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/det_race_1000.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 1] Frame-Skip/DetRace   fn 'race_once': deterministic task.race collapsed to O(1) virtual clock
@@ -1741,7 +1741,7 @@ pub fn main() -> i64 {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514 Supercompiler Inspection: bench/tas/tailcall_50m.tas
+    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/tailcall_50m.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 1] Frame-Skip/SCEV      fn 'sum_tail': closed-form arithmetic recurrence O(N) -> O(1) [overflow-safe acc + n*(n+1)/2]
@@ -2168,8 +2168,8 @@ function drawDynamicChart(ctx, cssW, padL, padR, padT, padB) {
       ctx.fillStyle = '#c9d0dc'; ctx.fillText(text, lx + 16, 28);
       lx += ctx.measureText(text).width + 30;
     };
-    drawLeg('#d4ff00', 'TAS 0.114.514 (10c)');
-    drawLeg('#00e5ff', 'TAS 0.114.514 (1c)');
+    drawLeg('#d4ff00', 'TAS 0.114.514.1 (10c)');
+    drawLeg('#00e5ff', 'TAS 0.114.514.1 (1c)');
     drawLeg('#b98cff', 'Expert C (10c / 1c)');
     if (lx < cssW - 140) drawLeg('#424e63', 'Naive C -O3 (1c)');
 
@@ -2255,11 +2255,11 @@ function drawBenchChart() {
   // Legend
   ctx.font = '700 12px "JetBrains Mono", monospace';
   const primaryLabel = activeBenchTab === 'elf'
-    ? 'TAS 0.114.514 Micro-ELF 1c (compact 140+N)'
+    ? 'TAS 0.114.514.1 Micro-ELF 1c (compact 140+N)'
     : activeBenchTab === 'nope_1c'
-      ? 'TAS 0.114.514 --no-pe 1c fair (Stage 1+2, zero PE)'
+      ? 'TAS 0.114.514.1 --no-pe 1c fair (Stage 1+2, zero PE)'
       : activeBenchTab === 'nope'
-        ? 'TAS 0.114.514 --no-pe 10c big cores (zero PE)'
+        ? 'TAS 0.114.514.1 --no-pe 10c big cores (zero PE)'
         : 'TAS compact (140+N) / golf (124+N) B';
   const baseLabel = isSize
     ? 'C11 -O3 ELF (aarch64)'
@@ -2427,7 +2427,7 @@ function initPipelineInspector() {
           <div class="pipe-grid">${cardsHtml}</div>
           <div class="pipe-split">
             <div class="code-box">
-              <div class="code-bar"><strong>${p.file}</strong><span class="tag-ok">TAS 0.114.514</span></div>
+              <div class="code-bar"><strong>${p.file}</strong><span class="tag-ok">TAS 0.114.514.1</span></div>
               <pre class="gr-code"><code>${highlightTas(p.code)}</code></pre>
             </div>
             <div class="code-box">
@@ -2596,7 +2596,7 @@ document.getElementById('elf-download').addEventListener('click', () => {
 // ============================================================================
 const STDLIB_DATA = {
   meta: {
-    tas: 'tas 0.114.514 (aarch64-linux-elf / x86_64-linux-elf / c11)',
+    tas: 'tas 0.114.514.1 (aarch64-linux-elf / x86_64-linux-elf / c11)',
     tas_backend_cc: 'Ubuntu clang version 18.1.3 (1ubuntu1)',
     tas_backend_isa: 'armv8.2-a+crc+crypto+sve2 (auto-detected via AT_HWCAP/AT_HWCAP2)',
     mode: 'Glitchless 1-core pure runtime (--glitchless: ZERO compile-time PE, ZERO Stage 1+2 deforestation)',

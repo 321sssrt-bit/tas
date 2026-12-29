@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/tas-hero.png" width="760" alt="TAS ver0.114.514">
+  <img src="assets/tas-hero.png" width="760" alt="TAS ver0.114.514.1">
 </p>
 
 <h1 align="center">
   <img src="assets/tas-icon.png" width="38" height="38" align="absmiddle" alt="TAS">
-  TAS <code>ver0.114.514</code>
+  TAS <code>ver0.114.514.1</code>
 </h1>
 
 <p align="center">
@@ -33,7 +33,7 @@
 ## Verified Benchmarks
 
 <p align="center">
-  <img src="assets/tas-benchmarks.svg" width="820" alt="TAS ver0.114.514 Verified Multi-Track Benchmarks (Frames 01A–04A)">
+  <img src="assets/tas-benchmarks.svg" width="820" alt="TAS ver0.114.514.1 Verified Multi-Track Benchmarks (Frames 01A–04A)">
 </p>
 
 Measured locally on `Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64)` (`gcc 13.3.0`, fair C11 `-O3 -std=c11 -march=native` with zero `noinline`, `pthread_barrier_wait` in Expert C, `--warmup 3` & `11` timed runs via [`bench/measure.c`](bench/measure.c), strict raw-byte stdout checks). Full machine-readable data in [`bench/results.json`](bench/results.json) and audit report in [`VERIFY.md`](VERIFY.md).
@@ -67,7 +67,14 @@ Measured locally on `Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64)` (`gcc 13.
 
 ### Stdlib Arena (Glitchless 1-Core)
 
-Pure single-core runtime standard library benchmarks (`--glitchless`: **zero compile-time PE**, **zero Stage 1+2 deforestation**, **zero multi-threading**) run interleaved in **15 ABBA rounds** after 3 warmups on the exact same pinned Cortex-X925 big core (`--pin 15`, strict raw-byte stdout parity). TAS auto-detects `clang >= 15` + `AT_HWCAP`/`AT_HWCAP2` (`armv8.2-a+crc+crypto+sve2`, falling back cleanly to `gcc` with zero external dependencies, overrideable via `TAS_CC=gcc|clang`). Its hardware-accelerated ARM64 kernels (`8×512B` `__crc32cd`/`pmull`, ARMv8 Crypto `vsha256`, 1-reg TBL NEON `vld3q`/`vld4q` Base64, IPS4o L1-buffered `7+12+12` `std.sort.i64`, NEON SwissTable `HashMap`, 64B-aligned 4-ary branchless `csel` Floyd `BinaryHeap`, NEON RFC 8259 + UTF-8/surrogate `std.json`) achieve an **8 / 8 clean sweep** over local ARM64 C11 `-O3 -march=native` (`7.11×` on 7 stdlib kernels, `3.62×` all-8 total, `4.71×` geomean, `40.80×` peak on `crc32c`), **7 / 8 wins + 1 HW-floor tie (`sha256`), ZERO losses** vs same-host **Grace 0.2.12** (`3.11×` all-8 total, `1.20×` on 7 stdlib kernels, `1.37×` geomean; `TAS_CC=gcc` fallback also beats Grace by `2.16×` total / `1.27×` geomean), and **6 / 7 wins** (`1.98×` total, `2.09×` geomean) vs same-host **Kampfer 0.5.0**. Full data in [`bench/results_stdlib.json`](bench/results_stdlib.json) and 4-way HW+scalar ASan/UBSan/LSan audit in [`VERIFY_STDLIB.md`](VERIFY_STDLIB.md).
+<p align="center">
+  <img src="assets/tas-stdlib.svg" width="820" alt="TAS ver0.114.514.1 Glitchless Stdlib Arena — Same-Host ARM64 4-Way (Frames 09A–10A)">
+</p>
+
+Pure single-core runtime standard library benchmarks (`--glitchless`: **zero compile-time PE**, **zero Stage 1+2 deforestation**, **zero multi-threading**) run interleaved in **15 ABBA rounds** after 3 warmups on the exact same pinned Cortex-X925 big core (`--pin 15`, strict raw-byte stdout parity). TAS auto-detects `clang >= 15` + `AT_HWCAP`/`AT_HWCAP2` (`armv8.2-a+crc+crypto+sve2`, falling back cleanly to `gcc` with zero external dependencies, overrideable via `TAS_CC=gcc|clang`). Full data in [`bench/results_stdlib.json`](bench/results_stdlib.json) and 4-way HW+scalar ASan/UBSan/LSan audit in [`VERIFY_STDLIB.md`](VERIFY_STDLIB.md).
+
+<details>
+<summary><strong>Full 8-Workload Stdlib Arena Table &amp; Fairness Notes</strong></summary>
 
 | Workload | Local C11 `-O3` (ms) | **TAS `--glitchless` (ms)** | Grace 0.2.12\* (ms) | Kampfer 0.5.0 (ms) | vs C11 / Grace | TAS / Grace RSS (MiB) |
 | :--- | ---: | ---: | ---: | ---: | :---: | :---: |
@@ -84,11 +91,21 @@ Pure single-core runtime standard library benchmarks (`--glitchless`: **zero com
 
 <sub>\*Same-host fairness notes: Grace 0.2.12 is scored using the faster of `--release` vs `--release --cpu=native` per workload. `sha256` sits at Cortex-X925's ARMv8 `sha256h` latency floor (~1.78 GB/s, 0.07% delta tie; TAS `min 37.491` &lt; Grace `37.577 ms`). `json`: TAS validates full RFC 8259 + RFC 3629 UTF-8 + surrogate pairs with a sparse root index (`8.35 MiB`), whereas Grace builds a full structural tape (`19.77 MiB`). `churn`: both TAS and Grace use a 1-slot `Vec` recycler; TAS hoists capacity checks into registers in counted loops (auto-vectorized with SVE2 under Clang 18) while Grace reloads `Vec` metadata from stack across `grace_vec_grow(&v)`. `base64`: TAS strictly enforces RFC 4648 (rejecting URL-safe `-`/`_`, bad padding, and non-zero pad bits). †Kampfer 0.5.0 (`--target aarch64`) builds and passes 7/8 workloads (`1.98×` total / `2.09×` geomean TAS win); `base64.kf` fails upstream compilation with undefined `@kf_rt_bytes_drop`. Published x86-64 reference totals (different CPUs) remain archived in `bench/results_stdlib.json`.</sub>
 
+</details>
+
 ## Architecture & CLI
 
 <p align="center">
-  <img src="assets/tas-architecture.svg" width="820" alt="TAS ver0.114.514 Pipeline and CLI Reference (Frames 05A–06A)">
+  <img src="assets/tas-architecture.svg" width="820" alt="TAS ver0.114.514.1 Pipeline and CLI Reference (Frames 05A–06A)">
 </p>
+
+## TA / TAS Ruleset
+
+<p align="center">
+  <img src="assets/tas-rules.svg" width="820" alt="TAS ver0.114.514.1 Official Benchmark Language TA Ruleset (Frames 07A–08A)">
+</p>
+
+Full specification, glitch whitelist, and instant-DQ rules in [`TA_RULES.md`](TA_RULES.md).
 
 ## Quick Start
 
@@ -130,4 +147,4 @@ make bench-stdlib
 - `bench/` — 9 static `.tas` workloads, `dynamic_pipeline.tas`, 8 `bench/tas_stdlib/*.tas` Glitchless workloads, fair C11 baselines, `measure.c`, `run_bench.sh`, `run_stdlib.sh`, `results.json`, `results_stdlib.json`
 - `tests/` — Core, perturbed, adversarial, stdlib (RFC/NIST vectors), 4-way differential & ASan/UBSan test suites
 - `docs/index.html` — Single-file interactive showcase, 4-track + Stdlib Arena explorer, and 3-mode live AArch64 Micro-ELF hex builder
-- `assets/` — KoMa reversal-film visual assets (`tas-hero.png`, `tas-icon.png`, `tas-strip.svg`, `tas-benchmarks.svg`, `tas-architecture.svg`, `tas-rules.svg`)
+- `assets/` — KoMa reversal-film visual assets (`tas-hero.png`, `tas-icon.png`, `tas-strip.svg`, `tas-benchmarks.svg`, `tas-architecture.svg`, `tas-rules.svg`, `tas-stdlib.svg`)

@@ -4,7 +4,7 @@
 
 - **Host**: `Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64)`
 - **Hardware Topology**: 10× Cortex-X925 big (`3.900 GHz`, `64 KiB` L1d / `2 MiB` L2) + 10× Cortex-A725 little (`2.808 GHz`, `64 KiB` L1d / `512 KiB` L2); L3 `8 MiB (0-9) + 16 MiB (10-19)`; HW ISA: `crc32`, `pmull`, `sha2`, `asimd`, `sve2`
-- **Toolchain**: `tas 0.114.514 (aarch64-linux-elf / x86_64-linux-elf / c11)`; auto-selected C backend `Ubuntu clang version 18.1.3 (1ubuntu1)` with `-march=armv8.2-a+crc+crypto+sve2` (auto-detected via `AT_HWCAP`/`AT_HWCAP2`, graceful fallback to `gcc 13.3.0` `-march=armv8.2-a+crc+crypto` via `TAS_CC=gcc` or when `clang < 15` / absent)
+- **Toolchain**: `tas 0.114.514.1 (aarch64-linux-elf / x86_64-linux-elf / c11)`; auto-selected C backend `Ubuntu clang version 18.1.3 (1ubuntu1)` with `-march=armv8.2-a+crc+crypto+sve2` (auto-detected via `AT_HWCAP`/`AT_HWCAP2`, graceful fallback to `gcc 13.3.0` `-march=armv8.2-a+crc+crypto` via `TAS_CC=gcc` or when `clang < 15` / absent)
 - **Glitchless Mode**: Every TAS stdlib binary compiled with **`--glitchless`** (ZERO compile-time partial evaluation, ZERO Stage 1+2 deforestation — 100% pure 1-core runtime execution)
 - **Strict ABBA Methodology** ([`bench/run_stdlib.sh`](bench/run_stdlib.sh) → [`bench/results_stdlib.json`](bench/results_stdlib.json)):
   - Harness: `bench/measure.c` (`vfork() + execvp() + wait4().ru_maxrss`), pinned identically on CPU 15 (`--pin 15`, Cortex-X925 `3.900 GHz`)

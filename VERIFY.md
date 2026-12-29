@@ -1,4 +1,4 @@
-# TAS 0.114.514 — Independent Verification & Multi-Track Audit (`VERIFY.md`)
+# TAS 0.114.514.1 — Independent Verification & Multi-Track Audit (`VERIFY.md`)
 
 **Overall Verdict: PASS (Final Lock-In Verified: 4 Honest Tracks + 50/50 Soundness/Diff/ASan Tests)**
 
@@ -7,7 +7,7 @@
   - **10× Cortex-X925 big cores** (`3.900 GHz` max, CPUs `5-9,15-19`): `64 KiB` L1d / `2 MiB` L2 per core
   - **10× Cortex-A725 little cores** (`2.808 GHz` max / `338 MHz` idle, CPUs `0-4,10-14`): `64 KiB` L1d / `512 KiB` L2 per core
   - **L3 Cache**: `8 MiB` (CPUs `0-9`) + `16 MiB` (CPUs `10-19`); **SVE2 VL**: `16 B` (128-bit)
-- **Toolchain**: `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`, `tas 0.114.514 (aarch64-linux-elf / x86_64-linux-elf / c11)`
+- **Toolchain**: `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`, `tas 0.114.514.1 (aarch64-linux-elf / x86_64-linux-elf / c11)`
 - **Fair Measurement Methodology** ([`bench/run_bench.sh`](bench/run_bench.sh) → [`bench/results.json`](bench/results.json)):
   - Harness: `bench/measure.c` (`vfork() + execvp() + wait4().ru_maxrss`, affinity set once outside the timed window)
   - Fair C11 compilation: **all** `bench/baseline_c/*.c` compiled with `gcc -O3 -std=c11 -march=native` (zero `__attribute__((noinline))` handicaps; `dynamic_pipeline_expert.c` uses `pthread_barrier_wait` with zero busy-spinning)
@@ -19,7 +19,7 @@
 
 ## 1. Executive Summary (4 Honest Tracks + Full Soundness/ASan Lock-In)
 
-| Verification Gate | Requirement / Track | Verified Result (TAS 0.114.514) | Status |
+| Verification Gate | Requirement / Track | Verified Result (TAS 0.114.514.1) | Status |
 | :--- | :--- | :--- | :---: |
 | Clean Build (`make clean && make`) | Zero errors, zero warnings (`-Wall -Wextra -Werror`) | Clean C11 build, **0 warnings** | **PASS** |
 | Built-in + 4-Way Diff + ASan Suite (`make test`) | Core + perturbed + all Round 1 & 2 red-team regressions + live ASan/UBSan | **29/29** built-in tests + **21/21** 4-way diff / compiled C11 / live `-fsanitize=address,undefined` tests | **PASS** |
@@ -85,7 +85,7 @@ Additional edge cases verified exact raw bytes across `naive_c`, `expert_c`, and
 2. **All Round 1 & Round 2 Red-Team Counterexamples Verified (`make test` — 50/50 PASS)**:
    - Built-in tests: **29/29 PASS** (`8/8` core + `11/11` perturbed + `10/10` adversarial).
    - Round 3 4-way diff (`unopt == stage12 == c11 == elf`): `adv_paint`, `adv_sieve0`, `adv_sum4b` (`8000000002000000000`), `adv_lcg_impure`, `adv_tree_side`, `adv_vec_self`, `adv_select_mut`, `adv_poly_reth` (`rc=3`), `adv_mut_exit` (`rc=7`), `dynamic_pipeline` (5/5 CLI inputs).
-   - Round 4 (TAS 0.114.514) 4-way diff + live ASan/UBSan: `r4_fused`, `r4_fusedbase`, `r4_qskip_qstop`, `r4_select_mut_assert`, `r4_poly_mutparam`, `r4_sieve_col_strict`, `r4_semantics_floor` (`Vec`/`Bytes` value-copy, `mut` scalar aliasing `update(mut v, mut v) == 9`, `INT64_MAX` `floor_sum` wrapping), `r4_asan_mem` (**ASan+UBSan clean** on `vecReturn`, `arenaReturn`, and self-assignment `v = v`!), `r4_args_max`, `r4_collatz_2p40`.
+   - Round 4 (TAS 0.114.514.1) 4-way diff + live ASan/UBSan: `r4_fused`, `r4_fusedbase`, `r4_qskip_qstop`, `r4_select_mut_assert`, `r4_poly_mutparam`, `r4_sieve_col_strict`, `r4_semantics_floor` (`Vec`/`Bytes` value-copy, `mut` scalar aliasing `update(mut v, mut v) == 9`, `INT64_MAX` `floor_sum` wrapping), `r4_asan_mem` (**ASan+UBSan clean** on `vecReturn`, `arenaReturn`, and self-assignment `v = v`!), `r4_args_max`, `r4_collatz_2p40`.
 3. **Independent Spot-Checks**:
    - `collatz(2^40, 2^40)` → exact `b'40\n'` in **`0.61 ms`** across both Micro-ELF and `--no-pe`.
    - `args.i64(9223372036854775807)` (`INT64_MAX`) → rejected cleanly with **`rc=1`** (`args.i64(9223372036854775807) out of range (argc=2)`).
@@ -97,4 +97,4 @@ Additional edge cases verified exact raw bytes across `naive_c`, `expert_c`, and
 - **JS Syntax & Hygiene**: `node --check` → **PASS**; **0** stale `TAS 0.3.0` / `3.67` / `4.07` strings in `docs/index.html` and `README.md` → **PASS**.
 - **Embedded Data Parity**: Verified **33/33** summary fields, **99/99** workload fields, and **2/2** `dynamic_pipeline` cases in `docs/index.html` match `bench/results.json` identically → **PASS**.
 - **Live 3-Mode AArch64 Micro-ELF Hex Builder Parity**: Executed `assembleArm64Elf(checksum, 0, true, mode)` across `compact`, `clean`, and `golf` for all 9 benchmarks → **27/27 byte-for-byte identical** to the real binaries `bench/bin/tas_elf_*` → **PASS**.
-- **`README.md` Parity**: Verified all TAS 0.114.514 headline numbers match `bench/results.json` → **PASS**.
+- **`README.md` Parity**: Verified all TAS 0.114.514.1 headline numbers match `bench/results.json` → **PASS**.
