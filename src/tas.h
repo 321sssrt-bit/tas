@@ -40,6 +40,9 @@ typedef enum {
     TAS_TY_STR,
     TAS_TY_VEC_I64,
     TAS_TY_BYTES,
+    TAS_TY_HASHMAP,
+    TAS_TY_BINARY_HEAP,
+    TAS_TY_JSON_DOC,
     TAS_TY_ENUM,
 } TasTypeKind;
 
@@ -434,6 +437,7 @@ typedef struct {
     bool      deforested_tree_enum; /* true when Tree enum is symbolically represented as i64 depth */
     const char *deforested_enum_name;
     bool      uses_args;            /* true when program reads runtime CLI args (skips Stage 3 PE) */
+    bool      uses_io;              /* true when program uses std.io.* (skips Stage 3 PE) */
 } TasProgram;
 
 /* ---- Supercompiler Trace & PE Output ---- */
@@ -472,6 +476,7 @@ typedef enum {
     TOK_IDENT,
     /* Keywords */
     TOK_PUB,
+    TOK_USE,
     TOK_FN,
     TOK_ENUM,
     TOK_TEST,
@@ -565,6 +570,7 @@ bool tas_parse_source(const char *src, size_t len, TasProgram *prog,
 /* ---- Supercompiler API ---- */
 
 void tas_trace_add(TasTrace *tr, int stage, const char *pass, const char *fmt, ...);
+void tas_scan_dynamic_effects(TasProgram *prog);
 void tas_supercompile_stage12(TasProgram *prog, TasTrace *trace);
 bool tas_supercompile_pe(TasProgram *prog, TasTrace *trace, TasPEResult *out);
 void tas_pe_result_free(TasPEResult *res);

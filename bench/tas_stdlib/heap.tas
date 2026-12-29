@@ -1,0 +1,21 @@
+use std.collections
+
+pub fn main() -> i64 {
+    let n: i64 = 1_000_000
+    var h = BinaryHeap.with_capacity(n)
+    var state: i64 = 42
+    for i in 0..n {
+        state = (state * 1103515245 + 12345) & 2147483647
+        h.push(state)
+    }
+    var prev: i64 = 9223372036854775807
+    var checksum: i64 = 0
+    for i in 0..n {
+        let x: i64 = h.pop()
+        if x > prev { return 2 }
+        prev = x
+        checksum = (checksum * 31 + x) & 2147483647
+    }
+    println(checksum)
+    0
+}

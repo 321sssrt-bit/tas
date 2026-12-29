@@ -532,4 +532,145 @@ if [ "$c2p40_out" != "40" ]; then
 fi
 echo "  PASS       r4_collatz_2p40 (collatz(2^40..=2^40) == 40)"
 
+echo "=== Running Phase 2 Stdlib 4-way Differential, std.io & ASan/UBSan Tests ==="
+
+# 21. Combined pure stdlib 4-way differential (PE scalar reference vs ARM64 SIMD/Crypto C11!)
+cat <<'EOF' > "$TMPDIR/std_diff_all.tas"
+use std.hash
+use std.crypto
+use std.encoding
+use std.sort
+use std.json
+
+pub fn main() -> i64 {
+    // 1) CRC32C across 4099 bytes (exercises 3-way pmull/crc32 unrolled + tail paths)
+    var buf = Bytes.with_capacity(4099)
+    for i in 0..4099 { buf.push((i * 131 + 17) & 255) }
+    println(std.hash.crc32c(buf))
+
+    // 2) SHA-256 across 1000 bytes (exercises multi-block SHA-256 crypto path)
+    var sbuf = Bytes.with_capacity(1000)
+    for i in 0..1000 { sbuf.push((i * 37 + 11) & 255) }
+    println(std.crypto.sha256_hex(sbuf))
+
+    // 3) Base64 encode/decode across 1000, 1001, 1002 bytes (NEON + tail + padding)
+    var b64_acc: i64 = 0
+    for n in 1000..=1002 {
+        var raw = Bytes.with_capacity(n)
+        for i in 0..n { raw.push((i * 53 + 7) & 255) }
+        let enc = std.encoding.base64_encode(raw)
+        let dec = std.encoding.base64_decode(enc)
+        b64_acc = b64_acc * 10000 + enc.len()
+        if dec.len() != n { return 2 }
+        for i in 0..n {
+            if dec[i] != raw[i] { return 3 }
+        }
+    }
+    println(b64_acc)
+
+    // 4) std.sort.i64 on 2048 signed values including negatives & extremes
+    var a = Vec.with_capacity(2048)
+    var st: i64 = 777123
+    for i in 0..2044 {
+        st = (st * 1103515245 + 12345) & 2147483647
+        a.push(st - 1073741824)
+    }
+    a.push(-9223372036854775807 - 1)
+    a.push(9223372036854775807)
+    a.push(-1)
+    a.push(0)
+    std.sort.i64(mut a)
+    var h: i64 = 0
+    for i in 0..a.len() {
+        if i > 0 && a[i - 1] > a[i] { return 4 }
+        h = (h * 31 + (a[i] & 65535)) & 2147483647
+    }
+    println(h)
+
+    // 5) HashMap insert/overwrite/remove/reinsert across 500 keys (triggers SwissTable rehash)
+    var m = HashMap.with_capacity(16)
+    for i in -100..400 { m.insert(i, i * 7 + 3) }
+    var removed: i64 = 0
+    for i in -50..150 {
+        if m.remove(i) { removed += 1 }
+    }
+    for i in -20..20 { m.insert(i, i * 11 - 5) }
+    var msum: i64 = m.len() + removed
+    for i in -100..400 { msum += m.get_or(i, -1) }
+    println(msum)
+
+    // 6) BinaryHeap max-heap push/pop across 600 signed values
+    var hp = BinaryHeap.with_capacity(32)
+    var hs: i64 = 555111
+    for i in 0..600 {
+        hs = (hs * 1103515245 + 12345) & 2147483647
+        hp.push((hs % 2000) - 1000)
+    }
+    var hchk: i64 = 0
+    var prev: i64 = 999999
+    while hp.len() > 0 {
+        let v = hp.pop()
+        if v > prev { return 5 }
+        prev = v
+        hchk = (hchk * 131 + v + 2000) & 2147483647
+    }
+    println(hchk)
+
+    // 7) std.json.parse valid object + invalid document
+    var j = Bytes.new()
+    j.push(123); j.push(34); j.push(120); j.push(34); j.push(58)
+    j.push(45); j.push(52); j.push(50); j.push(44)
+    j.push(34); j.push(121); j.push(34); j.push(58)
+    j.push(49); j.push(50); j.push(51); j.push(125)
+    let doc = std.json.parse(j)
+    var bad = Bytes.new()
+    bad.push(91); bad.push(49); bad.push(44); bad.push(93)
+    let bdoc = std.json.parse(bad)
+    println(doc.len() * 10000 + doc.get_i64("y") * 10 - doc.get_i64("x"))
+    if !doc.is_valid() || bdoc.is_valid() { return 6 }
+    0
+}
+EOF
+"$TAS" diff "$TMPDIR/std_diff_all.tas"
+
+# 22. --glitchless + ASan/UBSan check on combined stdlib program (HW SIMD/Crypto ISA flags!)
+ASAN_ARCH="-march=native"
+if [ "$(uname -m)" = "aarch64" ]; then
+    ASAN_ARCH="-march=armv8.2-a+crc+crypto"
+fi
+"$TAS" build --glitchless "$TMPDIR/std_diff_all.tas" --emit-c "$TMPDIR/std_diff_all.c"
+gcc -std=gnu11 -O1 $ASAN_ARCH -g -fsanitize=address,undefined -fno-omit-frame-pointer "$TMPDIR/std_diff_all.c" -o "$TMPDIR/std_diff_all_asan"
+std_ref_out="$("$TAS" run "$TMPDIR/std_diff_all.tas")"
+std_asan_out="$("$TMPDIR/std_diff_all_asan")"
+if [ "$std_ref_out" != "$std_asan_out" ]; then
+    echo "FAIL std_diff_all ASan mismatch" >&2
+    exit 1
+fi
+echo "  PASS       std_diff_all (--glitchless ASan+UBSan $ASAN_ARCH clean & bit-exact with PE)"
+
+# 23. std.io.read_file + std.json.parse on dynamic file + ASan/UBSan
+cat <<'EOF' > "$TMPDIR/sample.json"
+[{"id":1,"name":"alpha","ok":true,"tags":[1,2,3]},{"id":2,"name":"beta\nline","ok":false,"val":-99},{"id":3,"nested":{"k":123}}]
+EOF
+cat <<EOF > "$TMPDIR/std_io_json.tas"
+use std.io
+use std.json
+
+pub fn main() -> i64 {
+    let raw = std.io.read_file("$TMPDIR/sample.json")
+    let doc = std.json.parse(raw)
+    if !doc.is_valid() { return 2 }
+    println(doc.kind() * 1000 + doc.len())
+    0
+}
+EOF
+"$TAS" build --glitchless "$TMPDIR/std_io_json.tas" --emit-c "$TMPDIR/std_io_json.c"
+gcc -std=gnu11 -O1 $ASAN_ARCH -g -fsanitize=address,undefined -fno-omit-frame-pointer "$TMPDIR/std_io_json.c" -o "$TMPDIR/std_io_json_asan"
+io_out="$("$TMPDIR/std_io_json_asan")"
+if [ "$io_out" != "5003" ]; then
+    echo "FAIL std_io_json: got=$io_out expected=5003" >&2
+    exit 1
+fi
+echo "  PASS       std_io_json (std.io.read_file + std.json.parse ASan+UBSan == 5003)"
+
 echo "=== All differential, adversarial & ASan tests PASSED ==="

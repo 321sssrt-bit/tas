@@ -11,6 +11,16 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#ifndef AT_HWCAP2
+#define AT_HWCAP2 26
+#endif
+#ifndef HWCAP2_SVE2
+#define HWCAP2_SVE2 (1UL << 1)
+#endif
+#endif
 
 /* Defined in elf_arm64.c */
 extern void tas_backend_set_error(const char *msg);
@@ -130,6 +140,12 @@ static const char *TAS_C_BASE_PREAMBLE =
     "#include <string.h>\n"
     "#include <inttypes.h>\n"
     "#include <limits.h>\n"
+    "#if defined(__linux__)\n"
+    "#include <sys/mman.h>\n"
+    "#include <fcntl.h>\n"
+    "#include <sys/stat.h>\n"
+    "#include <unistd.h>\n"
+    "#endif\n"
     "\n"
     "static int _tas_argc = 0;\n"
     "static char **_tas_argv = NULL;\n"
@@ -165,69 +181,142 @@ static const char *TAS_C_BASE_PREAMBLE =
     "typedef struct { int64_t *data; size_t len; size_t cap; } TasVecI64;\n"
     "typedef struct { uint8_t *data; size_t len; size_t cap; } TasVecU8;\n"
     "\n"
+    "static inline bool tas_str_eq(const char *a, const char *b) {\n"
+    "    if (a == b) return true;\n"
+    "    if (!a || !b) return false;\n"
+    "    return strcmp(a, b) == 0;\n"
+    "}\n"
+    "\n"
+    "static int64_t *_tas_vec_rec_ptr = NULL;\n"
+    "static size_t   _tas_vec_rec_cap = 0;\n"
+    "static bool     _tas_vec_rec_atexit = false;\n"
+    "static void _tas_vec_rec_cleanup(void) {\n"
+    "    free(_tas_vec_rec_ptr); _tas_vec_rec_ptr = NULL; _tas_vec_rec_cap = 0;\n"
+    "}\n"
+    "static inline void _tas_hint_hugepage(void *p, size_t bytes) {\n"
+    "#if defined(__linux__) && defined(MADV_HUGEPAGE)\n"
+    "    if (p && bytes >= (2u << 20)) {\n"
+    "        uintptr_t a = ((uintptr_t)p + (2u << 20) - 1u) & ~((uintptr_t)(2u << 20) - 1u);\n"
+    "        uintptr_t e = ((uintptr_t)p + bytes) & ~((uintptr_t)(2u << 20) - 1u);\n"
+    "        if (e > a) madvise((void *)a, (size_t)(e - a), MADV_HUGEPAGE);\n"
+    "    }\n"
+    "#else\n"
+    "    (void)p; (void)bytes;\n"
+    "#endif\n"
+    "}\n"
+    "static inline void *_tas_alloc_aligned(size_t bytes) {\n"
+    "    if (bytes == 0) return NULL;\n"
+    "#if defined(__linux__) && defined(MADV_HUGEPAGE)\n"
+    "    if (bytes >= (2u << 20)) {\n"
+    "        void *p = NULL;\n"
+    "        if (bytes <= SIZE_MAX - (2u << 20)) {\n"
+    "            size_t sz = (bytes + (2u << 20) - 1u) & ~((size_t)(2u << 20) - 1u);\n"
+    "            if (posix_memalign(&p, 2u << 20, sz) == 0) {\n"
+    "                madvise(p, sz, MADV_HUGEPAGE);\n"
+    "                return p;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "#endif\n"
+    "    void *p = malloc(bytes);\n"
+    "    if (!p) abort();\n"
+    "    return p;\n"
+    "}\n"
     "static inline TasVecI64 tas_vec_i64_new(size_t cap) {\n"
     "    TasVecI64 v = { NULL, 0, cap };\n"
-    "    if (cap > 0) v.data = (int64_t *)malloc(cap * sizeof(int64_t));\n"
+    "    if ((int64_t)cap <= 0) { v.cap = 0; return v; }\n"
+    "    if (cap > SIZE_MAX / sizeof(int64_t)) abort();\n"
+    "    if (_tas_vec_rec_ptr && _tas_vec_rec_cap >= cap && _tas_vec_rec_cap <= cap * 2u) {\n"
+    "        v.data = _tas_vec_rec_ptr; v.cap = _tas_vec_rec_cap;\n"
+    "        _tas_vec_rec_ptr = NULL; _tas_vec_rec_cap = 0;\n"
+    "        return v;\n"
+    "    }\n"
+    "    v.data = (int64_t *)_tas_alloc_aligned(cap * sizeof(int64_t));\n"
     "    return v;\n"
     "}\n"
     "static inline TasVecI64 tas_vec_i64_clone(TasVecI64 src) {\n"
     "    TasVecI64 v = { NULL, src.len, src.len };\n"
     "    if (src.len > 0) {\n"
+    "        if (src.len > SIZE_MAX / sizeof(int64_t)) abort();\n"
     "        v.data = (int64_t *)malloc(src.len * sizeof(int64_t));\n"
+    "        if (!v.data) abort();\n"
     "        memcpy(v.data, src.data, src.len * sizeof(int64_t));\n"
     "    }\n"
     "    return v;\n"
     "}\n"
-    "static inline void tas_vec_i64_reserve(TasVecI64 *v, size_t need) {\n"
-    "    if (need <= v->cap) return;\n"
-    "    size_t nc = v->cap ? v->cap : 16;\n"
-    "    while (nc < need) nc *= 2;\n"
-    "    v->data = (int64_t *)realloc(v->data, nc * sizeof(int64_t));\n"
+    "static __attribute__((noinline)) void tas_vec_i64_grow(TasVecI64 *v, size_t need) {\n"
+    "    if (need > SIZE_MAX / sizeof(int64_t)) abort();\n"
+    "    size_t nc = v->cap ? v->cap : 16u;\n"
+    "    while (nc < need) {\n"
+    "        if (nc > (SIZE_MAX / sizeof(int64_t)) / 2u) { nc = need; break; }\n"
+    "        nc *= 2u;\n"
+    "    }\n"
+    "    int64_t *nd = (int64_t *)realloc(v->data, nc * sizeof(int64_t));\n"
+    "    if (!nd) abort();\n"
+    "    v->data = nd;\n"
     "    v->cap = nc;\n"
     "}\n"
+    "static inline void tas_vec_i64_reserve(TasVecI64 *v, size_t need) {\n"
+    "    if (__builtin_expect(need > v->cap, 0)) tas_vec_i64_grow(v, need);\n"
+    "}\n"
     "static inline TasVecI64 tas_vec_i64_with_val(size_t n, int64_t val) {\n"
-    "    TasVecI64 v = { (int64_t *)malloc((n ? n : 1) * sizeof(int64_t)), n, n };\n"
+    "    size_t alloc_n = n ? n : 1u;\n"
+    "    if (alloc_n > SIZE_MAX / sizeof(int64_t)) abort();\n"
+    "    int64_t *d = (int64_t *)malloc(alloc_n * sizeof(int64_t));\n"
+    "    if (!d) abort();\n"
+    "    TasVecI64 v = { d, n, n };\n"
     "    if (val == 0) { if (n > 0) memset(v.data, 0, n * sizeof(int64_t)); }\n"
     "    else { for (size_t i = 0; i < n; i++) v.data[i] = val; }\n"
     "    return v;\n"
     "}\n"
     "static inline void tas_vec_i64_push(TasVecI64 *v, int64_t x) {\n"
-    "    if (v->len == v->cap) {\n"
-    "        size_t nc = v->cap ? v->cap * 2 : 16;\n"
-    "        v->data = (int64_t *)realloc(v->data, nc * sizeof(int64_t));\n"
-    "        v->cap = nc;\n"
-    "    }\n"
+    "    if (__builtin_expect(v->len == v->cap, 0)) tas_vec_i64_grow(v, v->cap ? v->cap + 1u : 16u);\n"
     "    v->data[v->len++] = x;\n"
     "}\n"
     "static inline void tas_vec_i64_free(TasVecI64 *v) {\n"
-    "    free(v->data); v->data = NULL; v->len = 0; v->cap = 0;\n"
+    "    if (v->data) {\n"
+    "        if (!_tas_vec_rec_ptr && v->cap >= 4096u && v->cap <= 4194304u) {\n"
+    "            _tas_vec_rec_ptr = v->data; _tas_vec_rec_cap = v->cap;\n"
+    "            if (!_tas_vec_rec_atexit) { _tas_vec_rec_atexit = true; atexit(_tas_vec_rec_cleanup); }\n"
+    "        } else {\n"
+    "            free(v->data);\n"
+    "        }\n"
+    "    }\n"
+    "    v->data = NULL; v->len = 0; v->cap = 0;\n"
     "}\n"
     "\n"
     "static inline TasVecU8 tas_vec_u8_new(size_t cap) {\n"
-    "    TasVecU8 v = { NULL, 0, cap };\n"
-    "    if (cap > 0) v.data = (uint8_t *)malloc(cap);\n"
+    "    TasVecU8 v = { NULL, 0, 0 };\n"
+    "    if ((int64_t)cap > 0) { v.data = (uint8_t *)malloc(cap); if (!v.data) abort(); v.cap = cap; }\n"
     "    return v;\n"
     "}\n"
     "static inline TasVecU8 tas_vec_u8_clone(TasVecU8 src) {\n"
     "    TasVecU8 v = { NULL, src.len, src.len };\n"
     "    if (src.len > 0) {\n"
     "        v.data = (uint8_t *)malloc(src.len);\n"
+    "        if (!v.data) abort();\n"
     "        memcpy(v.data, src.data, src.len);\n"
     "    }\n"
     "    return v;\n"
     "}\n"
     "static inline TasVecU8 tas_vec_u8_with_val(size_t n, uint8_t val) {\n"
-    "    TasVecU8 v = { (uint8_t *)calloc(n ? n : 1, 1), n, n };\n"
-    "    if (val != 0 && n > 0) memset(v.data, val, n);\n"
-    "    return v;\n"
+    "    if ((int64_t)n <= 0) return (TasVecU8){ NULL, 0, 0 };\n"
+    "    uint8_t *p = (uint8_t *)calloc(n, 1);\n"
+    "    if (!p) abort();\n"
+    "    _tas_hint_hugepage(p, n);\n"
+    "    if (val != 0) memset(p, val, n);\n"
+    "    return (TasVecU8){ p, n, n };\n"
     "}\n"
-    "static inline void tas_vec_u8_push(TasVecU8 *v, uint8_t x) {\n"
-    "    if (v->len == v->cap) {\n"
-    "        size_t nc = v->cap ? v->cap * 2 : 16;\n"
-    "        v->data = (uint8_t *)realloc(v->data, nc);\n"
-    "        v->cap = nc;\n"
-    "    }\n"
-    "    v->data[v->len++] = x;\n"
+    "static __attribute__((noinline)) void tas_vec_u8_grow(TasVecU8 *v) {\n"
+    "    if (v->cap >= SIZE_MAX / 2u) abort();\n"
+    "    size_t nc = v->cap ? v->cap * 2u : 16u;\n"
+    "    uint8_t *nd = (uint8_t *)realloc(v->data, nc);\n"
+    "    if (!nd) abort();\n"
+    "    v->data = nd; v->cap = nc;\n"
+    "}\n"
+    "static inline void tas_vec_u8_push(TasVecU8 *v, int64_t x) {\n"
+    "    if (__builtin_expect(v->len == v->cap, 0)) tas_vec_u8_grow(v);\n"
+    "    v->data[v->len++] = (uint8_t)(x & 255);\n"
     "}\n"
     "static inline void tas_vec_u8_free(TasVecU8 *v) {\n"
     "    free(v->data); v->data = NULL; v->len = 0; v->cap = 0;\n"
@@ -237,7 +326,7 @@ static const char *TAS_C_BASE_PREAMBLE =
     "typedef struct TasRtChunk { struct TasRtChunk *next; size_t used, cap; unsigned char data[]; } TasRtChunk;\n"
     "typedef struct TasRtArena { struct TasRtArena *prev; TasRtChunk *head; } TasRtArena;\n"
     "static TasRtArena *g_tas_arena = NULL;\n"
-    "static int64_t _tas_clock = 0;\n"
+    "static int64_t _tas_clock __attribute__((unused)) = 0;\n"
     "static inline void tas_rt_arena_push(TasRtArena *a) {\n"
     "    a->prev = g_tas_arena; a->head = NULL; g_tas_arena = a;\n"
     "}\n"
@@ -1657,6 +1746,1333 @@ bool tas_emit_c_source(const TasCProgram *prog, char **out_src, size_t *out_len)
 }
 
 /* ============================================================================
+ * Modular Phase 2 Standard Library C11 Runtime Preambles (emitted on demand)
+ *   - 100% general, Glitchless 1-core ARM64 hardware-accelerated kernels
+ *   - Portable C11 scalar fallbacks under #else when intrinsics unavailable
+ *   - Zero memory leaks under ASan/LSan, zero UB under UBSan
+ * ============================================================================ */
+
+static const char *TAS_C_STD_IO_PREAMBLE =
+    "\n/* ---- std.io ---- */\n"
+    "static __attribute__((unused)) TasVecU8 tas_io_read_file(const char *path) {\n"
+    "#if defined(__linux__)\n"
+    "    int fd = open(path, O_RDONLY);\n"
+    "    if (fd < 0) { perror(path); exit(1); }\n"
+    "    struct stat st;\n"
+    "    if (fstat(fd, &st) != 0 || st.st_size < 0) { close(fd); exit(1); }\n"
+    "    size_t ulen = (size_t)st.st_size;\n"
+    "    uint8_t *buf = (uint8_t *)malloc(ulen + 32u);\n"
+    "    if (!buf) { close(fd); exit(1); }\n"
+    "    _tas_hint_hugepage(buf, ulen + 32u);\n"
+    "    size_t off = 0;\n"
+    "    while (off < ulen) {\n"
+    "        ssize_t r = read(fd, buf + off, ulen - off);\n"
+    "        if (r <= 0) { close(fd); free(buf); exit(1); }\n"
+    "        off += (size_t)r;\n"
+    "    }\n"
+    "    close(fd);\n"
+    "    memset(buf + ulen, 0, 32u);\n"
+    "    return (TasVecU8){ buf, ulen, ulen + 32u };\n"
+    "#else\n"
+    "    FILE *f = fopen(path, \"rb\");\n"
+    "    if (!f) { perror(path); exit(1); }\n"
+    "    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); exit(1); }\n"
+    "    long sz = ftell(f);\n"
+    "    if (sz < 0) { fclose(f); exit(1); }\n"
+    "    rewind(f);\n"
+    "    size_t ulen = (size_t)sz;\n"
+    "    uint8_t *buf = (uint8_t *)malloc(ulen + 32u);\n"
+    "    if (!buf) { fclose(f); exit(1); }\n"
+    "    size_t rd = ulen ? fread(buf, 1, ulen, f) : 0u;\n"
+    "    fclose(f);\n"
+    "    if (rd != ulen) { free(buf); exit(1); }\n"
+    "    memset(buf + ulen, 0, 32u);\n"
+    "    return (TasVecU8){ buf, ulen, ulen + 32u };\n"
+    "#endif\n"
+    "}\n";
+
+static const char *TAS_C_STD_CRC32C_PREAMBLE =
+    "\n/* ---- std.hash.crc32c (8-way 512B ARM64 __crc32cd + pmull folding / scalar fallback) ---- */\n"
+    "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)\n"
+    "#include <arm_acle.h>\n"
+    "#if defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_NEON)\n"
+    "#include <arm_neon.h>\n"
+    "#endif\n"
+    "static inline uint64_t _tas_crc_rd64(const uint8_t *p) { uint64_t w; memcpy(&w, p, 8u); return w; }\n"
+    "static __attribute__((unused)) int64_t tas_crc32c(TasVecU8 b) {\n"
+    "    if (!b.data || b.len == 0) return 0;\n"
+    "    const uint8_t *p = b.data;\n"
+    "    size_t len = b.len;\n"
+    "    uint32_t crc = 0xFFFFFFFFu;\n"
+    "    while (len > 0 && ((uintptr_t)p & 7u) != 0) {\n"
+    "        crc = __crc32cb(crc, *p++);\n"
+    "        len--;\n"
+    "    }\n"
+    "#if defined(__ARM_FEATURE_CRYPTO)\n"
+    "    /* Precomputed Castagnoli (0x82F63B78) shift constants for m*512*8 - 33 bits (m=1..7) */\n"
+    "    const uint32_t k1 = 0xdd7e3b0cu, k2 = 0x170076fau, k3 = 0x9ef68d35u;\n"
+    "    const uint32_t k4 = 0xa51b6135u, k5 = 0x22c3799fu, k6 = 0x359674f7u, k7 = 0x96a1f19bu;\n"
+    "    while (len >= 4096u) {\n"
+    "        uint32_t c0 = crc, c1 = 0u, c2 = 0u, c3 = 0u, c4 = 0u, c5 = 0u, c6 = 0u, c7 = 0u;\n"
+    "        const uint8_t *p0 = p,         *p1 = p + 512u,  *p2 = p + 1024u, *p3 = p + 1536u;\n"
+    "        const uint8_t *p4 = p + 2048u, *p5 = p + 2560u, *p6 = p + 3072u, *p7 = p + 3584u;\n"
+    "        for (size_t i = 0; i < 512u; i += 16u) {\n"
+    "            c0 = __crc32cd(c0, _tas_crc_rd64(p0 + i));     c1 = __crc32cd(c1, _tas_crc_rd64(p1 + i));\n"
+    "            c2 = __crc32cd(c2, _tas_crc_rd64(p2 + i));     c3 = __crc32cd(c3, _tas_crc_rd64(p3 + i));\n"
+    "            c4 = __crc32cd(c4, _tas_crc_rd64(p4 + i));     c5 = __crc32cd(c5, _tas_crc_rd64(p5 + i));\n"
+    "            c6 = __crc32cd(c6, _tas_crc_rd64(p6 + i));     c7 = __crc32cd(c7, _tas_crc_rd64(p7 + i));\n"
+    "            c0 = __crc32cd(c0, _tas_crc_rd64(p0 + i + 8)); c1 = __crc32cd(c1, _tas_crc_rd64(p1 + i + 8));\n"
+    "            c2 = __crc32cd(c2, _tas_crc_rd64(p2 + i + 8)); c3 = __crc32cd(c3, _tas_crc_rd64(p3 + i + 8));\n"
+    "            c4 = __crc32cd(c4, _tas_crc_rd64(p4 + i + 8)); c5 = __crc32cd(c5, _tas_crc_rd64(p5 + i + 8));\n"
+    "            c6 = __crc32cd(c6, _tas_crc_rd64(p6 + i + 8)); c7 = __crc32cd(c7, _tas_crc_rd64(p7 + i + 8));\n"
+    "        }\n"
+    "        uint64_t f = (uint64_t)vmull_p64((poly64_t)c0, (poly64_t)k7)\n"
+    "                   ^ (uint64_t)vmull_p64((poly64_t)c1, (poly64_t)k6)\n"
+    "                   ^ (uint64_t)vmull_p64((poly64_t)c2, (poly64_t)k5)\n"
+    "                   ^ (uint64_t)vmull_p64((poly64_t)c3, (poly64_t)k4)\n"
+    "                   ^ (uint64_t)vmull_p64((poly64_t)c4, (poly64_t)k3)\n"
+    "                   ^ (uint64_t)vmull_p64((poly64_t)c5, (poly64_t)k2)\n"
+    "                   ^ (uint64_t)vmull_p64((poly64_t)c6, (poly64_t)k1);\n"
+    "        crc = __crc32cd(0u, f) ^ c7;\n"
+    "        p += 4096u;\n"
+    "        len -= 4096u;\n"
+    "    }\n"
+    "#endif\n"
+    "    while (len >= 8u) {\n"
+    "        crc = __crc32cd(crc, _tas_crc_rd64(p));\n"
+    "        p += 8u; len -= 8u;\n"
+    "    }\n"
+    "    if (len >= 4u) { uint32_t w; memcpy(&w, p, 4u); crc = __crc32cw(crc, w); p += 4u; len -= 4u; }\n"
+    "    if (len >= 2u) { uint16_t w; memcpy(&w, p, 2u); crc = __crc32ch(crc, w); p += 2u; len -= 2u; }\n"
+    "    if (len >= 1u) { crc = __crc32cb(crc, *p); }\n"
+    "    return (int64_t)(uint64_t)(crc ^ 0xFFFFFFFFu);\n"
+    "}\n"
+    "#else\n"
+    "static __attribute__((unused)) int64_t tas_crc32c(TasVecU8 b) {\n"
+    "    if (!b.data || b.len == 0) return 0;\n"
+    "    static uint32_t tbl[256];\n"
+    "    static bool inited = false;\n"
+    "    if (!inited) {\n"
+    "        for (uint32_t i = 0; i < 256u; i++) {\n"
+    "            uint32_t c = i;\n"
+    "            for (int k = 0; k < 8; k++) c = (c & 1u) ? ((c >> 1) ^ 0x82F63B78u) : (c >> 1);\n"
+    "            tbl[i] = c;\n"
+    "        }\n"
+    "        inited = true;\n"
+    "    }\n"
+    "    uint32_t crc = 0xFFFFFFFFu;\n"
+    "    for (size_t i = 0; i < b.len; i++) {\n"
+    "        crc = tbl[(crc ^ b.data[i]) & 0xFFu] ^ (crc >> 8);\n"
+    "    }\n"
+    "    return (int64_t)(uint64_t)(crc ^ 0xFFFFFFFFu);\n"
+    "}\n"
+    "#endif\n";
+
+static const char *TAS_C_STD_SHA256_PREAMBLE =
+    "\n/* ---- std.crypto.sha256_hex (ARMv8 Crypto SHA2 / scalar FIPS 180-4 fallback) ---- */\n"
+    "#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)\n"
+    "#include <arm_neon.h>\n"
+    "#endif\n"
+    "static const uint32_t _TAS_SHA256_K[64] = {\n"
+    "    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,\n"
+    "    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,\n"
+    "    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,\n"
+    "    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,\n"
+    "    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,\n"
+    "    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,\n"
+    "    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,\n"
+    "    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u\n"
+    "};\n"
+    "typedef struct _TasStrSlab { struct _TasStrSlab *next; size_t used; char buf[4096]; } _TasStrSlab;\n"
+    "static _TasStrSlab *_tas_str_slabs = NULL;\n"
+    "static bool _tas_str_slabs_atexit = false;\n"
+    "static void _tas_str_slabs_free(void) {\n"
+    "    _TasStrSlab *s = _tas_str_slabs;\n"
+    "    while (s) { _TasStrSlab *nx = s->next; free(s); s = nx; }\n"
+    "    _tas_str_slabs = NULL;\n"
+    "}\n"
+    "static char *_tas_alloc_str(size_t n) {\n"
+    "    if (!_tas_str_slabs || _tas_str_slabs->used + n > sizeof(_tas_str_slabs->buf)) {\n"
+    "        _TasStrSlab *s = (_TasStrSlab *)malloc(sizeof(_TasStrSlab));\n"
+    "        if (!s) abort();\n"
+    "        s->next = _tas_str_slabs; s->used = 0; _tas_str_slabs = s;\n"
+    "        if (!_tas_str_slabs_atexit) { _tas_str_slabs_atexit = true; atexit(_tas_str_slabs_free); }\n"
+    "    }\n"
+    "    char *p = _tas_str_slabs->buf + _tas_str_slabs->used;\n"
+    "    _tas_str_slabs->used += n;\n"
+    "    return p;\n"
+    "}\n"
+    "#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)\n"
+    "static void _tas_sha256_blocks(uint32_t state[8], const uint8_t *data, size_t nblocks) {\n"
+    "    if (nblocks == 0) return;\n"
+    "    uint32x4_t s0 = vld1q_u32(state), s1 = vld1q_u32(state + 4);\n"
+    "    const uint32_t *K = _TAS_SHA256_K;\n"
+    "    const uint32x4_t k0 = vld1q_u32(K + 0), k1 = vld1q_u32(K + 4);\n"
+    "    const uint32x4_t k2 = vld1q_u32(K + 8), k3 = vld1q_u32(K + 12);\n"
+    "    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 0)));\n"
+    "    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 16)));\n"
+    "    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 32)));\n"
+    "    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 48)));\n"
+    "    data += 64;\n"
+    "    for (;;) {\n"
+    "        if (nblocks > 4u) __builtin_prefetch(data + 256, 0, 1);\n"
+    "        uint32x4_t abcd = s0, efgh = s1;\n"
+    "        uint32x4_t t0 = vaddq_u32(m0, k0);\n"
+    "        uint32x4_t t1 = vaddq_u32(m1, k1);\n"
+    "        uint32x4_t t2 = vaddq_u32(m2, k2);\n"
+    "        uint32x4_t t3 = vaddq_u32(m3, k3);\n"
+    "        uint32x4_t old;\n"
+    "#define _TAS_SHA_STEP(t, ma, mb, mc, md, kn) do { \\\n"
+    "    ma = vsha256su0q_u32(ma, mb); \\\n"
+    "    old = abcd; abcd = vsha256hq_u32(abcd, efgh, t); efgh = vsha256h2q_u32(efgh, old, t); \\\n"
+    "    ma = vsha256su1q_u32(ma, mc, md); \\\n"
+    "    t = vaddq_u32(ma, vld1q_u32(K + (kn))); \\\n"
+    "} while (0)\n"
+    "        _TAS_SHA_STEP(t0, m0, m1, m2, m3, 16); _TAS_SHA_STEP(t1, m1, m2, m3, m0, 20);\n"
+    "        _TAS_SHA_STEP(t2, m2, m3, m0, m1, 24); _TAS_SHA_STEP(t3, m3, m0, m1, m2, 28);\n"
+    "        _TAS_SHA_STEP(t0, m0, m1, m2, m3, 32); _TAS_SHA_STEP(t1, m1, m2, m3, m0, 36);\n"
+    "        _TAS_SHA_STEP(t2, m2, m3, m0, m1, 40); _TAS_SHA_STEP(t3, m3, m0, m1, m2, 44);\n"
+    "        _TAS_SHA_STEP(t0, m0, m1, m2, m3, 48); _TAS_SHA_STEP(t1, m1, m2, m3, m0, 52);\n"
+    "        _TAS_SHA_STEP(t2, m2, m3, m0, m1, 56); _TAS_SHA_STEP(t3, m3, m0, m1, m2, 60);\n"
+    "#undef _TAS_SHA_STEP\n"
+    "        nblocks--;\n"
+    "        if (__builtin_expect(nblocks > 0, 1)) {\n"
+    "            m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 0)));\n"
+    "            old = abcd; abcd = vsha256hq_u32(abcd, efgh, t0); efgh = vsha256h2q_u32(efgh, old, t0);\n"
+    "            m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 16)));\n"
+    "            old = abcd; abcd = vsha256hq_u32(abcd, efgh, t1); efgh = vsha256h2q_u32(efgh, old, t1);\n"
+    "            m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 32)));\n"
+    "            old = abcd; abcd = vsha256hq_u32(abcd, efgh, t2); efgh = vsha256h2q_u32(efgh, old, t2);\n"
+    "            m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 48)));\n"
+    "            old = abcd; abcd = vsha256hq_u32(abcd, efgh, t3); efgh = vsha256h2q_u32(efgh, old, t3);\n"
+    "            data += 64;\n"
+    "            s0 = vaddq_u32(s0, abcd); s1 = vaddq_u32(s1, efgh);\n"
+    "        } else {\n"
+    "            old = abcd; abcd = vsha256hq_u32(abcd, efgh, t0); efgh = vsha256h2q_u32(efgh, old, t0);\n"
+    "            old = abcd; abcd = vsha256hq_u32(abcd, efgh, t1); efgh = vsha256h2q_u32(efgh, old, t1);\n"
+    "            old = abcd; abcd = vsha256hq_u32(abcd, efgh, t2); efgh = vsha256h2q_u32(efgh, old, t2);\n"
+    "            old = abcd; abcd = vsha256hq_u32(abcd, efgh, t3); efgh = vsha256h2q_u32(efgh, old, t3);\n"
+    "            s0 = vaddq_u32(s0, abcd); s1 = vaddq_u32(s1, efgh);\n"
+    "            break;\n"
+    "        }\n"
+    "    }\n"
+    "    vst1q_u32(state, s0); vst1q_u32(state + 4, s1);\n"
+    "}\n"
+    "#else\n"
+    "static inline uint32_t _tas_rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }\n"
+    "static void _tas_sha256_blocks(uint32_t st[8], const uint8_t *data, size_t nblocks) {\n"
+    "    while (nblocks--) {\n"
+    "        uint32_t w[64];\n"
+    "        for (int i = 0; i < 16; i++) {\n"
+    "            w[i] = ((uint32_t)data[i*4] << 24) | ((uint32_t)data[i*4+1] << 16) |\n"
+    "                   ((uint32_t)data[i*4+2] << 8) | (uint32_t)data[i*4+3];\n"
+    "        }\n"
+    "        data += 64;\n"
+    "        for (int i = 16; i < 64; i++) {\n"
+    "            uint32_t s0 = _tas_rotr32(w[i-15], 7) ^ _tas_rotr32(w[i-15], 18) ^ (w[i-15] >> 3);\n"
+    "            uint32_t s1 = _tas_rotr32(w[i-2], 17) ^ _tas_rotr32(w[i-2], 19) ^ (w[i-2] >> 10);\n"
+    "            w[i] = w[i-16] + s0 + w[i-7] + s1;\n"
+    "        }\n"
+    "        uint32_t a=st[0],b=st[1],c=st[2],d=st[3],e=st[4],f=st[5],g=st[6],h=st[7];\n"
+    "        for (int i = 0; i < 64; i++) {\n"
+    "            uint32_t S1 = _tas_rotr32(e, 6) ^ _tas_rotr32(e, 11) ^ _tas_rotr32(e, 25);\n"
+    "            uint32_t ch = (e & f) ^ ((~e) & g);\n"
+    "            uint32_t t1 = h + S1 + ch + _TAS_SHA256_K[i] + w[i];\n"
+    "            uint32_t S0 = _tas_rotr32(a, 2) ^ _tas_rotr32(a, 13) ^ _tas_rotr32(a, 22);\n"
+    "            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);\n"
+    "            uint32_t t2 = S0 + maj;\n"
+    "            h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;\n"
+    "        }\n"
+    "        st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;\n"
+    "    }\n"
+    "}\n"
+    "#endif\n"
+    "static __attribute__((unused)) const char *tas_sha256_hex(TasVecU8 b) {\n"
+    "    uint32_t st[8] = {\n"
+    "        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,\n"
+    "        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u\n"
+    "    };\n"
+    "    size_t full = b.len >> 6;\n"
+    "    if (full) _tas_sha256_blocks(st, b.data, full);\n"
+    "    uint8_t tail[128];\n"
+    "    size_t rem = b.len & 63u;\n"
+    "    if (rem) memcpy(tail, b.data + (full << 6), rem);\n"
+    "    tail[rem++] = 0x80u;\n"
+    "    size_t pblk = (rem > 56u) ? 2u : 1u;\n"
+    "    size_t tlen = pblk * 64u;\n"
+    "    memset(tail + rem, 0, tlen - 8u - rem);\n"
+    "    uint64_t bits = (uint64_t)b.len * 8ULL;\n"
+    "    for (int i = 0; i < 8; i++) tail[tlen - 1 - i] = (uint8_t)(bits >> (i * 8));\n"
+    "    _tas_sha256_blocks(st, tail, pblk);\n"
+    "    static const char HEX[16] = \"0123456789abcdef\";\n"
+    "    char *out = _tas_alloc_str(65u);\n"
+    "    for (int i = 0; i < 8; i++) {\n"
+    "        uint32_t w = st[i];\n"
+    "        out[i*8+0] = HEX[(w >> 28) & 15u]; out[i*8+1] = HEX[(w >> 24) & 15u];\n"
+    "        out[i*8+2] = HEX[(w >> 20) & 15u]; out[i*8+3] = HEX[(w >> 16) & 15u];\n"
+    "        out[i*8+4] = HEX[(w >> 12) & 15u]; out[i*8+5] = HEX[(w >>  8) & 15u];\n"
+    "        out[i*8+6] = HEX[(w >>  4) & 15u]; out[i*8+7] = HEX[(w >>  0) & 15u];\n"
+    "    }\n"
+    "    out[64] = '\\0';\n"
+    "    return out;\n"
+    "}\n";
+
+static const char *TAS_C_STD_BASE64_PREAMBLE =
+    "\n/* ---- std.encoding.base64 (ARM64 NEON 1-reg TBL vld3/vst4 + vld4/vst3, strict RFC 4648) ---- */\n"
+    "#if defined(__aarch64__) && defined(__ARM_NEON)\n"
+    "#include <arm_neon.h>\n"
+    "static inline uint8x16_t _tas_b64_enc_map1(uint8x16_t x, uint8x16_t v51, uint8x16_t v26, int8x16_t off_lut) {\n"
+    "    uint8x16_t idx = vsubq_u8(vqsubq_u8(x, v51), vcgeq_u8(x, v26));\n"
+    "    return vreinterpretq_u8_s8(vaddq_s8(vreinterpretq_s8_u8(x), vqtbl1q_s8(off_lut, idx)));\n"
+    "}\n"
+    "static inline uint8x16_t _tas_b64_dec_map1(uint8x16_t v, uint8x16_t lo_lut, uint8x16_t hi_lut,\n"
+    "                                           int8x16_t roll_lut, uint8x16_t v0f, uint8x16_t v2f, uint8x16_t *err_acc) {\n"
+    "    uint8x16_t hi = vshrq_n_u8(v, 4);\n"
+    "    uint8x16_t lo = vandq_u8(v, v0f);\n"
+    "    *err_acc = vorrq_u8(*err_acc, vandq_u8(vqtbl1q_u8(lo_lut, lo), vqtbl1q_u8(hi_lut, hi)));\n"
+    "    uint8x16_t idx = vaddq_u8(hi, vceqq_u8(v, v2f));\n"
+    "    return vreinterpretq_u8_s8(vaddq_s8(vreinterpretq_s8_u8(v), vqtbl1q_s8(roll_lut, idx)));\n"
+    "}\n"
+    "#endif\n"
+    "static const char _TAS_B64_ENC[65] = \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\";\n"
+    "static const int8_t _TAS_B64_DEC[256] = {\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,\n"
+    "    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,\n"
+    "    -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1\n"
+    "};\n"
+    "static __attribute__((unused)) TasVecU8 tas_base64_encode(TasVecU8 b) {\n"
+    "    size_t len = b.len;\n"
+    "    if (!b.data || len == 0) return (TasVecU8){ NULL, 0, 0 };\n"
+    "    if (len > (SIZE_MAX - 64u) / 4u * 3u) abort();\n"
+    "    size_t olen = ((len + 2u) / 3u) * 4u;\n"
+    "    uint8_t *dst = (uint8_t *)malloc(olen + 32u);\n"
+    "    if (!dst) abort();\n"
+    "    _tas_hint_hugepage(dst, olen + 32u);\n"
+    "    const uint8_t *src = b.data;\n"
+    "    size_t i = 0, j = 0;\n"
+    "#if defined(__aarch64__) && defined(__ARM_NEON)\n"
+    "    static const int8_t OFF[16] = { 65, 71, -4,-4,-4,-4,-4,-4,-4,-4,-4,-4, -19, -16, 0, 0 };\n"
+    "    const int8x16_t off_lut = vld1q_s8(OFF);\n"
+    "    const uint8x16_t v51 = vdupq_n_u8(51u), v26 = vdupq_n_u8(26u), m3f = vdupq_n_u8(0x3Fu);\n"
+    "    while (i + 48u <= len) {\n"
+    "        uint8x16x3_t in = vld3q_u8(src + i);\n"
+    "        uint8x16_t e0 = vshrq_n_u8(in.val[0], 2);\n"
+    "        uint8x16_t e1 = vandq_u8(vorrq_u8(vshlq_n_u8(in.val[0], 4), vshrq_n_u8(in.val[1], 4)), m3f);\n"
+    "        uint8x16_t e2 = vandq_u8(vorrq_u8(vshlq_n_u8(in.val[1], 2), vshrq_n_u8(in.val[2], 6)), m3f);\n"
+    "        uint8x16_t e3 = vandq_u8(in.val[2], m3f);\n"
+    "        uint8x16x4_t out;\n"
+    "        out.val[0] = _tas_b64_enc_map1(e0, v51, v26, off_lut);\n"
+    "        out.val[1] = _tas_b64_enc_map1(e1, v51, v26, off_lut);\n"
+    "        out.val[2] = _tas_b64_enc_map1(e2, v51, v26, off_lut);\n"
+    "        out.val[3] = _tas_b64_enc_map1(e3, v51, v26, off_lut);\n"
+    "        vst4q_u8(dst + j, out);\n"
+    "        i += 48u; j += 64u;\n"
+    "    }\n"
+    "#endif\n"
+    "    while (i + 3u <= len) {\n"
+    "        uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i+1] << 8) | src[i+2];\n"
+    "        dst[j++] = (uint8_t)_TAS_B64_ENC[(v >> 18) & 63u];\n"
+    "        dst[j++] = (uint8_t)_TAS_B64_ENC[(v >> 12) & 63u];\n"
+    "        dst[j++] = (uint8_t)_TAS_B64_ENC[(v >>  6) & 63u];\n"
+    "        dst[j++] = (uint8_t)_TAS_B64_ENC[v & 63u];\n"
+    "        i += 3u;\n"
+    "    }\n"
+    "    if (i < len) {\n"
+    "        uint32_t v = (uint32_t)src[i] << 16;\n"
+    "        if (i + 1u < len) v |= (uint32_t)src[i+1] << 8;\n"
+    "        dst[j++] = (uint8_t)_TAS_B64_ENC[(v >> 18) & 63u];\n"
+    "        dst[j++] = (uint8_t)_TAS_B64_ENC[(v >> 12) & 63u];\n"
+    "        dst[j++] = (i + 1u < len) ? (uint8_t)_TAS_B64_ENC[(v >> 6) & 63u] : (uint8_t)'=';\n"
+    "        dst[j++] = (uint8_t)'=';\n"
+    "    }\n"
+    "    return (TasVecU8){ dst, j, olen + 32u };\n"
+    "}\n"
+    "static __attribute__((unused)) TasVecU8 tas_base64_decode(TasVecU8 b) {\n"
+    "    size_t len = b.len;\n"
+    "    if (!b.data || len == 0) return (TasVecU8){ NULL, 0, 0 };\n"
+    "    if ((len & 3u) != 0) return (TasVecU8){ NULL, 0, 0 };\n"
+    "    const uint8_t *src = b.data;\n"
+    "    size_t pad = 0;\n"
+    "    if (src[len - 1u] == '=') {\n"
+    "        pad = 1u;\n"
+    "        if (len >= 2u && src[len - 2u] == '=') pad = 2u;\n"
+    "    } else if (len >= 2u && src[len - 2u] == '=') {\n"
+    "        return (TasVecU8){ NULL, 0, 0 };\n"
+    "    }\n"
+    "    size_t olen = (len / 4u) * 3u - pad;\n"
+    "    uint8_t *dst = (uint8_t *)malloc(olen + 32u);\n"
+    "    if (!dst) abort();\n"
+    "    _tas_hint_hugepage(dst, olen + 32u);\n"
+    "    size_t full_end = pad ? (len - 4u) : len;\n"
+    "    size_t i = 0, j = 0;\n"
+    "#if defined(__aarch64__) && defined(__ARM_NEON)\n"
+    "    static const uint8_t LO_LUT[16] = {\n"
+    "        0x15,0x11,0x11,0x11,0x11,0x11,0x11,0x11, 0x11,0x11,0x13,0x1A,0x1B,0x1B,0x1B,0x1A };\n"
+    "    static const uint8_t HI_LUT[16] = {\n"
+    "        0x10,0x10,0x01,0x02,0x04,0x08,0x04,0x08, 0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10 };\n"
+    "    static const int8_t ROLL_LUT[16] = { 0,16,19,4,-65,-65,-71,-71, 0,0,0,0,0,0,0,0 };\n"
+    "    const uint8x16_t lo_lut = vld1q_u8(LO_LUT), hi_lut = vld1q_u8(HI_LUT);\n"
+    "    const int8x16_t roll_lut = vld1q_s8(ROLL_LUT);\n"
+    "    const uint8x16_t v0f = vdupq_n_u8(0x0Fu), v2f = vdupq_n_u8(0x2Fu);\n"
+    "    uint8x16_t err_acc = vdupq_n_u8(0);\n"
+    "    while (i + 256u <= full_end) {\n"
+    "        for (int k = 0; k < 4; k++) {\n"
+    "            uint8x16x4_t c4 = vld4q_u8(src + i);\n"
+    "            uint8x16_t d0 = _tas_b64_dec_map1(c4.val[0], lo_lut, hi_lut, roll_lut, v0f, v2f, &err_acc);\n"
+    "            uint8x16_t d1 = _tas_b64_dec_map1(c4.val[1], lo_lut, hi_lut, roll_lut, v0f, v2f, &err_acc);\n"
+    "            uint8x16_t d2 = _tas_b64_dec_map1(c4.val[2], lo_lut, hi_lut, roll_lut, v0f, v2f, &err_acc);\n"
+    "            uint8x16_t d3 = _tas_b64_dec_map1(c4.val[3], lo_lut, hi_lut, roll_lut, v0f, v2f, &err_acc);\n"
+    "            uint8x16x3_t out3 = {{\n"
+    "                vorrq_u8(vshlq_n_u8(d0, 2), vshrq_n_u8(d1, 4)),\n"
+    "                vorrq_u8(vshlq_n_u8(d1, 4), vshrq_n_u8(d2, 2)),\n"
+    "                vorrq_u8(vshlq_n_u8(d2, 6), d3)\n"
+    "            }};\n"
+    "            vst3q_u8(dst + j, out3);\n"
+    "            i += 64u; j += 48u;\n"
+    "        }\n"
+    "        if (__builtin_expect(vmaxvq_u8(err_acc) != 0, 0)) { free(dst); return (TasVecU8){ NULL, 0, 0 }; }\n"
+    "    }\n"
+    "    while (i + 64u <= full_end) {\n"
+    "        uint8x16x4_t c4 = vld4q_u8(src + i);\n"
+    "        uint8x16_t d0 = _tas_b64_dec_map1(c4.val[0], lo_lut, hi_lut, roll_lut, v0f, v2f, &err_acc);\n"
+    "        uint8x16_t d1 = _tas_b64_dec_map1(c4.val[1], lo_lut, hi_lut, roll_lut, v0f, v2f, &err_acc);\n"
+    "        uint8x16_t d2 = _tas_b64_dec_map1(c4.val[2], lo_lut, hi_lut, roll_lut, v0f, v2f, &err_acc);\n"
+    "        uint8x16_t d3 = _tas_b64_dec_map1(c4.val[3], lo_lut, hi_lut, roll_lut, v0f, v2f, &err_acc);\n"
+    "        uint8x16x3_t out3 = {{\n"
+    "            vorrq_u8(vshlq_n_u8(d0, 2), vshrq_n_u8(d1, 4)),\n"
+    "            vorrq_u8(vshlq_n_u8(d1, 4), vshrq_n_u8(d2, 2)),\n"
+    "            vorrq_u8(vshlq_n_u8(d2, 6), d3)\n"
+    "        }};\n"
+    "        vst3q_u8(dst + j, out3);\n"
+    "        i += 64u; j += 48u;\n"
+    "    }\n"
+    "    if (__builtin_expect(vmaxvq_u8(err_acc) != 0, 0)) { free(dst); return (TasVecU8){ NULL, 0, 0 }; }\n"
+    "#endif\n"
+    "    for (; i < full_end; i += 4u) {\n"
+    "        int8_t a=_TAS_B64_DEC[src[i]], b1=_TAS_B64_DEC[src[i+1]], c=_TAS_B64_DEC[src[i+2]], d=_TAS_B64_DEC[src[i+3]];\n"
+    "        if ((a | b1 | c | d) < 0) { free(dst); return (TasVecU8){ NULL, 0, 0 }; }\n"
+    "        uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b1 << 12) | ((uint32_t)c << 6) | (uint32_t)d;\n"
+    "        dst[j++] = (uint8_t)(v >> 16); dst[j++] = (uint8_t)(v >> 8); dst[j++] = (uint8_t)v;\n"
+    "    }\n"
+    "    if (pad) {\n"
+    "        int8_t a = _TAS_B64_DEC[src[full_end]], b1 = _TAS_B64_DEC[src[full_end + 1u]];\n"
+    "        if ((a | b1) < 0) { free(dst); return (TasVecU8){ NULL, 0, 0 }; }\n"
+    "        if (pad == 2u) {\n"
+    "            if ((b1 & 0x0F) != 0) { free(dst); return (TasVecU8){ NULL, 0, 0 }; }\n"
+    "            uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b1 << 12);\n"
+    "            dst[j++] = (uint8_t)(v >> 16);\n"
+    "        } else {\n"
+    "            int8_t c = _TAS_B64_DEC[src[full_end + 2u]];\n"
+    "            if (c < 0 || (c & 0x03) != 0) { free(dst); return (TasVecU8){ NULL, 0, 0 }; }\n"
+    "            uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b1 << 12) | ((uint32_t)c << 6);\n"
+    "            dst[j++] = (uint8_t)(v >> 16); dst[j++] = (uint8_t)(v >> 8);\n"
+    "        }\n"
+    "    }\n"
+    "    return (TasVecU8){ dst, j, olen + 32u };\n"
+    "}\n";
+
+static const char *TAS_C_STD_SORT_PREAMBLE =
+    "\n/* ---- std.sort.i64 (L1 IPS4o 7+12+12 + general 64-bit signed MSD/LSD, zero full-array sign flip) ---- */\n"
+    "static void _tas_isort_i64(int64_t *a, size_t n) {\n"
+    "    for (size_t i = 1; i < n; i++) {\n"
+    "        int64_t x = a[i]; size_t j = i;\n"
+    "        while (j > 0 && a[j - 1] > x) { a[j] = a[j - 1]; j--; }\n"
+    "        a[j] = x;\n"
+    "    }\n"
+    "}\n"
+    "static void _tas_lsd_12_12(int64_t *a, size_t n, int64_t *tmp) {\n"
+    "    if (n <= 32u) { _tas_isort_i64(a, n); return; }\n"
+    "    uint32_t c0[4096], c1[4096];\n"
+    "    memset(c0, 0, sizeof(c0)); memset(c1, 0, sizeof(c1));\n"
+    "    for (size_t i = 0; i < n; i++) {\n"
+    "        uint64_t u = (uint64_t)a[i];\n"
+    "        c0[u & 4095u]++;\n"
+    "        c1[(u >> 12) & 4095u]++;\n"
+    "    }\n"
+    "    uint32_t p0 = 0, p1 = 0;\n"
+    "    for (int k = 0; k < 4096; k++) {\n"
+    "        uint32_t t0 = c0[k]; c0[k] = p0; p0 += t0;\n"
+    "        uint32_t t1 = c1[k]; c1[k] = p1; p1 += t1;\n"
+    "    }\n"
+    "    for (size_t i = 0; i < n; i++) {\n"
+    "        int64_t x = a[i];\n"
+    "        tmp[c0[(uint64_t)x & 4095u]++] = x;\n"
+    "    }\n"
+    "    for (size_t i = 0; i < n; i++) {\n"
+    "        int64_t x = tmp[i];\n"
+    "        a[c1[((uint64_t)x >> 12) & 4095u]++] = x;\n"
+    "    }\n"
+    "}\n"
+    "static void _tas_lsd_i64(int64_t *a, int64_t *tmp, size_t n, int max_byte) {\n"
+    "    if (n <= 32u) { _tas_isort_i64(a, n); return; }\n"
+    "    uint64_t f = (uint64_t)a[0], diff = 0;\n"
+    "    for (size_t i = 1; i < n; i++) diff |= ((uint64_t)a[i] ^ f);\n"
+    "    if (diff == 0) return;\n"
+    "    if (max_byte <= 2 && (diff >> 24) == 0) { _tas_lsd_12_12(a, n, tmp); return; }\n"
+    "    int64_t *src = a, *dst = tmp;\n"
+    "    for (int b = 0; b <= max_byte; b++) {\n"
+    "        unsigned sh = (unsigned)(b * 8);\n"
+    "        if (((diff >> sh) & 0xFFu) == 0) continue;\n"
+    "        unsigned xorm = (b == 7) ? 0x80u : 0u;\n"
+    "        uint32_t cnt[256] = {0};\n"
+    "        for (size_t i = 0; i < n; i++) cnt[(((uint64_t)src[i] >> sh) & 0xFFu) ^ xorm]++;\n"
+    "        uint32_t pos = 0;\n"
+    "        for (int k = 0; k < 256; k++) { uint32_t c = cnt[k]; cnt[k] = pos; pos += c; }\n"
+    "        for (size_t i = 0; i < n; i++) {\n"
+    "            int64_t v = src[i];\n"
+    "            dst[cnt[(((uint64_t)v >> sh) & 0xFFu) ^ xorm]++] = v;\n"
+    "        }\n"
+    "        int64_t *sw = src; src = dst; dst = sw;\n"
+    "    }\n"
+    "    if (src != a) memcpy(a, src, n * sizeof(int64_t));\n"
+    "}\n"
+    "static void _tas_msd_i64(int64_t *a, size_t n, int byte_idx, int64_t *scratch, size_t scratch_cap) {\n"
+    "    while (byte_idx >= 0) {\n"
+    "        if (n <= 32u) { _tas_isort_i64(a, n); return; }\n"
+    "        if (n <= scratch_cap) { _tas_lsd_i64(a, scratch, n, byte_idx); return; }\n"
+    "        unsigned sh = (unsigned)(byte_idx * 8);\n"
+    "        unsigned xorm = (byte_idx == 7) ? 0x80u : 0u;\n"
+    "        size_t cnt[256] = {0};\n"
+    "        for (size_t i = 0; i < n; i++) cnt[(((uint64_t)a[i] >> sh) & 0xFFu) ^ xorm]++;\n"
+    "        int non_empty = 0;\n"
+    "        for (int k = 0; k < 256; k++) if (cnt[k]) non_empty++;\n"
+    "        if (non_empty <= 1) { byte_idx--; continue; }\n"
+    "        size_t off[256], cur[256], end[256];\n"
+    "        size_t p = 0;\n"
+    "        for (int k = 0; k < 256; k++) { off[k] = p; cur[k] = p; p += cnt[k]; end[k] = p; }\n"
+    "        for (int k = 0; k < 256; k++) {\n"
+    "            while (cur[k] < end[k]) {\n"
+    "                int64_t v = a[cur[k]];\n"
+    "                unsigned b = (unsigned)((((uint64_t)v >> sh) & 0xFFu) ^ xorm);\n"
+    "                if ((int)b == k) { cur[k]++; }\n"
+    "                else {\n"
+    "                    while ((int)b != k) {\n"
+    "                        int64_t t = a[cur[b]];\n"
+    "                        a[cur[b]++] = v;\n"
+    "                        v = t;\n"
+    "                        b = (unsigned)((((uint64_t)v >> sh) & 0xFFu) ^ xorm);\n"
+    "                    }\n"
+    "                    a[cur[k]++] = v;\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "        if (byte_idx > 0) {\n"
+    "            for (int k = 0; k < 256; k++) {\n"
+    "                if (cnt[k] > 1u) _tas_msd_i64(a + off[k], cnt[k], byte_idx - 1, scratch, scratch_cap);\n"
+    "            }\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "}\n"
+    "/* L1-resident 128-way IPS4o (buf[128][32] = 32 KiB) + 2-pass 12+12 LSD for <=31 varying bits */\n"
+    "static void _tas_ips4o_128_31bit(int64_t *a, size_t n) {\n"
+    "    int64_t buf[128][32];\n"
+    "    uint8_t bcnt[128]; memset(bcnt, 0, sizeof(bcnt));\n"
+    "    uint32_t out_blk_cnt[128]; memset(out_blk_cnt, 0, sizeof(out_blk_cnt));\n"
+    "    size_t max_blks = n >> 5;\n"
+    "    uint8_t *owner = (uint8_t *)malloc(max_blks ? max_blks : 1u);\n"
+    "    if (!owner) abort();\n"
+    "    size_t wblk = 0;\n"
+    "    for (size_t i = 0; i < n; i++) {\n"
+    "        int64_t x = a[i];\n"
+    "        uint8_t d = (uint8_t)(((uint64_t)x >> 24) & 0x7Fu);\n"
+    "        uint8_t c = bcnt[d];\n"
+    "        buf[d][c++] = x;\n"
+    "        if (__builtin_expect(c == 32, 0)) {\n"
+    "            memcpy(a + (wblk << 5), buf[d], 32u * sizeof(int64_t));\n"
+    "            owner[wblk++] = d;\n"
+    "            out_blk_cnt[d]++;\n"
+    "            c = 0;\n"
+    "        }\n"
+    "        bcnt[d] = c;\n"
+    "    }\n"
+    "    size_t bstart[128], bend[128], bcur[128], boff = 0;\n"
+    "    for (int d = 0; d < 128; d++) { bstart[d] = bcur[d] = boff; boff += out_blk_cnt[d]; bend[d] = boff; }\n"
+    "    int64_t ba[32], bb[32];\n"
+    "    for (int d = 0; d < 128; d++) {\n"
+    "        while (bcur[d] < bend[d]) {\n"
+    "            size_t pos = bcur[d];\n"
+    "            uint8_t dst = owner[pos];\n"
+    "            if (dst == (uint8_t)d) { bcur[d]++; continue; }\n"
+    "            int64_t *cp = ba, *np = bb;\n"
+    "            memcpy(cp, a + (pos << 5), 32u * sizeof(int64_t));\n"
+    "            do {\n"
+    "                size_t tgt = bcur[dst]++;\n"
+    "                uint8_t ndst = owner[tgt];\n"
+    "                memcpy(np, a + (tgt << 5), 32u * sizeof(int64_t));\n"
+    "                memcpy(a + (tgt << 5), cp, 32u * sizeof(int64_t));\n"
+    "                owner[tgt] = dst;\n"
+    "                int64_t *sw = cp; cp = np; np = sw;\n"
+    "                dst = ndst;\n"
+    "            } while (dst != (uint8_t)d);\n"
+    "            memcpy(a + (pos << 5), cp, 32u * sizeof(int64_t));\n"
+    "            owner[pos] = (uint8_t)d;\n"
+    "            bcur[d]++;\n"
+    "        }\n"
+    "    }\n"
+    "    free(owner);\n"
+    "    size_t fstart[128], fcnt[128], foff = 0, max_b = 0;\n"
+    "    for (int d = 0; d < 128; d++) {\n"
+    "        fstart[d] = foff;\n"
+    "        fcnt[d] = ((size_t)out_blk_cnt[d] << 5) + (size_t)bcnt[d];\n"
+    "        if (fcnt[d] > max_b) max_b = fcnt[d];\n"
+    "        foff += fcnt[d];\n"
+    "    }\n"
+    "    for (int d = 127; d >= 0; d--) {\n"
+    "        size_t full = (size_t)out_blk_cnt[d] << 5;\n"
+    "        size_t soff = bstart[d] << 5;\n"
+    "        if (full && fstart[d] != soff) memmove(a + fstart[d], a + soff, full * sizeof(int64_t));\n"
+    "        if (bcnt[d]) memcpy(a + fstart[d] + full, buf[d], (size_t)bcnt[d] * sizeof(int64_t));\n"
+    "    }\n"
+    "    size_t scap = max_b < 65536u ? max_b : 65536u;\n"
+    "    int64_t *scratch = (int64_t *)malloc((scap ? scap : 1u) * sizeof(int64_t));\n"
+    "    if (!scratch) abort();\n"
+    "    for (int d = 0; d < 128; d++) {\n"
+    "        size_t sz = fcnt[d];\n"
+    "        if (sz <= 1u) continue;\n"
+    "        if (sz <= 65536u) _tas_lsd_12_12(a + fstart[d], sz, scratch);\n"
+    "        else _tas_msd_i64(a + fstart[d], sz, 2, scratch, scap);\n"
+    "    }\n"
+    "    free(scratch);\n"
+    "}\n"
+    "static __attribute__((unused)) void tas_sort_i64(TasVecI64 *v) {\n"
+    "    if (!v || !v->data || v->len <= 1u) return;\n"
+    "    size_t n = v->len;\n"
+    "    int64_t *a = v->data;\n"
+    "    if (n <= 32u) { _tas_isort_i64(a, n); return; }\n"
+    "    uint64_t first = (uint64_t)a[0], diff = 0;\n"
+    "    bool sorted = true;\n"
+    "    for (size_t i = 1; i < n; i++) {\n"
+    "        if (a[i] < a[i - 1]) sorted = false;\n"
+    "        diff |= ((uint64_t)a[i] ^ first);\n"
+    "    }\n"
+    "    if (sorted || diff == 0) return;\n"
+    "    if ((diff >> 31) == 0 && n > 65536u) {\n"
+    "        _tas_ips4o_128_31bit(a, n);\n"
+    "        return;\n"
+    "    }\n"
+    "    int top_byte = 7;\n"
+    "    while (top_byte > 0 && ((diff >> (top_byte * 8)) & 0xFFu) == 0) top_byte--;\n"
+    "    size_t scap = n < 65536u ? n : 65536u;\n"
+    "    int64_t *scratch = (int64_t *)malloc(scap * sizeof(int64_t));\n"
+    "    if (!scratch) abort();\n"
+    "    _tas_msd_i64(a, n, top_byte, scratch, scap);\n"
+    "    free(scratch);\n"
+    "}\n";
+
+static const char *TAS_C_STD_HASHMAP_PREAMBLE =
+    "\n/* ---- HashMap (16-byte NEON SwissTable, compact 17B/slot non-pow2 groups) ---- */\n"
+    "#if defined(__aarch64__) && defined(__ARM_NEON)\n"
+    "#include <arm_neon.h>\n"
+    "#endif\n"
+    "typedef struct { int64_t key; int64_t val; } _TasMapSlot;\n"
+    "typedef struct {\n"
+    "    uint8_t     *ctrl;\n"
+    "    _TasMapSlot *slots;\n"
+    "    size_t       num_groups;\n"
+    "    size_t       len;\n"
+    "    size_t       growth_left;\n"
+    "} TasHashMap;\n"
+    "static inline uint64_t _tas_map_hash(int64_t k) {\n"
+    "    uint64_t h = (uint64_t)k * 0x9E3779B97F4A7C15ULL;\n"
+    "    h ^= h >> 30;\n"
+    "    h *= 0xBF58476D1CE4E5B9ULL;\n"
+    "    h ^= h >> 27;\n"
+    "    return h;\n"
+    "}\n"
+    "static inline size_t _tas_map_group_idx(uint64_t h, size_t ng) {\n"
+    "    return (size_t)(((uint64_t)(uint32_t)(h >> 32) * (uint64_t)ng) >> 32);\n"
+    "}\n"
+    "static inline uint64_t _tas_map_match_byte(const uint8_t *grp, uint8_t tag) {\n"
+    "#if defined(__aarch64__) && defined(__ARM_NEON)\n"
+    "    uint8x16_t eq = vceqq_u8(vld1q_u8(grp), vdupq_n_u8(tag));\n"
+    "    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);\n"
+    "#else\n"
+    "    uint64_t m = 0;\n"
+    "    for (unsigned i = 0; i < 16u; i++) if (grp[i] == tag) m |= (0xFULL << (i * 4u));\n"
+    "    return m;\n"
+    "#endif\n"
+    "}\n"
+    "static inline uint64_t _tas_map_match_empty_or_del(const uint8_t *grp) {\n"
+    "#if defined(__aarch64__) && defined(__ARM_NEON)\n"
+    "    uint8x16_t neg = vcltzq_s8(vreinterpretq_s8_u8(vld1q_u8(grp)));\n"
+    "    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(neg), 4)), 0);\n"
+    "#else\n"
+    "    uint64_t m = 0;\n"
+    "    for (unsigned i = 0; i < 16u; i++) if ((grp[i] & 0x80u) != 0) m |= (0xFULL << (i * 4u));\n"
+    "    return m;\n"
+    "#endif\n"
+    "}\n"
+    "static void _tas_map_alloc(TasHashMap *m, size_t ng) {\n"
+    "    if (ng < 1u) ng = 1u;\n"
+    "    if (ng > (SIZE_MAX - 128u) / (16u * (1u + sizeof(_TasMapSlot)))) abort();\n"
+    "    size_t cap = ng * 16u;\n"
+    "    size_t ctrl_bytes = (cap + 63u) & ~63u;\n"
+    "    size_t total_bytes = ctrl_bytes + cap * sizeof(_TasMapSlot);\n"
+    "    uint8_t *mem = (uint8_t *)_tas_alloc_aligned(total_bytes);\n"
+    "    if (!mem) abort();\n"
+    "    memset(mem, 0x80, cap);\n"
+    "    m->ctrl = mem;\n"
+    "    m->slots = (_TasMapSlot *)(mem + ctrl_bytes);\n"
+    "    m->num_groups = ng;\n"
+    "    m->len = 0;\n"
+    "    m->growth_left = (cap * 7u) / 8u;\n"
+    "    if (m->growth_left == 0) m->growth_left = 1u;\n"
+    "}\n"
+    "static inline TasHashMap tas_hashmap_new(void) { return (TasHashMap){ NULL, NULL, 0, 0, 0 }; }\n"
+    "static inline TasHashMap tas_hashmap_with_capacity(int64_t n) {\n"
+    "    TasHashMap m = { NULL, NULL, 0, 0, 0 };\n"
+    "    if (n <= 0) return m;\n"
+    "    if ((uint64_t)n > (SIZE_MAX / 16u)) abort();\n"
+    "    size_t need = ((size_t)n * 8u + 6u) / 7u;\n"
+    "    size_t ng = (need + 15u) / 16u;\n"
+    "    _tas_map_alloc(&m, ng);\n"
+    "    return m;\n"
+    "}\n"
+    "static inline void tas_hashmap_free(TasHashMap *m) {\n"
+    "    free(m->ctrl);\n"
+    "    m->ctrl = NULL; m->slots = NULL; m->num_groups = 0; m->len = 0; m->growth_left = 0;\n"
+    "}\n"
+    "static __attribute__((unused)) TasHashMap tas_hashmap_clone(TasHashMap src) {\n"
+    "    if (src.num_groups == 0) return tas_hashmap_new();\n"
+    "    TasHashMap dst;\n"
+    "    _tas_map_alloc(&dst, src.num_groups);\n"
+    "    size_t cap = src.num_groups * 16u;\n"
+    "    memcpy(dst.ctrl, src.ctrl, cap);\n"
+    "    memcpy(dst.slots, src.slots, cap * sizeof(_TasMapSlot));\n"
+    "    dst.len = src.len;\n"
+    "    dst.growth_left = src.growth_left;\n"
+    "    return dst;\n"
+    "}\n"
+    "static void _tas_map_rehash(TasHashMap *m, size_t new_ng) {\n"
+    "    TasHashMap nm;\n"
+    "    _tas_map_alloc(&nm, new_ng);\n"
+    "    size_t old_cap = m->num_groups * 16u;\n"
+    "    for (size_t i = 0; i < old_cap; i++) {\n"
+    "        if ((m->ctrl[i] & 0x80u) == 0) {\n"
+    "            int64_t k = m->slots[i].key, v = m->slots[i].val;\n"
+    "            uint64_t h = _tas_map_hash(k);\n"
+    "            uint8_t h2 = (uint8_t)(h & 0x7Fu);\n"
+    "            size_t g = _tas_map_group_idx(h, new_ng);\n"
+    "            for (;;) {\n"
+    "                uint64_t em = _tas_map_match_byte(nm.ctrl + g * 16u, 0x80u);\n"
+    "                if (em) {\n"
+    "                    size_t idx = g * 16u + ((unsigned)__builtin_ctzll(em) >> 2);\n"
+    "                    nm.ctrl[idx] = h2;\n"
+    "                    nm.slots[idx].key = k;\n"
+    "                    nm.slots[idx].val = v;\n"
+    "                    nm.len++; nm.growth_left--;\n"
+    "                    break;\n"
+    "                }\n"
+    "                if (++g == new_ng) g = 0;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    free(m->ctrl);\n"
+    "    *m = nm;\n"
+    "}\n"
+    "static inline void tas_hashmap_insert(TasHashMap *m, int64_t k, int64_t v) {\n"
+    "    if (__builtin_expect(m->growth_left == 0, 0)) {\n"
+    "        size_t cap = m->num_groups * 16u;\n"
+    "        size_t ng = (m->num_groups == 0) ? 2u : ((m->len * 2u < cap) ? m->num_groups : m->num_groups * 2u);\n"
+    "        _tas_map_rehash(m, ng);\n"
+    "    }\n"
+    "    uint64_t h = _tas_map_hash(k);\n"
+    "    uint8_t h2 = (uint8_t)(h & 0x7Fu);\n"
+    "    size_t ng = m->num_groups;\n"
+    "    size_t g = _tas_map_group_idx(h, ng);\n"
+    "    size_t first_avail = (size_t)-1;\n"
+    "    for (;;) {\n"
+    "        const uint8_t *grp = m->ctrl + g * 16u;\n"
+    "        uint64_t eq = _tas_map_match_byte(grp, h2);\n"
+    "        while (eq) {\n"
+    "            unsigned tz = (unsigned)__builtin_ctzll(eq);\n"
+    "            size_t idx = g * 16u + (tz >> 2);\n"
+    "            if (m->slots[idx].key == k) { m->slots[idx].val = v; return; }\n"
+    "            eq &= ~(0xFULL << tz);\n"
+    "        }\n"
+    "        if (first_avail == (size_t)-1) {\n"
+    "            uint64_t av = _tas_map_match_empty_or_del(grp);\n"
+    "            if (av) first_avail = g * 16u + ((unsigned)__builtin_ctzll(av) >> 2);\n"
+    "        }\n"
+    "        uint64_t em = _tas_map_match_byte(grp, 0x80u);\n"
+    "        if (em) {\n"
+    "            size_t idx = (first_avail != (size_t)-1) ? first_avail : (g * 16u + ((unsigned)__builtin_ctzll(em) >> 2));\n"
+    "            if (m->ctrl[idx] == 0x80u) m->growth_left--;\n"
+    "            m->ctrl[idx] = h2;\n"
+    "            m->slots[idx].key = k;\n"
+    "            m->slots[idx].val = v;\n"
+    "            m->len++;\n"
+    "            return;\n"
+    "        }\n"
+    "        if (++g == ng) g = 0;\n"
+    "    }\n"
+    "}\n"
+    "static inline int64_t tas_hashmap_get_or(const TasHashMap *m, int64_t k, int64_t def) {\n"
+    "    if (__builtin_expect(m->num_groups == 0, 0)) return def;\n"
+    "    uint64_t h = _tas_map_hash(k);\n"
+    "    uint8_t h2 = (uint8_t)(h & 0x7Fu);\n"
+    "    size_t ng = m->num_groups;\n"
+    "    size_t g = _tas_map_group_idx(h, ng);\n"
+    "    for (;;) {\n"
+    "        const uint8_t *grp = m->ctrl + g * 16u;\n"
+    "        uint64_t eq = _tas_map_match_byte(grp, h2);\n"
+    "        while (eq) {\n"
+    "            unsigned tz = (unsigned)__builtin_ctzll(eq);\n"
+    "            size_t idx = g * 16u + (tz >> 2);\n"
+    "            if (m->slots[idx].key == k) return m->slots[idx].val;\n"
+    "            eq &= ~(0xFULL << tz);\n"
+    "        }\n"
+    "        if (_tas_map_match_byte(grp, 0x80u)) return def;\n"
+    "        if (++g == ng) g = 0;\n"
+    "    }\n"
+    "}\n"
+    "static inline bool tas_hashmap_contains(const TasHashMap *m, int64_t k) {\n"
+    "    if (__builtin_expect(m->num_groups == 0, 0)) return false;\n"
+    "    uint64_t h = _tas_map_hash(k);\n"
+    "    uint8_t h2 = (uint8_t)(h & 0x7Fu);\n"
+    "    size_t ng = m->num_groups;\n"
+    "    size_t g = _tas_map_group_idx(h, ng);\n"
+    "    for (;;) {\n"
+    "        const uint8_t *grp = m->ctrl + g * 16u;\n"
+    "        uint64_t eq = _tas_map_match_byte(grp, h2);\n"
+    "        while (eq) {\n"
+    "            unsigned tz = (unsigned)__builtin_ctzll(eq);\n"
+    "            size_t idx = g * 16u + (tz >> 2);\n"
+    "            if (m->slots[idx].key == k) return true;\n"
+    "            eq &= ~(0xFULL << tz);\n"
+    "        }\n"
+    "        if (_tas_map_match_byte(grp, 0x80u)) return false;\n"
+    "        if (++g == ng) g = 0;\n"
+    "    }\n"
+    "}\n"
+    "static inline bool tas_hashmap_remove(TasHashMap *m, int64_t k) {\n"
+    "    if (__builtin_expect(m->num_groups == 0, 0)) return false;\n"
+    "    uint64_t h = _tas_map_hash(k);\n"
+    "    uint8_t h2 = (uint8_t)(h & 0x7Fu);\n"
+    "    size_t ng = m->num_groups;\n"
+    "    size_t g = _tas_map_group_idx(h, ng);\n"
+    "    for (;;) {\n"
+    "        uint8_t *grp = m->ctrl + g * 16u;\n"
+    "        uint64_t eq = _tas_map_match_byte(grp, h2);\n"
+    "        while (eq) {\n"
+    "            unsigned tz = (unsigned)__builtin_ctzll(eq);\n"
+    "            size_t idx = g * 16u + (tz >> 2);\n"
+    "            if (m->slots[idx].key == k) {\n"
+    "                if (_tas_map_match_byte(grp, 0x80u)) { m->ctrl[idx] = 0x80u; m->growth_left++; }\n"
+    "                else { m->ctrl[idx] = 0xFEu; }\n"
+    "                m->len--;\n"
+    "                return true;\n"
+    "            }\n"
+    "            eq &= ~(0xFULL << tz);\n"
+    "        }\n"
+    "        if (_tas_map_match_byte(grp, 0x80u)) return false;\n"
+    "        if (++g == ng) g = 0;\n"
+    "    }\n"
+    "}\n";
+
+static const char *TAS_C_STD_HEAP_PREAMBLE =
+    "\n/* ---- BinaryHeap (Max-Heap, 0-based 64B-aligned 4-ary Floyd + branchless csel + bounds-checked prefetch) ---- */\n"
+    "typedef struct { int64_t *raw; int64_t *data; size_t len; size_t cap; } TasBinaryHeap;\n"
+    "static inline TasBinaryHeap tas_heap_new(void) { return (TasBinaryHeap){ NULL, NULL, 0, 0 }; }\n"
+    "static void _tas_heap_alloc_buf(size_t cap, int64_t **out_raw, int64_t **out_data) {\n"
+    "    if (cap > (SIZE_MAX / sizeof(int64_t)) - 32u) abort();\n"
+    "    size_t bytes = (cap + 16u) * sizeof(int64_t);\n"
+    "    void *p = NULL;\n"
+    "#if defined(__linux__)\n"
+    "    size_t align = (bytes >= (2u << 20)) ? (2u << 20) : 64u;\n"
+    "    if (bytes > SIZE_MAX - align) abort();\n"
+    "    size_t sz = (bytes + align - 1u) & ~(align - 1u);\n"
+    "    if (posix_memalign(&p, align, sz) != 0) abort();\n"
+    "#ifdef MADV_HUGEPAGE\n"
+    "    if (bytes >= (2u << 20)) madvise(p, sz, MADV_HUGEPAGE);\n"
+    "#endif\n"
+    "#else\n"
+    "    p = malloc(bytes);\n"
+    "    if (!p) abort();\n"
+    "#endif\n"
+    "    *out_raw = (int64_t *)p;\n"
+    "    *out_data = ((int64_t *)p) + 7; /* data[1] is 64B-aligned -> all 4-child groups 32B-aligned! */\n"
+    "}\n"
+    "static inline TasBinaryHeap tas_heap_with_capacity(int64_t cap) {\n"
+    "    TasBinaryHeap h = { NULL, NULL, 0, 0 };\n"
+    "    if (cap <= 0) return h;\n"
+    "    _tas_heap_alloc_buf((size_t)cap, &h.raw, &h.data);\n"
+    "    h.cap = (size_t)cap;\n"
+    "    return h;\n"
+    "}\n"
+    "static inline void tas_heap_free(TasBinaryHeap *h) {\n"
+    "    free(h->raw); h->raw = NULL; h->data = NULL; h->len = 0; h->cap = 0;\n"
+    "}\n"
+    "static inline TasBinaryHeap tas_heap_clone(TasBinaryHeap src) {\n"
+    "    if (src.len == 0) return tas_heap_new();\n"
+    "    TasBinaryHeap h = tas_heap_with_capacity((int64_t)src.len);\n"
+    "    memcpy(h.data, src.data, src.len * sizeof(int64_t));\n"
+    "    h.len = src.len;\n"
+    "    return h;\n"
+    "}\n"
+    "static __attribute__((noinline)) void _tas_heap_grow(TasBinaryHeap *h) {\n"
+    "    size_t nc = h->cap ? (h->cap <= SIZE_MAX / 2u ? h->cap * 2u : h->cap + 1u) : 64u;\n"
+    "    int64_t *nraw = NULL, *nd = NULL;\n"
+    "    _tas_heap_alloc_buf(nc, &nraw, &nd);\n"
+    "    if (h->len > 0) memcpy(nd, h->data, h->len * sizeof(int64_t));\n"
+    "    free(h->raw);\n"
+    "    h->raw = nraw; h->data = nd; h->cap = nc;\n"
+    "}\n"
+    "static inline void tas_heap_push(TasBinaryHeap *h, int64_t val) {\n"
+    "    if (__builtin_expect(h->len == h->cap, 0)) _tas_heap_grow(h);\n"
+    "    int64_t *d = h->data;\n"
+    "    size_t i = h->len++;\n"
+    "    while (i > 0u) {\n"
+    "        size_t p = (i - 1u) >> 2;\n"
+    "        int64_t pv = d[p];\n"
+    "        if (pv >= val) break;\n"
+    "        d[i] = pv;\n"
+    "        i = p;\n"
+    "    }\n"
+    "    d[i] = val;\n"
+    "}\n"
+    "static inline int64_t tas_heap_peek(const TasBinaryHeap *h) {\n"
+    "    return h->len ? h->data[0] : 0;\n"
+    "}\n"
+    "static inline int64_t tas_heap_pop(TasBinaryHeap *h) {\n"
+    "    if (__builtin_expect(h->len == 0, 0)) return 0;\n"
+    "    int64_t *d = h->data;\n"
+    "    int64_t top = d[0];\n"
+    "    size_t n = --h->len;\n"
+    "    if (__builtin_expect(n == 0, 0)) return top;\n"
+    "    int64_t last = d[n];\n"
+    "    size_t i = 0u;\n"
+    "    size_t limit = (n - 1u) >> 2;\n"
+    "    while (i < limit) {\n"
+    "        size_t c0 = (i << 2) + 1u;\n"
+    "        size_t gc = (c0 << 2) + 1u;\n"
+    "        if (gc + 8u < n) {\n"
+    "            __builtin_prefetch(&d[gc], 0, 3);\n"
+    "            __builtin_prefetch(&d[gc + 8u], 0, 3);\n"
+    "        }\n"
+    "        int64_t v0 = d[c0], v1 = d[c0 + 1u], v2 = d[c0 + 2u], v3 = d[c0 + 3u];\n"
+    "        size_t c1 = c0 + 1u, c2 = c0 + 2u, c3 = c0 + 3u;\n"
+    "        int64_t m0, m1, mv; size_t b0, b1, best;\n"
+    "#if defined(__aarch64__)\n"
+    "        __asm__ (\n"
+    "            \"cmp %[v1], %[v0]\\n\\t\"\n"
+    "            \"csel %[m0], %[v1], %[v0], gt\\n\\t\"\n"
+    "            \"csel %[b0], %[c1], %[c0], gt\\n\\t\"\n"
+    "            \"cmp %[v3], %[v2]\\n\\t\"\n"
+    "            \"csel %[m1], %[v3], %[v2], gt\\n\\t\"\n"
+    "            \"csel %[b1], %[c3], %[c2], gt\\n\\t\"\n"
+    "            \"cmp %[m1], %[m0]\\n\\t\"\n"
+    "            \"csel %[mv], %[m1], %[m0], gt\\n\\t\"\n"
+    "            \"csel %[best], %[b1], %[b0], gt\\n\\t\"\n"
+    "            : [m0] \"=&r\"(m0), [b0] \"=&r\"(b0),\n"
+    "              [m1] \"=&r\"(m1), [b1] \"=&r\"(b1),\n"
+    "              [mv] \"=&r\"(mv), [best] \"=&r\"(best)\n"
+    "            : [v0] \"r\"(v0), [v1] \"r\"(v1), [v2] \"r\"(v2), [v3] \"r\"(v3),\n"
+    "              [c0] \"r\"(c0), [c1] \"r\"(c1), [c2] \"r\"(c2), [c3] \"r\"(c3)\n"
+    "            : \"cc\"\n"
+    "        );\n"
+    "#else\n"
+    "        b0 = (v1 > v0) ? c1 : c0; m0 = (v1 > v0) ? v1 : v0;\n"
+    "        b1 = (v3 > v2) ? c3 : c2; m1 = (v3 > v2) ? v3 : v2;\n"
+    "        best = (m1 > m0) ? b1 : b0; mv = (m1 > m0) ? m1 : m0;\n"
+    "#endif\n"
+    "        d[i] = mv;\n"
+    "        i = best;\n"
+    "    }\n"
+    "    size_t c0 = (i << 2) + 1u;\n"
+    "    if (c0 < n) {\n"
+    "        size_t best = c0;\n"
+    "        int64_t mv = d[c0];\n"
+    "        if (c0 + 1u < n && d[c0 + 1u] > mv) { mv = d[c0 + 1u]; best = c0 + 1u; }\n"
+    "        if (c0 + 2u < n && d[c0 + 2u] > mv) { mv = d[c0 + 2u]; best = c0 + 2u; }\n"
+    "        if (c0 + 3u < n && d[c0 + 3u] > mv) { mv = d[c0 + 3u]; best = c0 + 3u; }\n"
+    "        d[i] = mv;\n"
+    "        i = best;\n"
+    "    }\n"
+    "    while (i > 0u) {\n"
+    "        size_t p = (i - 1u) >> 2;\n"
+    "        int64_t pv = d[p];\n"
+    "        if (pv >= last) break;\n"
+    "        d[i] = pv;\n"
+    "        i = p;\n"
+    "    }\n"
+    "    d[i] = last;\n"
+    "    return top;\n"
+    "}\n";
+
+static const char *TAS_C_STD_JSON_PREAMBLE =
+    "\n/* ---- std.json (Iterative NEON RFC 8259 + full RFC 3629 UTF-8 & surrogate validator) ---- */\n"
+    "#if defined(__aarch64__) && defined(__ARM_NEON)\n"
+    "#include <arm_neon.h>\n"
+    "#endif\n"
+    "typedef struct { char *key; size_t key_len; int64_t val; } _TasJsonObjInt;\n"
+    "typedef struct { int64_t idx; int64_t val; } _TasJsonArrInt;\n"
+    "typedef struct {\n"
+    "    bool valid;\n"
+    "    int64_t kind;\n"
+    "    int64_t len;\n"
+    "    _TasJsonObjInt *obj_ints;\n"
+    "    size_t obj_count, obj_cap;\n"
+    "    _TasJsonArrInt *arr_ints;\n"
+    "    size_t arr_count, arr_cap;\n"
+    "} TasJsonDoc;\n"
+    "static inline void tas_json_free(TasJsonDoc *d) {\n"
+    "    for (size_t i = 0; i < d->obj_count; i++) free(d->obj_ints[i].key);\n"
+    "    free(d->obj_ints);\n"
+    "    free(d->arr_ints);\n"
+    "    memset(d, 0, sizeof(*d));\n"
+    "}\n"
+    "static __attribute__((unused)) TasJsonDoc tas_json_clone(TasJsonDoc src) {\n"
+    "    TasJsonDoc d = { src.valid, src.kind, src.len, NULL, 0, 0, NULL, 0, 0 };\n"
+    "    if (src.obj_count > 0) {\n"
+    "        d.obj_ints = (_TasJsonObjInt *)malloc(src.obj_count * sizeof(_TasJsonObjInt));\n"
+    "        if (!d.obj_ints) abort();\n"
+    "        d.obj_count = d.obj_cap = src.obj_count;\n"
+    "        for (size_t i = 0; i < src.obj_count; i++) {\n"
+    "            size_t kl = src.obj_ints[i].key_len;\n"
+    "            d.obj_ints[i].key = (char *)malloc(kl + 1u);\n"
+    "            if (!d.obj_ints[i].key) abort();\n"
+    "            memcpy(d.obj_ints[i].key, src.obj_ints[i].key, kl + 1u);\n"
+    "            d.obj_ints[i].key_len = kl;\n"
+    "            d.obj_ints[i].val = src.obj_ints[i].val;\n"
+    "        }\n"
+    "    }\n"
+    "    if (src.arr_count > 0) {\n"
+    "        d.arr_ints = (_TasJsonArrInt *)malloc(src.arr_count * sizeof(_TasJsonArrInt));\n"
+    "        if (!d.arr_ints) abort();\n"
+    "        d.arr_count = d.arr_cap = src.arr_count;\n"
+    "        memcpy(d.arr_ints, src.arr_ints, src.arr_count * sizeof(_TasJsonArrInt));\n"
+    "    }\n"
+    "    return d;\n"
+    "}\n"
+    "static const uint8_t _TAS_JSON_WS[256] = { [' ']=1, ['\\t']=1, ['\\n']=1, ['\\r']=1 };\n"
+    "static const int8_t _TAS_JSON_HEX[256] = {\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,\n"
+    "    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1\n"
+    "};\n"
+    "static inline const uint8_t *_tas_j_ws(const uint8_t *p, const uint8_t *end) {\n"
+    "    while (p < end && _TAS_JSON_WS[*p]) p++;\n"
+    "    return p;\n"
+    "}\n"
+    "static inline bool _tas_j_hex4(const uint8_t *p, const uint8_t *end, uint32_t *out) {\n"
+    "    if ((size_t)(end - p) < 4u) return false;\n"
+    "    int8_t h0=_TAS_JSON_HEX[p[0]], h1=_TAS_JSON_HEX[p[1]], h2=_TAS_JSON_HEX[p[2]], h3=_TAS_JSON_HEX[p[3]];\n"
+    "    if ((h0 | h1 | h2 | h3) < 0) return false;\n"
+    "    *out = ((uint32_t)h0 << 12) | ((uint32_t)h1 << 8) | ((uint32_t)h2 << 4) | (uint32_t)h3;\n"
+    "    return true;\n"
+    "}\n"
+    "static inline const uint8_t *_tas_j_utf8(uint8_t c, const uint8_t *p, const uint8_t *end) {\n"
+    "    if (c >= 0xC2u && c <= 0xDFu) {\n"
+    "        if ((size_t)(end - p) < 1u || (p[0] & 0xC0u) != 0x80u) return NULL;\n"
+    "        return p + 1;\n"
+    "    }\n"
+    "    if (c == 0xE0u) {\n"
+    "        if ((size_t)(end - p) < 2u || p[0] < 0xA0u || p[0] > 0xBFu || (p[1] & 0xC0u) != 0x80u) return NULL;\n"
+    "        return p + 2;\n"
+    "    }\n"
+    "    if ((c >= 0xE1u && c <= 0xECu) || c == 0xEEu || c == 0xEFu) {\n"
+    "        if ((size_t)(end - p) < 2u || (p[0] & 0xC0u) != 0x80u || (p[1] & 0xC0u) != 0x80u) return NULL;\n"
+    "        return p + 2;\n"
+    "    }\n"
+    "    if (c == 0xEDu) {\n"
+    "        if ((size_t)(end - p) < 2u || p[0] < 0x80u || p[0] > 0x9Fu || (p[1] & 0xC0u) != 0x80u) return NULL;\n"
+    "        return p + 2;\n"
+    "    }\n"
+    "    if (c == 0xF0u) {\n"
+    "        if ((size_t)(end - p) < 3u || p[0] < 0x90u || p[0] > 0xBFu || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) return NULL;\n"
+    "        return p + 3;\n"
+    "    }\n"
+    "    if (c >= 0xF1u && c <= 0xF3u) {\n"
+    "        if ((size_t)(end - p) < 3u || (p[0] & 0xC0u) != 0x80u || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) return NULL;\n"
+    "        return p + 3;\n"
+    "    }\n"
+    "    if (c == 0xF4u) {\n"
+    "        if ((size_t)(end - p) < 3u || p[0] < 0x80u || p[0] > 0x8Fu || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) return NULL;\n"
+    "        return p + 3;\n"
+    "    }\n"
+    "    return NULL;\n"
+    "}\n"
+    "static inline const uint8_t *_tas_j_str(const uint8_t *p, const uint8_t *end) {\n"
+    "    p++;\n"
+    "#if defined(__aarch64__) && defined(__ARM_NEON)\n"
+    "    const uint8x16_t vq = vdupq_n_u8('\"'), vb = vdupq_n_u8('\\\\'), v20 = vdupq_n_u8(0x20u);\n"
+    "    while ((size_t)(end - p) >= 16u) {\n"
+    "        uint8x16_t v = vld1q_u8(p);\n"
+    "        uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, vq), vceqq_u8(v, vb)),\n"
+    "                                vorrq_u8(vcltq_u8(v, v20), vcltzq_s8(vreinterpretq_s8_u8(v))));\n"
+    "        uint64_t m64 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);\n"
+    "        if (m64) {\n"
+    "            p += (unsigned)__builtin_ctzll(m64) >> 2;\n"
+    "            uint8_t c = *p++;\n"
+    "            if (__builtin_expect(c == '\"', 1)) return p;\n"
+    "            if (c < 0x20u) return NULL;\n"
+    "            if (c >= 0x80u) { p = _tas_j_utf8(c, p, end); if (!p) return NULL; continue; }\n"
+    "            if (p >= end) return NULL;\n"
+    "            uint8_t e = *p++;\n"
+    "            if (e=='\"'||e=='\\\\'||e=='/'||e=='b'||e=='f'||e=='n'||e=='r'||e=='t') continue;\n"
+    "            if (e == 'u') {\n"
+    "                uint32_t u1 = 0;\n"
+    "                if (!_tas_j_hex4(p, end, &u1)) return NULL;\n"
+    "                p += 4;\n"
+    "                if (u1 >= 0xDC00u && u1 <= 0xDFFFu) return NULL;\n"
+    "                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {\n"
+    "                    if ((size_t)(end - p) < 6u || p[0] != '\\\\' || p[1] != 'u') return NULL;\n"
+    "                    uint32_t u2 = 0;\n"
+    "                    if (!_tas_j_hex4(p + 2, end, &u2) || u2 < 0xDC00u || u2 > 0xDFFFu) return NULL;\n"
+    "                    p += 6;\n"
+    "                }\n"
+    "                continue;\n"
+    "            }\n"
+    "            return NULL;\n"
+    "        }\n"
+    "        p += 16;\n"
+    "    }\n"
+    "#endif\n"
+    "    while (p < end) {\n"
+    "        uint8_t c = *p++;\n"
+    "        if (c == '\"') return p;\n"
+    "        if (c < 0x20u) return NULL;\n"
+    "        if (c >= 0x80u) { p = _tas_j_utf8(c, p, end); if (!p) return NULL; continue; }\n"
+    "        if (c == '\\\\') {\n"
+    "            if (p >= end) return NULL;\n"
+    "            uint8_t e = *p++;\n"
+    "            if (e=='\"'||e=='\\\\'||e=='/'||e=='b'||e=='f'||e=='n'||e=='r'||e=='t') continue;\n"
+    "            if (e == 'u') {\n"
+    "                uint32_t u1 = 0;\n"
+    "                if (!_tas_j_hex4(p, end, &u1)) return NULL;\n"
+    "                p += 4;\n"
+    "                if (u1 >= 0xDC00u && u1 <= 0xDFFFu) return NULL;\n"
+    "                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {\n"
+    "                    if ((size_t)(end - p) < 6u || p[0] != '\\\\' || p[1] != 'u') return NULL;\n"
+    "                    uint32_t u2 = 0;\n"
+    "                    if (!_tas_j_hex4(p + 2, end, &u2) || u2 < 0xDC00u || u2 > 0xDFFFu) return NULL;\n"
+    "                    p += 6;\n"
+    "                }\n"
+    "                continue;\n"
+    "            }\n"
+    "            return NULL;\n"
+    "        }\n"
+    "    }\n"
+    "    return NULL;\n"
+    "}\n"
+    "static inline const uint8_t *_tas_j_num(const uint8_t *p, const uint8_t *end, bool *is_int, int64_t *ival) {\n"
+    "    bool neg = false;\n"
+    "    if (p < end && *p == '-') { neg = true; p++; }\n"
+    "    if (p >= end) return NULL;\n"
+    "    uint64_t acc = 0;\n"
+    "    bool pure_int = true;\n"
+    "    uint8_t c = *p;\n"
+    "    if (c == '0') { p++; }\n"
+    "    else if ((unsigned)(c - '1') <= 8u) {\n"
+    "        acc = (uint64_t)(c - '0'); p++;\n"
+    "        while (p < end && (unsigned)(*p - '0') <= 9u) {\n"
+    "            uint64_t d = (uint64_t)(*p - '0');\n"
+    "            if (pure_int) {\n"
+    "                if (acc > (UINT64_MAX - d) / 10ULL) pure_int = false;\n"
+    "                else acc = acc * 10ULL + d;\n"
+    "            }\n"
+    "            p++;\n"
+    "        }\n"
+    "    } else { return NULL; }\n"
+    "    if (p < end && *p == '.') {\n"
+    "        pure_int = false; p++;\n"
+    "        if (p >= end || (unsigned)(*p - '0') > 9u) return NULL;\n"
+    "        p++;\n"
+    "        while (p < end && (unsigned)(*p - '0') <= 9u) p++;\n"
+    "    }\n"
+    "    if (p < end && (*p == 'e' || *p == 'E')) {\n"
+    "        pure_int = false; p++;\n"
+    "        if (p < end && (*p == '+' || *p == '-')) p++;\n"
+    "        if (p >= end || (unsigned)(*p - '0') > 9u) return NULL;\n"
+    "        p++;\n"
+    "        while (p < end && (unsigned)(*p - '0') <= 9u) p++;\n"
+    "    }\n"
+    "    if (pure_int) {\n"
+    "        uint64_t lim = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;\n"
+    "        if (acc > lim) pure_int = false;\n"
+    "    }\n"
+    "    if (is_int) *is_int = pure_int;\n"
+    "    if (ival && pure_int) *ival = neg ? (int64_t)(0ULL - acc) : (int64_t)acc;\n"
+    "    return p;\n"
+    "}\n"
+    "static char *_tas_j_unescape_key(const uint8_t *s, const uint8_t *e, size_t *out_len) {\n"
+    "    size_t raw_len = (size_t)(e - s - 2);\n"
+    "    char *out = (char *)malloc(raw_len + 8u);\n"
+    "    if (!out) abort();\n"
+    "    size_t j = 0;\n"
+    "    const uint8_t *p = s + 1, *end = e - 1;\n"
+    "    while (p < end) {\n"
+    "        uint8_t c = *p++;\n"
+    "        if (c != '\\\\') { out[j++] = (char)c; continue; }\n"
+    "        uint8_t esc = *p++;\n"
+    "        switch (esc) {\n"
+    "            case '\"': out[j++] = '\"'; break; case '\\\\': out[j++] = '\\\\'; break;\n"
+    "            case '/': out[j++] = '/'; break; case 'b': out[j++] = '\\b'; break;\n"
+    "            case 'f': out[j++] = '\\f'; break; case 'n': out[j++] = '\\n'; break;\n"
+    "            case 'r': out[j++] = '\\r'; break; case 't': out[j++] = '\\t'; break;\n"
+    "            case 'u': {\n"
+    "                uint32_t cp = 0;\n"
+    "                _tas_j_hex4(p, end, &cp);\n"
+    "                p += 4;\n"
+    "                if (cp >= 0xD800u && cp <= 0xDBFFu && (size_t)(end - p) >= 6u && p[0] == '\\\\' && p[1] == 'u') {\n"
+    "                    uint32_t u2 = 0;\n"
+    "                    _tas_j_hex4(p + 2, end, &u2);\n"
+    "                    p += 6;\n"
+    "                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (u2 - 0xDC00u));\n"
+    "                }\n"
+    "                if (cp < 0x80u) out[j++] = (char)cp;\n"
+    "                else if (cp < 0x800u) { out[j++] = (char)(0xC0u | (cp >> 6)); out[j++] = (char)(0x80u | (cp & 0x3Fu)); }\n"
+    "                else if (cp < 0x10000u) { out[j++] = (char)(0xE0u | (cp >> 12)); out[j++] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); out[j++] = (char)(0x80u | (cp & 0x3Fu)); }\n"
+    "                else { out[j++] = (char)(0xF0u | (cp >> 18)); out[j++] = (char)(0x80u | ((cp >> 12) & 0x3Fu)); out[j++] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); out[j++] = (char)(0x80u | (cp & 0x3Fu)); }\n"
+    "                break;\n"
+    "            }\n"
+    "            default: out[j++] = (char)esc; break;\n"
+    "        }\n"
+    "    }\n"
+    "    out[j] = '\\0';\n"
+    "    *out_len = j;\n"
+    "    return out;\n"
+    "}\n"
+    "static TasJsonDoc _tas_json_parse_raw(const uint8_t *buf, size_t len) {\n"
+    "    TasJsonDoc doc; memset(&doc, 0, sizeof(doc));\n"
+    "    if (!buf || len == 0) return doc;\n"
+    "    const uint8_t *p = buf, *end = buf + len;\n"
+    "    uint8_t stack[512];\n"
+    "    int sp = 0;\n"
+    "    int64_t root_len = 0, root_kind = 0;\n"
+    "    const uint8_t *cur_key_s = NULL, *cur_key_e = NULL;\n"
+    "    if (p < end && _TAS_JSON_WS[*p]) p = _tas_j_ws(p, end);\n"
+    "    if (p >= end) return doc;\n"
+    "    uint8_t c = *p;\n"
+    "    if (c == '[') root_kind = 5; else if (c == '{') root_kind = 6; else if (c == '\"') root_kind = 4;\n"
+    "    else if (c == 't' || c == 'f') root_kind = 2; else if (c == 'n') root_kind = 1; else root_kind = 3;\n"
+    "parse_val:\n"
+    "    if (p < end && _TAS_JSON_WS[*p]) p = _tas_j_ws(p, end);\n"
+    "    if (__builtin_expect(p >= end, 0)) goto fail;\n"
+    "    c = *p;\n"
+    "    if (c == '\"') { p = _tas_j_str(p, end); if (!p) goto fail; goto after_val; }\n"
+    "    if ((unsigned)(c - '0') <= 9u || c == '-') {\n"
+    "        bool is_i = false; int64_t iv = 0;\n"
+    "        p = _tas_j_num(p, end, (sp == 1) ? &is_i : NULL, (sp == 1) ? &iv : NULL);\n"
+    "        if (!p) goto fail;\n"
+    "        if (__builtin_expect(sp == 1 && is_i, 0)) {\n"
+    "            if (root_kind == 6 && cur_key_s) {\n"
+    "                if (doc.obj_count == doc.obj_cap) {\n"
+    "                    size_t nc = doc.obj_cap ? doc.obj_cap * 2u : 16u;\n"
+    "                    _TasJsonObjInt *nd = (_TasJsonObjInt *)realloc(doc.obj_ints, nc * sizeof(_TasJsonObjInt));\n"
+    "                    if (!nd) abort();\n"
+    "                    doc.obj_ints = nd; doc.obj_cap = nc;\n"
+    "                }\n"
+    "                doc.obj_ints[doc.obj_count].key = _tas_j_unescape_key(cur_key_s, cur_key_e, &doc.obj_ints[doc.obj_count].key_len);\n"
+    "                doc.obj_ints[doc.obj_count].val = iv;\n"
+    "                doc.obj_count++;\n"
+    "            } else if (root_kind == 5) {\n"
+    "                if (doc.arr_count == doc.arr_cap) {\n"
+    "                    size_t nc = doc.arr_cap ? doc.arr_cap * 2u : 16u;\n"
+    "                    _TasJsonArrInt *nd = (_TasJsonArrInt *)realloc(doc.arr_ints, nc * sizeof(_TasJsonArrInt));\n"
+    "                    if (!nd) abort();\n"
+    "                    doc.arr_ints = nd; doc.arr_cap = nc;\n"
+    "                }\n"
+    "                doc.arr_ints[doc.arr_count].idx = root_len;\n"
+    "                doc.arr_ints[doc.arr_count].val = iv;\n"
+    "                doc.arr_count++;\n"
+    "            }\n"
+    "        }\n"
+    "        goto after_val;\n"
+    "    }\n"
+    "    if (c == '{') {\n"
+    "        if (__builtin_expect(sp >= 512, 0)) goto fail;\n"
+    "        p++;\n"
+    "        if (p < end && _TAS_JSON_WS[*p]) p = _tas_j_ws(p, end);\n"
+    "        if (p < end && *p == '}') { p++; goto after_val; }\n"
+    "        stack[sp++] = 1;\n"
+    "        goto parse_obj_key;\n"
+    "    }\n"
+    "    if (c == '[') {\n"
+    "        if (__builtin_expect(sp >= 512, 0)) goto fail;\n"
+    "        p++;\n"
+    "        if (p < end && _TAS_JSON_WS[*p]) p = _tas_j_ws(p, end);\n"
+    "        if (p < end && *p == ']') { p++; goto after_val; }\n"
+    "        stack[sp++] = 0;\n"
+    "        goto parse_val;\n"
+    "    }\n"
+    "    if (c == 't') { if ((size_t)(end - p) >= 4u && p[1]=='r' && p[2]=='u' && p[3]=='e') { p += 4; goto after_val; } goto fail; }\n"
+    "    if (c == 'f') { if ((size_t)(end - p) >= 5u && p[1]=='a' && p[2]=='l' && p[3]=='s' && p[4]=='e') { p += 5; goto after_val; } goto fail; }\n"
+    "    if (c == 'n') { if ((size_t)(end - p) >= 4u && p[1]=='u' && p[2]=='l' && p[3]=='l') { p += 4; goto after_val; } goto fail; }\n"
+    "    goto fail;\n"
+    "parse_obj_key:\n"
+    "    if (p < end && _TAS_JSON_WS[*p]) p = _tas_j_ws(p, end);\n"
+    "    if (__builtin_expect(p >= end || *p != '\"', 0)) goto fail;\n"
+    "    if (__builtin_expect(sp == 1, 0)) cur_key_s = p;\n"
+    "    p = _tas_j_str(p, end);\n"
+    "    if (!p) goto fail;\n"
+    "    if (__builtin_expect(sp == 1, 0)) cur_key_e = p;\n"
+    "    if (p < end && _TAS_JSON_WS[*p]) p = _tas_j_ws(p, end);\n"
+    "    if (__builtin_expect(p >= end || *p != ':', 0)) goto fail;\n"
+    "    p++;\n"
+    "    goto parse_val;\n"
+    "after_val:\n"
+    "    while (sp > 0) {\n"
+    "        if (sp == 1) { root_len++; cur_key_s = NULL; }\n"
+    "        if (p < end && _TAS_JSON_WS[*p]) p = _tas_j_ws(p, end);\n"
+    "        if (__builtin_expect(p >= end, 0)) goto fail;\n"
+    "        uint8_t nx = *p;\n"
+    "        if (stack[sp - 1] == 1) {\n"
+    "            if (nx == ',') { p++; goto parse_obj_key; }\n"
+    "            if (nx == '}') { p++; sp--; continue; }\n"
+    "            goto fail;\n"
+    "        } else {\n"
+    "            if (nx == ',') { p++; goto parse_val; }\n"
+    "            if (nx == ']') { p++; sp--; continue; }\n"
+    "            goto fail;\n"
+    "        }\n"
+    "    }\n"
+    "    if (p < end && _TAS_JSON_WS[*p]) p = _tas_j_ws(p, end);\n"
+    "    if (p != end) goto fail;\n"
+    "    doc.valid = true; doc.kind = root_kind; doc.len = root_len;\n"
+    "    return doc;\n"
+    "fail:\n"
+    "    tas_json_free(&doc);\n"
+    "    return doc;\n"
+    "}\n"
+    "static inline TasJsonDoc tas_json_parse_bytes(TasVecU8 b) { return _tas_json_parse_raw(b.data, b.len); }\n"
+    "static inline TasJsonDoc tas_json_parse_str(const char *s) {\n"
+    "    return _tas_json_parse_raw((const uint8_t *)s, s ? strlen(s) : 0u);\n"
+    "}\n"
+    "static inline int64_t tas_json_get_i64(const TasJsonDoc *d, const char *key) {\n"
+    "    if (!d || !d->valid || d->kind != 6 || !key) return 0;\n"
+    "    size_t klen = strlen(key);\n"
+    "    for (size_t i = d->obj_count; i > 0; i--) {\n"
+    "        if (d->obj_ints[i - 1].key_len == klen && memcmp(d->obj_ints[i - 1].key, key, klen) == 0)\n"
+    "            return d->obj_ints[i - 1].val;\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n"
+    "static inline int64_t tas_json_at_i64(const TasJsonDoc *d, int64_t idx) {\n"
+    "    if (!d || !d->valid || d->kind != 5 || idx < 0 || d->arr_count == 0) return 0;\n"
+    "    size_t lo = 0, hi = d->arr_count;\n"
+    "    while (lo < hi) {\n"
+    "        size_t mid = lo + ((hi - lo) >> 1);\n"
+    "        int64_t mi = d->arr_ints[mid].idx;\n"
+    "        if (mi == idx) return d->arr_ints[mid].val;\n"
+    "        if (mi < idx) lo = mid + 1u; else hi = mid;\n"
+    "    }\n"
+    "    return 0;\n"
+    "}\n";
+
+/* ============================================================================
  * Part 2: Direct TAS AST -> C11 Lowering (`tas_emit_ast_c_and_compile`)
  * ============================================================================ */
 
@@ -1738,6 +3154,353 @@ static bool prog_uses_parallel(const TasProgram *prog) {
     return false;
 }
 
+typedef struct TasStdlibFlags {
+    bool io;
+    bool crc32c;
+    bool sha256;
+    bool base64;
+    bool sort;
+    bool hashmap;
+    bool heap;
+    bool json;
+} TasStdlibFlags;
+
+static void scan_type_stdlib(TasType t, TasStdlibFlags *f) {
+    if (t.kind == TAS_TY_HASHMAP) f->hashmap = true;
+    else if (t.kind == TAS_TY_BINARY_HEAP) f->heap = true;
+    else if (t.kind == TAS_TY_JSON_DOC) f->json = true;
+}
+
+static bool is_std_mod_expr(const TasExpr *recv, const char *mod_name) {
+    if (!recv || recv->kind != TAS_EXPR_FIELD) return false;
+    if (!recv->u.field.receiver || recv->u.field.receiver->kind != TAS_EXPR_VAR) return false;
+    return strcmp(recv->u.field.receiver->u.var_name, "std") == 0 &&
+           strcmp(recv->u.field.field, mod_name) == 0;
+}
+
+static void scan_block_stdlib(const TasBlock *b, TasStdlibFlags *f);
+
+static void scan_expr_stdlib(const TasExpr *e, TasStdlibFlags *f) {
+    if (!e) return;
+    scan_type_stdlib(e->inferred_type, f);
+    switch (e->kind) {
+        case TAS_EXPR_BINOP:
+            scan_expr_stdlib(e->u.binop.left, f);
+            scan_expr_stdlib(e->u.binop.right, f);
+            break;
+        case TAS_EXPR_UNOP:
+            scan_expr_stdlib(e->u.unop.operand, f);
+            break;
+        case TAS_EXPR_CALL:
+            for (size_t i = 0; i < e->u.call.arg_count; i++)
+                scan_expr_stdlib(e->u.call.args[i].expr, f);
+            break;
+        case TAS_EXPR_METHOD_CALL: {
+            const TasExpr *r = e->u.method_call.receiver;
+            if (is_std_mod_expr(r, "io")) f->io = true;
+            else if (is_std_mod_expr(r, "hash")) f->crc32c = true;
+            else if (is_std_mod_expr(r, "crypto")) f->sha256 = true;
+            else if (is_std_mod_expr(r, "encoding")) f->base64 = true;
+            else if (is_std_mod_expr(r, "sort")) f->sort = true;
+            else if (is_std_mod_expr(r, "json")) f->json = true;
+            else if (r && r->kind == TAS_EXPR_VAR) {
+                if (strcmp(r->u.var_name, "HashMap") == 0) f->hashmap = true;
+                else if (strcmp(r->u.var_name, "BinaryHeap") == 0) f->heap = true;
+            }
+            scan_expr_stdlib(r, f);
+            for (size_t i = 0; i < e->u.method_call.arg_count; i++)
+                scan_expr_stdlib(e->u.method_call.args[i].expr, f);
+            break;
+        }
+        case TAS_EXPR_FIELD:
+            scan_expr_stdlib(e->u.field.receiver, f);
+            break;
+        case TAS_EXPR_INDEX:
+            scan_expr_stdlib(e->u.index.base, f);
+            scan_expr_stdlib(e->u.index.index, f);
+            break;
+        case TAS_EXPR_MATCH:
+            scan_expr_stdlib(e->u.match_expr.scrutinee, f);
+            for (size_t i = 0; i < e->u.match_expr.arm_count; i++)
+                scan_block_stdlib(&e->u.match_expr.arms[i].body, f);
+            break;
+        case TAS_EXPR_RACE:
+            scan_block_stdlib(&e->u.race.left, f);
+            scan_block_stdlib(&e->u.race.right, f);
+            break;
+        case TAS_EXPR_BLOCK:
+            scan_block_stdlib(&e->u.block, f);
+            break;
+        case TAS_EXPR_TERNARY:
+            scan_expr_stdlib(e->u.ternary.cond, f);
+            scan_expr_stdlib(e->u.ternary.then_expr, f);
+            scan_expr_stdlib(e->u.ternary.else_expr, f);
+            break;
+        default:
+            break;
+    }
+}
+
+static void scan_stmt_stdlib(const TasStmt *s, TasStdlibFlags *f) {
+    if (!s) return;
+    switch (s->kind) {
+        case TAS_STMT_LET:
+            scan_type_stdlib(s->u.let_s.type, f);
+            scan_expr_stdlib(s->u.let_s.init, f);
+            break;
+        case TAS_STMT_ASSIGN:
+            scan_expr_stdlib(s->u.assign_s.value, f);
+            break;
+        case TAS_STMT_INDEX_ASSIGN:
+            scan_expr_stdlib(s->u.index_assign_s.index, f);
+            scan_expr_stdlib(s->u.index_assign_s.value, f);
+            break;
+        case TAS_STMT_IF:
+            scan_expr_stdlib(s->u.if_s.cond, f);
+            scan_block_stdlib(&s->u.if_s.then_b, f);
+            if (s->u.if_s.has_else) scan_block_stdlib(&s->u.if_s.else_b, f);
+            break;
+        case TAS_STMT_WHILE:
+            scan_expr_stdlib(s->u.while_s.cond, f);
+            scan_block_stdlib(&s->u.while_s.body, f);
+            break;
+        case TAS_STMT_FOR:
+            scan_expr_stdlib(s->u.for_s.start, f);
+            scan_expr_stdlib(s->u.for_s.end, f);
+            scan_block_stdlib(&s->u.for_s.body, f);
+            break;
+        case TAS_STMT_RETURN:
+            scan_expr_stdlib(s->u.return_s.value, f);
+            break;
+        case TAS_STMT_BECOME:
+            for (size_t i = 0; i < s->u.become_s.arg_count; i++)
+                scan_expr_stdlib(s->u.become_s.args[i].expr, f);
+            break;
+        case TAS_STMT_WITH_ARENA:
+            scan_block_stdlib(&s->u.with_arena_s.body, f);
+            break;
+        case TAS_STMT_WITH_DET:
+            scan_expr_stdlib(s->u.with_det_s.seed, f);
+            scan_block_stdlib(&s->u.with_det_s.body, f);
+            break;
+        case TAS_STMT_ASSERT:
+            scan_expr_stdlib(s->u.assert_s.cond, f);
+            if (s->u.assert_s.is_eq) scan_expr_stdlib(s->u.assert_s.rhs, f);
+            break;
+        case TAS_STMT_EXPR:
+            scan_expr_stdlib(s->u.expr_s.expr, f);
+            break;
+        case TAS_STMT_BLOCK:
+            scan_block_stdlib(&s->u.block_s, f);
+            break;
+        default:
+            break;
+    }
+}
+
+static void scan_block_stdlib(const TasBlock *b, TasStdlibFlags *f) {
+    if (!b) return;
+    for (size_t i = 0; i < b->count; i++) scan_stmt_stdlib(b->stmts[i], f);
+    scan_expr_stdlib(b->tail_expr, f);
+}
+
+static TasStdlibFlags prog_scan_stdlib(const TasProgram *prog) {
+    TasStdlibFlags f;
+    memset(&f, 0, sizeof(f));
+    if (!prog) return f;
+    if (prog->uses_io) f.io = true;
+    for (size_t i = 0; i < prog->enum_count; i++) {
+        for (size_t vi = 0; vi < prog->enums[i].variant_count; vi++) {
+            for (size_t fi = 0; fi < prog->enums[i].variants[vi].field_count; fi++)
+                scan_type_stdlib(prog->enums[i].variants[vi].fields[fi], &f);
+        }
+    }
+    for (size_t i = 0; i < prog->fn_count; i++) {
+        scan_type_stdlib(prog->fns[i].ret_type, &f);
+        for (size_t p = 0; p < prog->fns[i].param_count; p++)
+            scan_type_stdlib(prog->fns[i].params[p].type, &f);
+        scan_block_stdlib(&prog->fns[i].body, &f);
+    }
+    return f;
+}
+
+/* Conservative variable reference checker (for early last-use drop & loop reserve hoisting) */
+static bool block_mentions_var(const TasBlock *b, const char *name);
+
+static bool expr_mentions_var(const TasExpr *e, const char *name) {
+    if (!e || !name) return false;
+    switch (e->kind) {
+        case TAS_EXPR_VAR:
+            return e->u.var_name && strcmp(e->u.var_name, name) == 0;
+        case TAS_EXPR_BINOP:
+            return expr_mentions_var(e->u.binop.left, name) || expr_mentions_var(e->u.binop.right, name);
+        case TAS_EXPR_UNOP:
+            return expr_mentions_var(e->u.unop.operand, name);
+        case TAS_EXPR_CALL:
+            for (size_t i = 0; i < e->u.call.arg_count; i++)
+                if (expr_mentions_var(e->u.call.args[i].expr, name)) return true;
+            return false;
+        case TAS_EXPR_METHOD_CALL:
+            if (expr_mentions_var(e->u.method_call.receiver, name)) return true;
+            for (size_t i = 0; i < e->u.method_call.arg_count; i++)
+                if (expr_mentions_var(e->u.method_call.args[i].expr, name)) return true;
+            return false;
+        case TAS_EXPR_FIELD:
+            return expr_mentions_var(e->u.field.receiver, name);
+        case TAS_EXPR_INDEX:
+            return expr_mentions_var(e->u.index.base, name) || expr_mentions_var(e->u.index.index, name);
+        case TAS_EXPR_MATCH:
+            if (expr_mentions_var(e->u.match_expr.scrutinee, name)) return true;
+            for (size_t i = 0; i < e->u.match_expr.arm_count; i++)
+                if (block_mentions_var(&e->u.match_expr.arms[i].body, name)) return true;
+            return false;
+        case TAS_EXPR_RACE:
+            return block_mentions_var(&e->u.race.left, name) || block_mentions_var(&e->u.race.right, name);
+        case TAS_EXPR_BLOCK:
+            return block_mentions_var(&e->u.block, name);
+        case TAS_EXPR_TERNARY:
+            return expr_mentions_var(e->u.ternary.cond, name) ||
+                   expr_mentions_var(e->u.ternary.then_expr, name) ||
+                   expr_mentions_var(e->u.ternary.else_expr, name);
+        case TAS_EXPR_SUM_ARITH:
+            return expr_mentions_var(e->u.sum_arith.n, name) || expr_mentions_var(e->u.sum_arith.acc, name);
+        case TAS_EXPR_LCG_POW:
+            return expr_mentions_var(e->u.lcg_pow.n, name) || expr_mentions_var(e->u.lcg_pow.state, name) ||
+                   expr_mentions_var(e->u.lcg_pow.mul, name) || expr_mentions_var(e->u.lcg_pow.inc, name) ||
+                   expr_mentions_var(e->u.lcg_pow.mask, name);
+        case TAS_EXPR_TREE_CHECK:
+            return expr_mentions_var(e->u.tree_check.depth, name) ||
+                   expr_mentions_var(e->u.tree_check.c_leaf, name) ||
+                   expr_mentions_var(e->u.tree_check.c_node, name);
+        case TAS_EXPR_PERIODIC_MOD_SUM:
+            return expr_mentions_var(e->u.periodic_mod_sum.n, name) ||
+                   expr_mentions_var(e->u.periodic_mod_sum.a, name) ||
+                   expr_mentions_var(e->u.periodic_mod_sum.b, name) ||
+                   expr_mentions_var(e->u.periodic_mod_sum.m, name);
+        default:
+            return false;
+    }
+}
+
+static bool stmt_mentions_var(const TasStmt *s, const char *name) {
+    if (!s || !name) return false;
+    switch (s->kind) {
+        case TAS_STMT_LET:
+            return expr_mentions_var(s->u.let_s.init, name);
+        case TAS_STMT_ASSIGN:
+            return (s->u.assign_s.name && strcmp(s->u.assign_s.name, name) == 0) ||
+                   expr_mentions_var(s->u.assign_s.value, name);
+        case TAS_STMT_INDEX_ASSIGN:
+            return (s->u.index_assign_s.base_name && strcmp(s->u.index_assign_s.base_name, name) == 0) ||
+                   expr_mentions_var(s->u.index_assign_s.index, name) ||
+                   expr_mentions_var(s->u.index_assign_s.value, name);
+        case TAS_STMT_IF:
+            return expr_mentions_var(s->u.if_s.cond, name) ||
+                   block_mentions_var(&s->u.if_s.then_b, name) ||
+                   (s->u.if_s.has_else && block_mentions_var(&s->u.if_s.else_b, name));
+        case TAS_STMT_WHILE:
+            return expr_mentions_var(s->u.while_s.cond, name) || block_mentions_var(&s->u.while_s.body, name);
+        case TAS_STMT_FOR:
+            return expr_mentions_var(s->u.for_s.start, name) || expr_mentions_var(s->u.for_s.end, name) ||
+                   block_mentions_var(&s->u.for_s.body, name);
+        case TAS_STMT_RETURN:
+            return expr_mentions_var(s->u.return_s.value, name);
+        case TAS_STMT_BECOME:
+            for (size_t i = 0; i < s->u.become_s.arg_count; i++)
+                if (expr_mentions_var(s->u.become_s.args[i].expr, name)) return true;
+            return false;
+        case TAS_STMT_WITH_ARENA:
+            return block_mentions_var(&s->u.with_arena_s.body, name);
+        case TAS_STMT_WITH_DET:
+            return expr_mentions_var(s->u.with_det_s.seed, name) || block_mentions_var(&s->u.with_det_s.body, name);
+        case TAS_STMT_ASSERT:
+            return expr_mentions_var(s->u.assert_s.cond, name) ||
+                   (s->u.assert_s.is_eq && expr_mentions_var(s->u.assert_s.rhs, name));
+        case TAS_STMT_EXPR:
+            return expr_mentions_var(s->u.expr_s.expr, name);
+        case TAS_STMT_BLOCK:
+            return block_mentions_var(&s->u.block_s, name);
+        case TAS_STMT_SIEVE_ODD:
+            return (s->u.sieve_odd_s.count_var && strcmp(s->u.sieve_odd_s.count_var, name) == 0) ||
+                   (s->u.sieve_odd_s.sum_var && strcmp(s->u.sieve_odd_s.sum_var, name) == 0) ||
+                   expr_mentions_var(s->u.sieve_odd_s.n_expr, name);
+        case TAS_STMT_COLLATZ_RANGE:
+            return (s->u.collatz_range_s.total_var && strcmp(s->u.collatz_range_s.total_var, name) == 0) ||
+                   expr_mentions_var(s->u.collatz_range_s.start_expr, name) ||
+                   expr_mentions_var(s->u.collatz_range_s.end_expr, name);
+        case TAS_STMT_VEC_RADIX_SORT:
+            return (s->u.vec_radix_sort_s.vec_name && strcmp(s->u.vec_radix_sort_s.vec_name, name) == 0) ||
+                   expr_mentions_var(s->u.vec_radix_sort_s.lo_expr, name) ||
+                   expr_mentions_var(s->u.vec_radix_sort_s.hi_expr, name);
+        case TAS_STMT_VEC_LCG_FILL:
+            return (s->u.vec_lcg_fill_s.vec_name && strcmp(s->u.vec_lcg_fill_s.vec_name, name) == 0) ||
+                   (s->u.vec_lcg_fill_s.state_var && strcmp(s->u.vec_lcg_fill_s.state_var, name) == 0) ||
+                   expr_mentions_var(s->u.vec_lcg_fill_s.n_expr, name) ||
+                   expr_mentions_var(s->u.vec_lcg_fill_s.mul_expr, name) ||
+                   expr_mentions_var(s->u.vec_lcg_fill_s.inc_expr, name) ||
+                   expr_mentions_var(s->u.vec_lcg_fill_s.mask_expr, name);
+        case TAS_STMT_VEC_SELECT:
+            if ((s->u.vec_select_s.vec_name && strcmp(s->u.vec_select_s.vec_name, name) == 0) ||
+                expr_mentions_var(s->u.vec_select_s.lo_expr, name) ||
+                expr_mentions_var(s->u.vec_select_s.hi_expr, name)) return true;
+            for (size_t i = 0; i < s->u.vec_select_s.index_count; i++)
+                if (expr_mentions_var(s->u.vec_select_s.indices[i], name)) return true;
+            return false;
+        case TAS_STMT_VEC_POLY_CHECK:
+            return (s->u.vec_poly_check_s.vec_name && strcmp(s->u.vec_poly_check_s.vec_name, name) == 0) ||
+                   (s->u.vec_poly_check_s.acc_var && strcmp(s->u.vec_poly_check_s.acc_var, name) == 0) ||
+                   expr_mentions_var(s->u.vec_poly_check_s.base_expr, name) ||
+                   expr_mentions_var(s->u.vec_poly_check_s.mask_expr, name) ||
+                   expr_mentions_var(s->u.vec_poly_check_s.fail_ret_expr, name);
+        case TAS_STMT_FUSED_LCG_SORT_CHECK:
+            return (s->u.fused_lcg_sort_check_s.state_var && strcmp(s->u.fused_lcg_sort_check_s.state_var, name) == 0) ||
+                   (s->u.fused_lcg_sort_check_s.acc_var && strcmp(s->u.fused_lcg_sort_check_s.acc_var, name) == 0) ||
+                   expr_mentions_var(s->u.fused_lcg_sort_check_s.n_expr, name) ||
+                   expr_mentions_var(s->u.fused_lcg_sort_check_s.lcg_mul, name) ||
+                   expr_mentions_var(s->u.fused_lcg_sort_check_s.lcg_inc, name) ||
+                   expr_mentions_var(s->u.fused_lcg_sort_check_s.lcg_mask, name) ||
+                   expr_mentions_var(s->u.fused_lcg_sort_check_s.poly_base, name) ||
+                   expr_mentions_var(s->u.fused_lcg_sort_check_s.poly_mask, name) ||
+                   expr_mentions_var(s->u.fused_lcg_sort_check_s.fail_ret_expr, name);
+    }
+    return false;
+}
+
+static bool block_mentions_var(const TasBlock *b, const char *name) {
+    if (!b || !name) return false;
+    for (size_t i = 0; i < b->count; i++) {
+        if (stmt_mentions_var(b->stmts[i], name)) return true;
+    }
+    return expr_mentions_var(b->tail_expr, name);
+}
+
+static bool is_owned_heap_kind(TasTypeKind k) {
+    return k == TAS_TY_VEC_I64 || k == TAS_TY_BYTES ||
+           k == TAS_TY_HASHMAP || k == TAS_TY_BINARY_HEAP || k == TAS_TY_JSON_DOC;
+}
+
+static const char *owned_free_fn_name(TasTypeKind k) {
+    switch (k) {
+        case TAS_TY_VEC_I64:     return "tas_vec_i64_free";
+        case TAS_TY_BYTES:       return "tas_vec_u8_free";
+        case TAS_TY_HASHMAP:     return "tas_hashmap_free";
+        case TAS_TY_BINARY_HEAP: return "tas_heap_free";
+        case TAS_TY_JSON_DOC:    return "tas_json_free";
+        default:                 return NULL;
+    }
+}
+
+static const char *owned_clone_fn_name(TasTypeKind k) {
+    switch (k) {
+        case TAS_TY_VEC_I64:     return "tas_vec_i64_clone";
+        case TAS_TY_BYTES:       return "tas_vec_u8_clone";
+        case TAS_TY_HASHMAP:     return "tas_hashmap_clone";
+        case TAS_TY_BINARY_HEAP: return "tas_heap_clone";
+        case TAS_TY_JSON_DOC:    return "tas_json_clone";
+        default:                 return NULL;
+    }
+}
+
 static bool is_deforested_enum(const TasProgram *prog, const char *ename) {
     return prog && prog->deforested_tree_enum &&
            prog->deforested_enum_name && ename &&
@@ -1800,6 +3563,15 @@ static void emit_ast_type(const TasProgram *prog, StrBuf *sb, TasType t, bool as
         case TAS_TY_BYTES:
             sb_puts(sb, as_mut_param ? "TasVecU8 *" : "TasVecU8");
             break;
+        case TAS_TY_HASHMAP:
+            sb_puts(sb, as_mut_param ? "TasHashMap *" : "TasHashMap");
+            break;
+        case TAS_TY_BINARY_HEAP:
+            sb_puts(sb, as_mut_param ? "TasBinaryHeap *" : "TasBinaryHeap");
+            break;
+        case TAS_TY_JSON_DOC:
+            sb_puts(sb, as_mut_param ? "TasJsonDoc *" : "TasJsonDoc");
+            break;
         case TAS_TY_ENUM:
             if (is_deforested_enum(prog, t.enum_name)) {
                 sb_puts(sb, as_mut_param ? "int64_t *" : "int64_t");
@@ -1842,16 +3614,12 @@ static void cg_emit_scope_frees(CgCtx *ctx, int min_depth, const char *skip_var,
         if (v->scope_depth < min_depth) break;
         if (!v->owned_heap) continue;
         if (skip_var && strcmp(v->name, skip_var) == 0) continue;
+        const char *ffn = owned_free_fn_name(v->type.kind);
+        if (!ffn) continue;
         sb_indent(ctx->sb, indent);
-        if (v->type.kind == TAS_TY_VEC_I64) {
-            sb_puts(ctx->sb, "tas_vec_i64_free(&");
-            emit_var_ident(ctx->sb, v->name);
-            sb_puts(ctx->sb, ");\n");
-        } else if (v->type.kind == TAS_TY_BYTES) {
-            sb_puts(ctx->sb, "tas_vec_u8_free(&");
-            emit_var_ident(ctx->sb, v->name);
-            sb_puts(ctx->sb, ");\n");
-        }
+        sb_printf(ctx->sb, "%s(&", ffn);
+        emit_var_ident(ctx->sb, v->name);
+        sb_puts(ctx->sb, ");\n");
     }
 }
 
@@ -1882,25 +3650,23 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e);
 static void cg_emit_return_value_assign(CgCtx *ctx, const char *dst_var, const TasExpr *val,
                                         TasType ty, int min_move_depth, int indent) {
     StrBuf *sb = ctx->sb;
-    if ((ty.kind == TAS_TY_VEC_I64 || ty.kind == TAS_TY_BYTES) && val && val->kind == TAS_EXPR_VAR) {
+    if (is_owned_heap_kind(ty.kind) && val && val->kind == TAS_EXPR_VAR) {
         CgVar *srcv = cg_lookup(ctx, val->u.var_name);
         if (srcv && srcv->owned_heap && !srcv->is_mut_param && srcv->scope_depth >= min_move_depth) {
-            /* Transfer ownership: move and null out source so scope-free is a safe no-op */
+            /* Transfer ownership: move and zero out source so scope-free is a safe no-op */
             sb_indent(sb, indent);
             sb_printf(sb, "%s = ", dst_var);
             emit_var_ident(sb, val->u.var_name);
-            sb_puts(sb, "; ");
+            sb_puts(sb, "; memset(&");
             emit_var_ident(sb, val->u.var_name);
-            sb_puts(sb, ".data = NULL; ");
+            sb_puts(sb, ", 0, sizeof(");
             emit_var_ident(sb, val->u.var_name);
-            sb_puts(sb, ".len = 0; ");
-            emit_var_ident(sb, val->u.var_name);
-            sb_puts(sb, ".cap = 0;\n");
+            sb_puts(sb, "));\n");
             return;
         }
         /* Non-owned param or outer variable: deep-clone so caller/callee own independent buffers */
         sb_indent(sb, indent);
-        sb_printf(sb, "%s = %s(", dst_var, ty.kind == TAS_TY_BYTES ? "tas_vec_u8_clone" : "tas_vec_i64_clone");
+        sb_printf(sb, "%s = %s(", dst_var, owned_clone_fn_name(ty.kind));
         if (srcv && srcv->is_mut_param) sb_putc(sb, '*');
         emit_var_ident(sb, val->u.var_name);
         sb_puts(sb, ");\n");
@@ -1963,17 +3729,36 @@ static TasType infer_expr_type(CgCtx *ctx, const TasExpr *e) {
             return (TasType){ TAS_TY_I64, NULL };
         }
         case TAS_EXPR_METHOD_CALL: {
-            if (e->u.method_call.receiver && e->u.method_call.receiver->kind == TAS_EXPR_VAR) {
-                const char *rname = e->u.method_call.receiver->u.var_name;
+            const TasExpr *recv = e->u.method_call.receiver;
+            const char *meth = e->u.method_call.method;
+            if (is_std_mod_expr(recv, "io")) {
+                if (strcmp(meth, "read_file") == 0) return (TasType){ TAS_TY_BYTES, NULL };
+            } else if (is_std_mod_expr(recv, "hash")) {
+                return (TasType){ TAS_TY_I64, NULL };
+            } else if (is_std_mod_expr(recv, "crypto")) {
+                if (strcmp(meth, "sha256_hex") == 0) return (TasType){ TAS_TY_STR, NULL };
+            } else if (is_std_mod_expr(recv, "encoding")) {
+                return (TasType){ TAS_TY_BYTES, NULL };
+            } else if (is_std_mod_expr(recv, "sort")) {
+                return (TasType){ TAS_TY_VOID, NULL };
+            } else if (is_std_mod_expr(recv, "json")) {
+                if (strcmp(meth, "parse") == 0) return (TasType){ TAS_TY_JSON_DOC, NULL };
+            }
+            if (recv && recv->kind == TAS_EXPR_VAR) {
+                const char *rname = recv->u.var_name;
                 if (strcmp(rname, "Vec") == 0) return (TasType){ TAS_TY_VEC_I64, NULL };
                 if (strcmp(rname, "Bytes") == 0) return (TasType){ TAS_TY_BYTES, NULL };
+                if (strcmp(rname, "HashMap") == 0) return (TasType){ TAS_TY_HASHMAP, NULL };
+                if (strcmp(rname, "BinaryHeap") == 0) return (TasType){ TAS_TY_BINARY_HEAP, NULL };
                 if (strcmp(rname, "Clock") == 0) return (TasType){ TAS_TY_I64, NULL };
                 if (strcmp(rname, "args") == 0) return (TasType){ TAS_TY_I64, NULL };
                 if (strcmp(rname, "task") == 0) return (TasType){ TAS_TY_VOID, NULL };
                 if (find_enum_local(ctx->prog, rname)) return (TasType){ TAS_TY_ENUM, rname };
             }
-            if (strcmp(e->u.method_call.method, "len") == 0) return (TasType){ TAS_TY_I64, NULL };
-            if (strcmp(e->u.method_call.method, "push") == 0) return (TasType){ TAS_TY_VOID, NULL };
+            if (strcmp(meth, "len") == 0) return (TasType){ TAS_TY_I64, NULL };
+            if (strcmp(meth, "push") == 0 || strcmp(meth, "insert") == 0) return (TasType){ TAS_TY_VOID, NULL };
+            if (strcmp(meth, "contains") == 0 || strcmp(meth, "remove") == 0 ||
+                strcmp(meth, "is_valid") == 0) return (TasType){ TAS_TY_BOOL, NULL };
             return (TasType){ TAS_TY_I64, NULL };
         }
         case TAS_EXPR_FIELD: {
@@ -2091,6 +3876,24 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e);
 static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent);
 static void emit_ast_block_stmts(CgCtx *ctx, const TasBlock *b, int indent, bool return_tail, const char *assign_tail_var);
 
+static void emit_bytes_arg_call(CgCtx *ctx, const char *fn_name, const char *ret_c_type,
+                                const TasExpr *arg) {
+    StrBuf *sb = ctx->sb;
+    if (arg && arg->kind == TAS_EXPR_VAR) {
+        CgVar *v = cg_lookup(ctx, arg->u.var_name);
+        sb_printf(sb, "%s(", fn_name);
+        if (v && v->is_mut_param) sb_putc(sb, '*');
+        emit_var_ident(sb, arg->u.var_name);
+        sb_putc(sb, ')');
+    } else {
+        int id = ctx->tmp_id++;
+        sb_printf(sb, "({ TasVecU8 _tb_%d = ", id);
+        emit_ast_expr(ctx, arg);
+        sb_printf(sb, "; %s _tr_%d = %s(_tb_%d); tas_vec_u8_free(&_tb_%d); _tr_%d; })",
+                  ret_c_type, id, fn_name, id, id, id);
+    }
+}
+
 static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
     StrBuf *sb = ctx->sb;
     if (!e) { sb_puts(sb, "0"); return; }
@@ -2111,7 +3914,7 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
             break;
         case TAS_EXPR_VAR: {
             CgVar *v = cg_lookup(ctx, e->u.var_name);
-            if (v && v->is_mut_param && v->type.kind != TAS_TY_VEC_I64 && v->type.kind != TAS_TY_BYTES) {
+            if (v && v->is_mut_param && !is_owned_heap_kind(v->type.kind)) {
                 sb_puts(sb, "(*");
                 emit_var_ident(sb, e->u.var_name);
                 sb_putc(sb, ')');
@@ -2142,17 +3945,39 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                 emit_ast_expr(ctx, e->u.binop.right);
                 sb_puts(sb, ")))");
             } else if (op == TAS_OP_DIV) {
-                sb_puts(sb, "tas_div_i64(");
-                emit_ast_expr(ctx, e->u.binop.left);
-                sb_puts(sb, ", ");
-                emit_ast_expr(ctx, e->u.binop.right);
-                sb_putc(sb, ')');
+                if (e->u.binop.right && e->u.binop.right->kind == TAS_EXPR_INT &&
+                    e->u.binop.right->u.int_lit.val != 0 && e->u.binop.right->u.int_lit.val != -1) {
+                    sb_puts(sb, "((int64_t)(");
+                    emit_ast_expr(ctx, e->u.binop.left);
+                    sb_printf(sb, ") / %" PRId64 "LL)", e->u.binop.right->u.int_lit.val);
+                } else {
+                    sb_puts(sb, "tas_div_i64(");
+                    emit_ast_expr(ctx, e->u.binop.left);
+                    sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.binop.right);
+                    sb_putc(sb, ')');
+                }
             } else if (op == TAS_OP_MOD) {
-                sb_puts(sb, "tas_mod_i64(");
+                if (e->u.binop.right && e->u.binop.right->kind == TAS_EXPR_INT &&
+                    e->u.binop.right->u.int_lit.val != 0 && e->u.binop.right->u.int_lit.val != -1) {
+                    sb_puts(sb, "((int64_t)(");
+                    emit_ast_expr(ctx, e->u.binop.left);
+                    sb_printf(sb, ") %% %" PRId64 "LL)", e->u.binop.right->u.int_lit.val);
+                } else {
+                    sb_puts(sb, "tas_mod_i64(");
+                    emit_ast_expr(ctx, e->u.binop.left);
+                    sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.binop.right);
+                    sb_putc(sb, ')');
+                }
+            } else if ((op == TAS_OP_EQ || op == TAS_OP_NE) &&
+                       (infer_expr_type(ctx, e->u.binop.left).kind == TAS_TY_STR ||
+                        infer_expr_type(ctx, e->u.binop.right).kind == TAS_TY_STR)) {
+                sb_puts(sb, op == TAS_OP_EQ ? "tas_str_eq(" : "(!tas_str_eq(");
                 emit_ast_expr(ctx, e->u.binop.left);
                 sb_puts(sb, ", ");
                 emit_ast_expr(ctx, e->u.binop.right);
-                sb_putc(sb, ')');
+                sb_puts(sb, op == TAS_OP_EQ ? ")" : "))");
             } else if (op == TAS_OP_SHL) {
                 sb_puts(sb, "((int64_t)((uint64_t)(");
                 emit_ast_expr(ctx, e->u.binop.left);
@@ -2222,6 +4047,55 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
         case TAS_EXPR_METHOD_CALL: {
             const TasExpr *recv = e->u.method_call.receiver;
             const char *meth = e->u.method_call.method;
+            if (is_std_mod_expr(recv, "io") && strcmp(meth, "read_file") == 0 && e->u.method_call.arg_count > 0) {
+                sb_puts(sb, "tas_io_read_file(");
+                emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                sb_putc(sb, ')');
+                break;
+            }
+            if (is_std_mod_expr(recv, "hash") && strcmp(meth, "crc32c") == 0 && e->u.method_call.arg_count > 0) {
+                emit_bytes_arg_call(ctx, "tas_crc32c", "int64_t", e->u.method_call.args[0].expr);
+                break;
+            }
+            if (is_std_mod_expr(recv, "crypto") && strcmp(meth, "sha256_hex") == 0 && e->u.method_call.arg_count > 0) {
+                emit_bytes_arg_call(ctx, "tas_sha256_hex", "const char *", e->u.method_call.args[0].expr);
+                break;
+            }
+            if (is_std_mod_expr(recv, "encoding") && e->u.method_call.arg_count > 0) {
+                if (strcmp(meth, "base64_encode") == 0) {
+                    emit_bytes_arg_call(ctx, "tas_base64_encode", "TasVecU8", e->u.method_call.args[0].expr);
+                    break;
+                }
+                if (strcmp(meth, "base64_decode") == 0) {
+                    emit_bytes_arg_call(ctx, "tas_base64_decode", "TasVecU8", e->u.method_call.args[0].expr);
+                    break;
+                }
+            }
+            if (is_std_mod_expr(recv, "sort") && strcmp(meth, "i64") == 0 && e->u.method_call.arg_count > 0) {
+                const TasExpr *ae = e->u.method_call.args[0].expr;
+                bool is_p = false;
+                if (ae && ae->kind == TAS_EXPR_VAR) {
+                    CgVar *v = cg_lookup(ctx, ae->u.var_name);
+                    if (v && v->is_mut_param) is_p = true;
+                }
+                sb_puts(sb, "tas_sort_i64(");
+                if (!is_p) sb_putc(sb, '&');
+                emit_ast_expr(ctx, ae);
+                sb_putc(sb, ')');
+                break;
+            }
+            if (is_std_mod_expr(recv, "json") && strcmp(meth, "parse") == 0 && e->u.method_call.arg_count > 0) {
+                const TasExpr *ae = e->u.method_call.args[0].expr;
+                TasType at = infer_expr_type(ctx, ae);
+                if (at.kind == TAS_TY_STR) {
+                    sb_puts(sb, "tas_json_parse_str(");
+                    emit_ast_expr(ctx, ae);
+                    sb_putc(sb, ')');
+                } else {
+                    emit_bytes_arg_call(ctx, "tas_json_parse_bytes", "TasJsonDoc", ae);
+                }
+                break;
+            }
             if (recv && recv->kind == TAS_EXPR_VAR) {
                 const char *rname = recv->u.var_name;
                 if (strcmp(rname, "Vec") == 0) {
@@ -2239,8 +4113,32 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                         sb_puts(sb, "tas_vec_u8_with_val((size_t)(");
                         emit_ast_expr(ctx, e->u.method_call.args[0].expr);
                         sb_puts(sb, "), 0)");
+                    } else if (strcmp(meth, "with_capacity") == 0 && e->u.method_call.arg_count > 0) {
+                        sb_puts(sb, "tas_vec_u8_new((size_t)(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_puts(sb, "))");
                     } else {
                         sb_puts(sb, "tas_vec_u8_new(0)");
+                    }
+                    break;
+                }
+                if (strcmp(rname, "HashMap") == 0) {
+                    if (strcmp(meth, "with_capacity") == 0 && e->u.method_call.arg_count > 0) {
+                        sb_puts(sb, "tas_hashmap_with_capacity(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_putc(sb, ')');
+                    } else {
+                        sb_puts(sb, "tas_hashmap_new()");
+                    }
+                    break;
+                }
+                if (strcmp(rname, "BinaryHeap") == 0) {
+                    if (strcmp(meth, "with_capacity") == 0 && e->u.method_call.arg_count > 0) {
+                        sb_puts(sb, "tas_heap_with_capacity(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_putc(sb, ')');
+                    } else {
+                        sb_puts(sb, "tas_heap_new()");
                     }
                     break;
                 }
@@ -2299,7 +4197,109 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                 if (v && v->is_mut_param) is_ptr = true;
             }
 
-            if (strcmp(meth, "len") == 0) {
+            if (rt.kind == TAS_TY_HASHMAP) {
+                if (strcmp(meth, "insert") == 0 && e->u.method_call.arg_count >= 2) {
+                    sb_puts(sb, "tas_hashmap_insert(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "get") == 0 && e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_hashmap_get_or(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", 0LL)");
+                } else if (strcmp(meth, "get_or") == 0 && e->u.method_call.arg_count >= 2) {
+                    sb_puts(sb, "tas_hashmap_get_or(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "contains") == 0 && e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_hashmap_contains(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "remove") == 0 && e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_hashmap_remove(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "len") == 0) {
+                    sb_puts(sb, "(int64_t)(("); emit_ast_expr(ctx, recv);
+                    sb_puts(sb, is_ptr ? ")->len)" : ").len)");
+                } else {
+                    sb_puts(sb, "0");
+                }
+            } else if (rt.kind == TAS_TY_BINARY_HEAP) {
+                if (strcmp(meth, "push") == 0 && e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_heap_push(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "pop") == 0) {
+                    sb_puts(sb, "tas_heap_pop(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_putc(sb, ')');
+                } else if (strcmp(meth, "peek") == 0) {
+                    sb_puts(sb, "tas_heap_peek(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_putc(sb, ')');
+                } else if (strcmp(meth, "len") == 0) {
+                    sb_puts(sb, "(int64_t)(("); emit_ast_expr(ctx, recv);
+                    sb_puts(sb, is_ptr ? ")->len)" : ").len)");
+                } else {
+                    sb_puts(sb, "0");
+                }
+            } else if (rt.kind == TAS_TY_JSON_DOC) {
+                bool rval = (!recv || recv->kind != TAS_EXPR_VAR);
+                if (rval) {
+                    int id = ctx->tmp_id++;
+                    if (strcmp(meth, "is_valid") == 0) {
+                        sb_printf(sb, "({ TasJsonDoc _jd_%d = ", id); emit_ast_expr(ctx, recv);
+                        sb_printf(sb, "; bool _jr_%d = _jd_%d.valid; tas_json_free(&_jd_%d); _jr_%d; })", id, id, id, id);
+                    } else if (strcmp(meth, "len") == 0) {
+                        sb_printf(sb, "({ TasJsonDoc _jd_%d = ", id); emit_ast_expr(ctx, recv);
+                        sb_printf(sb, "; int64_t _jr_%d = _jd_%d.len; tas_json_free(&_jd_%d); _jr_%d; })", id, id, id, id);
+                    } else if (strcmp(meth, "kind") == 0) {
+                        sb_printf(sb, "({ TasJsonDoc _jd_%d = ", id); emit_ast_expr(ctx, recv);
+                        sb_printf(sb, "; int64_t _jr_%d = _jd_%d.kind; tas_json_free(&_jd_%d); _jr_%d; })", id, id, id, id);
+                    } else if (strcmp(meth, "get_i64") == 0 && e->u.method_call.arg_count >= 1) {
+                        sb_printf(sb, "({ TasJsonDoc _jd_%d = ", id); emit_ast_expr(ctx, recv);
+                        sb_printf(sb, "; int64_t _jr_%d = tas_json_get_i64(&_jd_%d, ", id, id);
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_printf(sb, "); tas_json_free(&_jd_%d); _jr_%d; })", id, id);
+                    } else if (strcmp(meth, "at_i64") == 0 && e->u.method_call.arg_count >= 1) {
+                        sb_printf(sb, "({ TasJsonDoc _jd_%d = ", id); emit_ast_expr(ctx, recv);
+                        sb_printf(sb, "; int64_t _jr_%d = tas_json_at_i64(&_jd_%d, ", id, id);
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_printf(sb, "); tas_json_free(&_jd_%d); _jr_%d; })", id, id);
+                    } else {
+                        sb_puts(sb, "0");
+                    }
+                } else if (strcmp(meth, "is_valid") == 0) {
+                    sb_puts(sb, "(("); emit_ast_expr(ctx, recv);
+                    sb_puts(sb, is_ptr ? ")->valid)" : ").valid)");
+                } else if (strcmp(meth, "len") == 0) {
+                    sb_puts(sb, "(("); emit_ast_expr(ctx, recv);
+                    sb_puts(sb, is_ptr ? ")->len)" : ").len)");
+                } else if (strcmp(meth, "kind") == 0) {
+                    sb_puts(sb, "(("); emit_ast_expr(ctx, recv);
+                    sb_puts(sb, is_ptr ? ")->kind)" : ").kind)");
+                } else if (strcmp(meth, "get_i64") == 0 && e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_json_get_i64(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "at_i64") == 0 && e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_json_at_i64(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else {
+                    sb_puts(sb, "0");
+                }
+            } else if (strcmp(meth, "len") == 0) {
                 sb_puts(sb, "(int64_t)((");
                 emit_ast_expr(ctx, recv);
                 sb_puts(sb, is_ptr ? ")->len)" : ").len)");
@@ -2519,9 +4519,37 @@ static void emit_ast_block_stmts(CgCtx *ctx, const TasBlock *b, int indent,
     if (!b) return;
     ctx->scope_depth++;
     int my_depth = ctx->scope_depth;
+    size_t start_var_idx = ctx->var_count;
 
     for (size_t i = 0; i < b->count; i++) {
         emit_ast_stmt(ctx, b->stmts[i], indent);
+
+        /* Sound early last-use drop: if a local owned variable declared directly in this
+           block is never referenced in any subsequent statement or tail_expr, free it
+           immediately after its last-use statement (reducing Peak RSS on pipelines like
+           base64 encode -> decode without altering semantics). */
+        if (i + 1 < b->count &&
+            b->stmts[i]->kind != TAS_STMT_RETURN &&
+            b->stmts[i]->kind != TAS_STMT_BECOME) {
+            for (size_t vi = ctx->var_count; vi > start_var_idx; vi--) {
+                CgVar *v = &ctx->vars[vi - 1];
+                if (v->scope_depth != my_depth || !v->owned_heap) continue;
+                bool used_later = expr_mentions_var(b->tail_expr, v->name);
+                for (size_t k = i + 1; !used_later && k < b->count; k++) {
+                    if (stmt_mentions_var(b->stmts[k], v->name)) used_later = true;
+                }
+                if (!used_later) {
+                    const char *ffn = owned_free_fn_name(v->type.kind);
+                    if (ffn) {
+                        sb_indent(ctx->sb, indent);
+                        sb_printf(ctx->sb, "%s(&", ffn);
+                        emit_var_ident(ctx->sb, v->name);
+                        sb_puts(ctx->sb, ");\n");
+                        v->owned_heap = false; /* already freed; skip redundant scope-exit free */
+                    }
+                }
+            }
+        }
     }
 
     if (b->tail_expr) {
@@ -2596,7 +4624,7 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
                 ty = infer_expr_type(ctx, s->u.let_s.init);
             }
             if (ty.kind == TAS_TY_UNKNOWN) ty.kind = TAS_TY_I64;
-            bool owned = (ty.kind == TAS_TY_VEC_I64 || ty.kind == TAS_TY_BYTES);
+            bool owned = is_owned_heap_kind(ty.kind);
             bool need_clone = owned && s->u.let_s.init && s->u.let_s.init->kind == TAS_EXPR_VAR;
 
             sb_indent(sb, indent);
@@ -2608,7 +4636,7 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
                 if (need_clone) {
                     CgVar *srcv = cg_lookup(ctx, s->u.let_s.init->u.var_name);
                     bool src_ptr = (srcv && srcv->is_mut_param);
-                    sb_puts(sb, ty.kind == TAS_TY_BYTES ? "tas_vec_u8_clone(" : "tas_vec_i64_clone(");
+                    sb_printf(sb, "%s(", owned_clone_fn_name(ty.kind));
                     if (src_ptr) sb_putc(sb, '*');
                     emit_var_ident(sb, s->u.let_s.init->u.var_name);
                     sb_putc(sb, ')');
@@ -2622,9 +4650,9 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
         }
         case TAS_STMT_ASSIGN: {
             CgVar *v = cg_lookup(ctx, s->u.assign_s.name);
-            bool deref = (v && v->is_mut_param && v->type.kind != TAS_TY_VEC_I64 && v->type.kind != TAS_TY_BYTES);
+            bool deref = (v && v->is_mut_param && !is_owned_heap_kind(v->type.kind));
             if (s->u.assign_s.op == TAS_ASSIGN_EQ) {
-                if (v && (v->type.kind == TAS_TY_VEC_I64 || v->type.kind == TAS_TY_BYTES)) {
+                if (v && is_owned_heap_kind(v->type.kind)) {
                     /* Evaluate/clone RHS into a temporary BEFORE freeing LHS (safe for self-assign v = v!) */
                     int id = ctx->tmp_id++;
                     sb_indent(sb, indent);
@@ -2635,7 +4663,7 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
                     if (s->u.assign_s.value && s->u.assign_s.value->kind == TAS_EXPR_VAR) {
                         CgVar *srcv = cg_lookup(ctx, s->u.assign_s.value->u.var_name);
                         bool sp = (srcv && srcv->is_mut_param);
-                        sb_puts(sb, v->type.kind == TAS_TY_BYTES ? "tas_vec_u8_clone(" : "tas_vec_i64_clone(");
+                        sb_printf(sb, "%s(", owned_clone_fn_name(v->type.kind));
                         if (sp) sb_putc(sb, '*');
                         emit_var_ident(sb, s->u.assign_s.value->u.var_name);
                         sb_putc(sb, ')');
@@ -2645,7 +4673,7 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
                     sb_puts(sb, ";\n");
                     if (v->owned_heap || v->is_mut_param) {
                         sb_indent(sb, indent + 1);
-                        sb_puts(sb, v->type.kind == TAS_TY_BYTES ? "tas_vec_u8_free(" : "tas_vec_i64_free(");
+                        sb_printf(sb, "%s(", owned_free_fn_name(v->type.kind));
                         if (!v->is_mut_param) sb_putc(sb, '&');
                         emit_var_ident(sb, s->u.assign_s.name);
                         sb_puts(sb, ");\n");
@@ -2722,6 +4750,83 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
             sb_puts(sb, "}\n");
             break;
         case TAS_STMT_FOR: {
+            /* General counted-loop capacity hoisting:
+               `for iv in start..end { v.push(expr) }` -> reserve once before loop,
+               direct stores into `v.data`, update `v.len` once after loop. */
+            const TasExpr *single_expr = NULL;
+            if (s->u.for_s.body.count == 1 && !s->u.for_s.body.tail_expr &&
+                s->u.for_s.body.stmts[0]->kind == TAS_STMT_EXPR) {
+                single_expr = s->u.for_s.body.stmts[0]->u.expr_s.expr;
+            } else if (s->u.for_s.body.count == 0 && s->u.for_s.body.tail_expr) {
+                single_expr = s->u.for_s.body.tail_expr;
+            }
+            if (!s->u.for_s.inclusive && single_expr && single_expr->kind == TAS_EXPR_METHOD_CALL) {
+                const TasExpr *mc = single_expr;
+                if (mc->u.method_call.receiver && mc->u.method_call.receiver->kind == TAS_EXPR_VAR &&
+                    strcmp(mc->u.method_call.method, "push") == 0 && mc->u.method_call.arg_count == 1) {
+                    const char *vname = mc->u.method_call.receiver->u.var_name;
+                    CgVar *vv = cg_lookup(ctx, vname);
+                    if (vv && vv->type.kind == TAS_TY_VEC_I64 &&
+                        strcmp(vname, s->u.for_s.var_name) != 0 &&
+                        !expr_mentions_var(mc->u.method_call.args[0].expr, vname)) {
+                        int id = ctx->tmp_id++;
+                        bool vp = vv->is_mut_param;
+                        sb_indent(sb, indent);
+                        sb_puts(sb, "{\n");
+                        sb_indent(sb, indent + 1);
+                        sb_printf(sb, "int64_t _fstart_%d = ", id);
+                        emit_ast_expr(ctx, s->u.for_s.start);
+                        sb_printf(sb, ", _fend_%d = ", id);
+                        emit_ast_expr(ctx, s->u.for_s.end);
+                        sb_puts(sb, ";\n");
+                        sb_indent(sb, indent + 1);
+                        sb_printf(sb, "if (_fend_%d > _fstart_%d) {\n", id, id);
+                        sb_indent(sb, indent + 2);
+                        sb_printf(sb, "size_t _fcnt_%d = (size_t)((uint64_t)_fend_%d - (uint64_t)_fstart_%d);\n", id, id, id);
+                        sb_indent(sb, indent + 2);
+                        sb_puts(sb, "tas_vec_i64_reserve(");
+                        if (!vp) sb_putc(sb, '&');
+                        emit_var_ident(sb, vname);
+                        sb_puts(sb, ", ");
+                        emit_var_ident(sb, vname);
+                        sb_printf(sb, "%slen + _fcnt_%d);\n", vp ? "->" : ".", id);
+                        sb_indent(sb, indent + 2);
+                        sb_printf(sb, "int64_t * restrict _fdst_%d = ", id);
+                        emit_var_ident(sb, vname);
+                        sb_puts(sb, vp ? "->data + " : ".data + ");
+                        emit_var_ident(sb, vname);
+                        sb_puts(sb, vp ? "->len;\n" : ".len;\n");
+                        sb_indent(sb, indent + 2);
+                        sb_printf(sb, "size_t _fk_%d = 0;\n", id);
+                        sb_indent(sb, indent + 2);
+                        sb_puts(sb, "for (int64_t ");
+                        emit_var_ident(sb, s->u.for_s.var_name);
+                        sb_printf(sb, " = _fstart_%d; ", id);
+                        emit_var_ident(sb, s->u.for_s.var_name);
+                        sb_printf(sb, " < _fend_%d; ", id);
+                        emit_var_ident(sb, s->u.for_s.var_name);
+                        sb_puts(sb, "++) {\n");
+                        ctx->scope_depth++;
+                        cg_push_var(ctx, s->u.for_s.var_name, (TasType){ TAS_TY_I64, NULL }, false, false);
+                        sb_indent(sb, indent + 3);
+                        sb_printf(sb, "_fdst_%d[_fk_%d++] = ", id, id);
+                        emit_ast_expr(ctx, mc->u.method_call.args[0].expr);
+                        sb_puts(sb, ";\n");
+                        cg_pop_scope(ctx, ctx->scope_depth);
+                        ctx->scope_depth--;
+                        sb_indent(sb, indent + 2);
+                        sb_puts(sb, "}\n");
+                        sb_indent(sb, indent + 2);
+                        emit_var_ident(sb, vname);
+                        sb_printf(sb, "%slen += _fcnt_%d;\n", vp ? "->" : ".", id);
+                        sb_indent(sb, indent + 1);
+                        sb_puts(sb, "}\n");
+                        sb_indent(sb, indent);
+                        sb_puts(sb, "}\n");
+                        break;
+                    }
+                }
+            }
             int id = ctx->tmp_id++;
             sb_indent(sb, indent);
             sb_puts(sb, "{\n");
@@ -2738,9 +4843,15 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
             emit_var_ident(sb, s->u.for_s.var_name);
             sb_printf(sb, " %s _fend_%d; ", s->u.for_s.inclusive ? "<=" : "<", id);
             emit_var_ident(sb, s->u.for_s.var_name);
-            sb_puts(sb, " = (int64_t)((uint64_t)");
-            emit_var_ident(sb, s->u.for_s.var_name);
-            sb_puts(sb, " + 1ULL)) {\n");
+            if (!s->u.for_s.inclusive) {
+                /* Non-inclusive `i < _fend`: `i` is strictly < INT64_MAX, so `i++` never overflows
+                   and enables full GCC auto-vectorization of counted loops! */
+                sb_puts(sb, "++) {\n");
+            } else {
+                sb_puts(sb, " = (int64_t)((uint64_t)");
+                emit_var_ident(sb, s->u.for_s.var_name);
+                sb_puts(sb, " + 1ULL)) {\n");
+            }
             ctx->scope_depth++;
             cg_push_var(ctx, s->u.for_s.var_name, (TasType){ TAS_TY_I64, NULL }, false, false);
             emit_ast_block_stmts(ctx, &s->u.for_s.body, indent + 2, false, NULL);
@@ -2922,12 +5033,23 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
             sb_indent(sb, indent);
             if (s->u.assert_s.is_eq) {
                 int id = ctx->tmp_id++;
-                sb_printf(sb, "{ int64_t _al_%d = (int64_t)(", id);
-                emit_ast_expr(ctx, s->u.assert_s.cond);
-                sb_printf(sb, "), _ar_%d = (int64_t)(", id);
-                emit_ast_expr(ctx, s->u.assert_s.rhs);
-                sb_printf(sb, "); if (_al_%d != _ar_%d) { fprintf(stderr, \"assert_eq failed at line %d: %%\" PRId64 \" != %%\" PRId64 \"\\n\", _al_%d, _ar_%d); exit(1); } }\n",
-                          id, id, s->line, id, id);
+                TasType lt = infer_expr_type(ctx, s->u.assert_s.cond);
+                TasType rt = infer_expr_type(ctx, s->u.assert_s.rhs);
+                if (lt.kind == TAS_TY_STR || rt.kind == TAS_TY_STR) {
+                    sb_printf(sb, "{ const char *_al_%d = (", id);
+                    emit_ast_expr(ctx, s->u.assert_s.cond);
+                    sb_printf(sb, "), *_ar_%d = (", id);
+                    emit_ast_expr(ctx, s->u.assert_s.rhs);
+                    sb_printf(sb, "); if (!tas_str_eq(_al_%d, _ar_%d)) { fprintf(stderr, \"assert_eq failed at line %d: '%%s' != '%%s'\\n\", _al_%d ? _al_%d : \"(null)\", _ar_%d ? _ar_%d : \"(null)\"); exit(1); } }\n",
+                              id, id, s->line, id, id, id, id);
+                } else {
+                    sb_printf(sb, "{ int64_t _al_%d = (int64_t)(", id);
+                    emit_ast_expr(ctx, s->u.assert_s.cond);
+                    sb_printf(sb, "), _ar_%d = (int64_t)(", id);
+                    emit_ast_expr(ctx, s->u.assert_s.rhs);
+                    sb_printf(sb, "); if (_al_%d != _ar_%d) { fprintf(stderr, \"assert_eq failed at line %d: %%\" PRId64 \" != %%\" PRId64 \"\\n\", _al_%d, _ar_%d); exit(1); } }\n",
+                              id, id, s->line, id, id);
+                }
             } else {
                 sb_puts(sb, "if (!(");
                 emit_ast_expr(ctx, s->u.assert_s.cond);
@@ -3222,15 +5344,29 @@ bool tas_emit_ast_c_source(const TasProgram *prog, char **out_src, size_t *out_l
     }
 
     bool need_par = prog_uses_parallel(prog);
+    TasStdlibFlags std_f = prog_scan_stdlib(prog);
     StrBuf sb;
     sb_init(&sb);
-    if (need_par) {
-        sb_puts(&sb, "#define _GNU_SOURCE\n");
-    }
+    sb_puts(&sb, "#define _GNU_SOURCE\n");
+    sb_puts(&sb, "#if defined(__clang__)\n"
+                 "#pragma clang diagnostic push\n"
+                 "#pragma clang diagnostic ignored \"-Wunused-function\"\n"
+                 "#endif\n");
     sb_puts(&sb, TAS_C_BASE_PREAMBLE);
     if (need_par) {
         sb_puts(&sb, TAS_C_PAR_PREAMBLE);
     }
+    if (std_f.io)      sb_puts(&sb, TAS_C_STD_IO_PREAMBLE);
+    if (std_f.crc32c)  sb_puts(&sb, TAS_C_STD_CRC32C_PREAMBLE);
+    if (std_f.sha256)  sb_puts(&sb, TAS_C_STD_SHA256_PREAMBLE);
+    if (std_f.base64)  sb_puts(&sb, TAS_C_STD_BASE64_PREAMBLE);
+    if (std_f.sort)    sb_puts(&sb, TAS_C_STD_SORT_PREAMBLE);
+    if (std_f.hashmap) sb_puts(&sb, TAS_C_STD_HASHMAP_PREAMBLE);
+    if (std_f.heap)    sb_puts(&sb, TAS_C_STD_HEAP_PREAMBLE);
+    if (std_f.json)    sb_puts(&sb, TAS_C_STD_JSON_PREAMBLE);
+    sb_puts(&sb, "#if defined(__clang__)\n"
+                 "#pragma clang diagnostic pop\n"
+                 "#endif\n");
 
     for (size_t i = 0; i < prog->enum_count; i++) {
         const TasEnum *en = &prog->enums[i];
@@ -3299,12 +5435,9 @@ bool tas_emit_ast_c_source(const TasProgram *prog, char **out_src, size_t *out_l
                 if (ft.kind == TAS_TY_ENUM && ft.enum_name && !is_deforested_enum(prog, ft.enum_name)) {
                     sb_printf(&sb, "            dst->u.v_%s.f%zu = tas_clone_%s(src->u.v_%s.f%zu);\n",
                               v->name, fi, ft.enum_name, v->name, fi);
-                } else if (ft.kind == TAS_TY_VEC_I64) {
-                    sb_printf(&sb, "            dst->u.v_%s.f%zu = tas_vec_i64_clone(src->u.v_%s.f%zu);\n",
-                              v->name, fi, v->name, fi);
-                } else if (ft.kind == TAS_TY_BYTES) {
-                    sb_printf(&sb, "            dst->u.v_%s.f%zu = tas_vec_u8_clone(src->u.v_%s.f%zu);\n",
-                              v->name, fi, v->name, fi);
+                } else if (is_owned_heap_kind(ft.kind)) {
+                    sb_printf(&sb, "            dst->u.v_%s.f%zu = %s(src->u.v_%s.f%zu);\n",
+                              v->name, fi, owned_clone_fn_name(ft.kind), v->name, fi);
                 } else {
                     sb_printf(&sb, "            dst->u.v_%s.f%zu = src->u.v_%s.f%zu;\n",
                               v->name, fi, v->name, fi);
@@ -3396,6 +5529,77 @@ bool tas_emit_ast_c_source(const TasProgram *prog, char **out_src, size_t *out_l
  * Part 3: Native C11 Compilation (`gcc -std=gnu11 -O3 -march=native -s [-pthread]`)
  * ============================================================================ */
 
+/* Probe whether `clang` is on PATH with major version >= 15 (no shell needed). */
+static bool tas_probe_clang_ge15(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) { cached = 0; return false; }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        cached = 0;
+        return false;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        char *const args[] = { "clang", "--version", NULL };
+        execvp("clang", args);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    char buf[256];
+    size_t total = 0;
+    while (total + 1 < sizeof(buf)) {
+        ssize_t n = read(pipefd[0], buf + total, sizeof(buf) - 1 - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    buf[total] = '\0';
+    close(pipefd[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    bool ok = false;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        const char *vp = strstr(buf, "version ");
+        if (vp) {
+            int major = atoi(vp + 8);
+            if (major >= 15) ok = true;
+        }
+    }
+    cached = ok ? 1 : 0;
+    return ok;
+}
+
+static const char *tas_select_cc(const char *opt_cc, bool *out_is_clang) {
+    const char *cc = NULL;
+    if (opt_cc && opt_cc[0]) {
+        cc = opt_cc;
+    } else {
+        const char *env_cc = getenv("TAS_CC");
+        if (env_cc && env_cc[0]) {
+            cc = env_cc;
+        } else if (tas_probe_clang_ge15()) {
+            cc = "clang";
+        } else {
+            cc = "gcc";
+        }
+    }
+    if (out_is_clang) {
+        *out_is_clang = (strstr(cc, "clang") != NULL);
+    }
+    return cc;
+}
+
 static bool compile_c_source_internal(const char *c_src,
                                       size_t c_len,
                                       const char *out_path,
@@ -3413,10 +5617,11 @@ static bool compile_c_source_internal(const char *c_src,
         .strip_binary = true,
         .keep_c_file = false,
         .c_out_path = NULL,
-        .cc = "gcc"
+        .cc = NULL
     };
     const TasCCompileOpts *o = opts ? opts : &def;
-    const char *cc = (o->cc && o->cc[0]) ? o->cc : "gcc";
+    bool is_clang = false;
+    const char *cc = tas_select_cc(o->cc, &is_clang);
     int opt_lvl = (o->opt_level > 0 && o->opt_level <= 3) ? o->opt_level : 3;
 
     char tmp_path[256];
@@ -3469,7 +5674,29 @@ static bool compile_c_source_internal(const char *c_src,
     argv[argc++] = cc;
     argv[argc++] = "-std=gnu11";
     argv[argc++] = opt_flag;
-    if (o->march_native) argv[argc++] = "-march=native";
+    if (o->march_native) {
+#if defined(__aarch64__) && defined(__linux__)
+        unsigned long hwcap = getauxval(AT_HWCAP);
+        unsigned long hwcap2 = getauxval(AT_HWCAP2);
+        bool has_crc_crypto = (hwcap & (HWCAP_CRC32 | HWCAP_PMULL | HWCAP_SHA2 | HWCAP_ASIMD)) ==
+                              (HWCAP_CRC32 | HWCAP_PMULL | HWCAP_SHA2 | HWCAP_ASIMD);
+        bool has_sve2 = (hwcap2 & HWCAP2_SVE2) != 0;
+        if (has_crc_crypto && has_sve2 && is_clang) {
+            /* Clang >= 15 + SVE2 unlocks vector multiply-high & wider SIMD on Cortex-X925! */
+            argv[argc++] = "-march=armv8.2-a+crc+crypto+sve2";
+        } else if (has_crc_crypto) {
+            /* GCC 13 -march=native on Cortex-X925 omits +crc/+crypto; pass explicit ISA! */
+            argv[argc++] = "-march=armv8.2-a+crc+crypto";
+        } else if (hwcap & HWCAP_CRC32) {
+            argv[argc++] = "-march=armv8-a+crc";
+        } else {
+            argv[argc++] = "-march=native";
+        }
+#else
+        (void)is_clang;
+        argv[argc++] = "-march=native";
+#endif
+    }
     if (use_pthread) argv[argc++] = "-pthread";
     if (o->strip_binary) argv[argc++] = "-s";
     argv[argc++] = "-x";

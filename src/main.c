@@ -58,9 +58,9 @@ static void print_usage(void) {
     fprintf(stderr,
             "TAS %s — Tool-Assisted Speedrun Systems Language\n"
             "Usage:\n"
-            "  tas build <file.tas> [-o <output>] [--no-pe] [--target arm64|x64|c] [--elf-mode compact|clean|golf] [--release]\n"
-            "  tas run   <file.tas> [--no-pe] [--unopt] [--target arm64|x64|c] [--elf-mode compact|clean|golf] [-- <args...>]\n"
-            "  tas inspect <file.tas> [--no-pe] [--elf-mode compact|clean|golf]\n"
+            "  tas build <file.tas> [-o <output>] [--emit-c <out.c>] [--no-pe] [--glitchless|--no-deforest] [--target arm64|x64|c] [--elf-mode compact|clean|golf]\n"
+            "  tas run   <file.tas> [--no-pe] [--glitchless|--no-deforest] [--unopt] [--target arm64|x64|c] [--elf-mode compact|clean|golf] [-- <args...>]\n"
+            "  tas inspect <file.tas> [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf]\n"
             "  tas diff  <file.tas> [--elf-mode compact|clean|golf]\n"
             "  tas test  <file.tas>\n"
             "  tas --version\n",
@@ -88,7 +88,7 @@ static const char *elf_mode_name(TasElfMode m) {
 }
 
 static int compile_file(const char *in_path, const char *out_path,
-                        bool no_pe, TasTarget target, TasElfMode elf_mode,
+                        bool no_pe, bool glitchless, TasTarget target, TasElfMode elf_mode,
                         const char *emit_c_path,
                         bool verbose, size_t *out_bytes_ptr) {
     size_t src_len = 0;
@@ -109,10 +109,15 @@ static int compile_file(const char *in_path, const char *out_path,
 
     TasTrace trace;
     memset(&trace, 0, sizeof(trace));
-    tas_supercompile_stage12(prog, &trace);
+    if (glitchless) {
+        tas_scan_dynamic_effects(prog);
+        no_pe = true;
+    } else {
+        tas_supercompile_stage12(prog, &trace);
+    }
 
     TasTarget eff_target = resolve_target(target);
-    bool use_pe = !no_pe && !prog->uses_args && (eff_target != TARGET_C);
+    bool use_pe = !no_pe && !prog->uses_args && !prog->uses_io && (eff_target != TARGET_C);
 
     size_t out_bytes = 0;
     int rc = 0;
@@ -162,7 +167,7 @@ static int compile_file(const char *in_path, const char *out_path,
     opts.strip_binary = true;
     opts.keep_c_file = (emit_c_path != NULL);
     opts.c_out_path = emit_c_path;
-    opts.cc = "gcc";
+    opts.cc = NULL; /* auto-detect TAS_CC -> clang >= 15 -> gcc */
 
     if (emit_c_path && !out_path) {
         char *c_src = NULL;
@@ -198,7 +203,7 @@ static int compile_file(const char *in_path, const char *out_path,
     return rc;
 }
 
-static int cmd_inspect(const char *in_path, bool no_pe, TasElfMode elf_mode) {
+static int cmd_inspect(const char *in_path, bool no_pe, bool glitchless, TasElfMode elf_mode) {
     size_t src_len = 0;
     char *src = read_entire_file(in_path, &src_len);
     if (!src) {
@@ -217,12 +222,18 @@ static int cmd_inspect(const char *in_path, bool no_pe, TasElfMode elf_mode) {
 
     TasTrace trace;
     memset(&trace, 0, sizeof(trace));
-    tas_supercompile_stage12(prog, &trace);
+    if (glitchless) {
+        tas_scan_dynamic_effects(prog);
+        no_pe = true;
+    } else {
+        tas_supercompile_stage12(prog, &trace);
+    }
 
     printf("TAS %s Supercompiler Inspection: %s\n", TAS_VERSION, in_path);
-    printf("  AST      : %zu enum(s), %zu fn(s), %zu test(s)%s\n",
+    printf("  AST      : %zu enum(s), %zu fn(s), %zu test(s)%s%s\n",
            prog->enum_count, prog->fn_count, prog->test_count,
-           prog->uses_args ? " [dynamic CLI args]" : "");
+           prog->uses_args ? " [dynamic CLI args]" : "",
+           prog->uses_io ? " [std.io]" : "");
 
     TasPEResult pe;
     memset(&pe, 0, sizeof(pe));
@@ -239,7 +250,7 @@ static int cmd_inspect(const char *in_path, bool no_pe, TasElfMode elf_mode) {
 
     if (no_pe) {
         printf("  Stage 3  : disabled (--no-pe)\n");
-        printf("  Stage 4  : C11 native backend (gcc -O3 -march=native)\n");
+        printf("  Stage 4  : C11 native backend (-O3, auto clang+SVE2 / gcc)\n");
     } else if (pe_ok) {
         size_t arm64_compact = tas_elf_predicted_size(true, TAS_ELF_COMPACT, pe.stdout_len, pe.exit_code);
         size_t arm64_clean   = tas_elf_predicted_size(true, TAS_ELF_CLEAN,   pe.stdout_len, pe.exit_code);
@@ -443,7 +454,7 @@ static int cmd_diff(const char *in_path, TasElfMode elf_mode) {
     size_t c_len = 0, elf_len = 0;
     int c_rc = -1, elf_rc = -1;
 
-    if (compile_file(in_path, bin_c, true, TARGET_C, elf_mode, NULL, false, NULL) != 0) {
+    if (compile_file(in_path, bin_c, true, false, TARGET_C, elf_mode, NULL, false, NULL) != 0) {
         fprintf(stderr, "tas diff: --no-pe C11 build failed for %s\n", in_path);
         rc = 1;
         goto cleanup;
@@ -458,7 +469,7 @@ static int cmd_diff(const char *in_path, TasElfMode elf_mode) {
     }
 
     /* 4. Compiled Micro-ELF native binary */
-    if (compile_file(in_path, bin_elf, false, TARGET_DEFAULT, elf_mode, NULL, false, NULL) != 0) {
+    if (compile_file(in_path, bin_elf, false, false, TARGET_DEFAULT, elf_mode, NULL, false, NULL) != 0) {
         fprintf(stderr, "tas diff: Micro-ELF build failed for %s\n", in_path);
         rc = 1;
         goto cleanup;
@@ -509,7 +520,7 @@ cleanup:
     return rc;
 }
 
-static int cmd_run(const char *in_path, bool no_pe, bool unopt,
+static int cmd_run(const char *in_path, bool no_pe, bool glitchless, bool unopt,
                    TasTarget target, TasElfMode elf_mode,
                    int extra_argc, char **extra_argv) {
     if (unopt) {
@@ -517,7 +528,7 @@ static int cmd_run(const char *in_path, bool no_pe, bool unopt,
     }
     char tmp_path[128];
     snprintf(tmp_path, sizeof(tmp_path), "/tmp/tas_run_%ld", (long)getpid());
-    if (compile_file(in_path, tmp_path, no_pe, target, elf_mode, NULL, false, NULL) != 0) {
+    if (compile_file(in_path, tmp_path, no_pe, glitchless, target, elf_mode, NULL, false, NULL) != 0) {
         unlink(tmp_path);
         return 1;
     }
@@ -557,6 +568,7 @@ int main(int argc, char **argv) {
     const char *out_path = NULL;
     const char *emit_c_path = NULL;
     bool no_pe = false;
+    bool glitchless = false;
     bool unopt = false;
     TasTarget target = TARGET_DEFAULT;
     TasElfMode elf_mode = TAS_ELF_COMPACT;
@@ -576,6 +588,9 @@ int main(int argc, char **argv) {
             print_usage();
             return 0;
         } else if (strcmp(arg, "--no-pe") == 0) {
+            no_pe = true;
+        } else if (strcmp(arg, "--glitchless") == 0 || strcmp(arg, "--no-deforest") == 0) {
+            glitchless = true;
             no_pe = true;
         } else if (strcmp(arg, "--unopt") == 0) {
             unopt = true;
@@ -646,13 +661,13 @@ int main(int argc, char **argv) {
             default_out_path(in_path, default_out, sizeof(default_out));
             out_path = default_out;
         }
-        return compile_file(in_path, out_path, no_pe, target, elf_mode, emit_c_path, false, NULL);
+        return compile_file(in_path, out_path, no_pe, glitchless, target, elf_mode, emit_c_path, false, NULL);
     }
     if (strcmp(cmd, "run") == 0) {
-        return cmd_run(in_path, no_pe, unopt, target, elf_mode, extra_argc, extra_argv);
+        return cmd_run(in_path, no_pe, glitchless, unopt, target, elf_mode, extra_argc, extra_argv);
     }
     if (strcmp(cmd, "inspect") == 0) {
-        return cmd_inspect(in_path, no_pe, elf_mode);
+        return cmd_inspect(in_path, no_pe, glitchless, elf_mode);
     }
     if (strcmp(cmd, "diff") == 0) {
         return cmd_diff(in_path, elf_mode);

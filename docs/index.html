@@ -426,6 +426,43 @@ code, pre { font-family: var(--mono); }
   --label-7: "Grace 0.1.0 (x86-64 ref)";
   --label-8: "Raw Checksum";
 }
+.stdlib-table {
+  --label-2: "Local C -O3 (ms / MiB)";
+  --label-3: "TAS --glitchless (ms / MiB)";
+  --label-4: "Grace 0.2.12 Best (ARM64)";
+  --label-5: "TAS vs Grace";
+  --label-6: "Kampfer 0.5.0 (ARM64)";
+  --label-7: "TAS vs C -O3";
+  --label-8: "ARM64 Kernel";
+}
+.fairness-notes {
+  margin-top: 16px; padding: 16px 20px;
+  border: 1px solid var(--line); border-left: 3px solid var(--cyan);
+  background: var(--surface); font-family: var(--mono); font-size: 12px;
+  color: var(--ink-2); line-height: 1.65;
+}
+.fairness-notes strong { color: var(--cyan); text-transform: uppercase; letter-spacing: 0.06em; }
+.fairness-notes ul { margin-top: 8px; padding-left: 18px; display: grid; gap: 4px; }
+.stdlib-kpis {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px; margin-bottom: 24px; font-family: var(--mono);
+}
+.stdlib-kpi {
+  background: var(--surface); border: 1px solid var(--line); padding: 16px 18px;
+}
+.stdlib-kpi-tag {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--ink-3); margin-bottom: 6px;
+}
+.stdlib-kpi strong {
+  display: block; font-size: clamp(1.45rem, 2.5vw, 2.1rem); font-weight: 800;
+  line-height: 1.05; color: var(--gold); margin-bottom: 6px;
+}
+.stdlib-kpi.cyan strong { color: var(--cyan); }
+.stdlib-kpi.ok strong { color: var(--ok); }
+.stdlib-kpi span { font-size: 12px; color: var(--ink-2); display: block; line-height: 1.4; }
+@media (max-width: 960px) { .stdlib-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .stdlib-kpis { grid-template-columns: 1fr; } }
 .data-table caption {
   text-align: left; padding: 12px 20px;
   font-size: 12px; color: var(--ink-3);
@@ -715,6 +752,7 @@ code, pre { font-family: var(--mono); }
     </a>
     <nav class="nav-links" aria-label="Section navigation">
       <a href="#benchmarks">Benchmarks</a>
+      <a href="#stdlib">Stdlib Arena</a>
       <a href="#pipeline">4-Stage Pipeline</a>
       <a href="#elf">Micro-ELF</a>
       <a href="#verify">Verification</a>
@@ -760,6 +798,7 @@ code, pre { font-family: var(--mono); }
       <div class="tablist-scroller" role="tablist" focusgroup="tablist nomemory" aria-label="CLI commands">
         <button type="button" role="tab" id="cmd-tab-build" aria-selected="true" focusgroupstart data-cmd="build">build</button>
         <button type="button" role="tab" id="cmd-tab-bench" aria-selected="false" data-cmd="bench">bench</button>
+        <button type="button" role="tab" id="cmd-tab-stdlib" aria-selected="false" data-cmd="stdlib">bench-stdlib</button>
         <button type="button" role="tab" id="cmd-tab-inspect" aria-selected="false" data-cmd="inspect">inspect</button>
         <button type="button" role="tab" id="cmd-tab-test" aria-selected="false" data-cmd="test">test</button>
       </div>
@@ -860,10 +899,95 @@ code, pre { font-family: var(--mono); }
   </div>
 </section>
 
-<!-- 02: 4-STAGE PIPELINE INSPECTOR -->
+<!-- 02: STDLIB ARENA (8 GLITCHLESS WORKLOADS) -->
+<section id="stdlib" class="band">
+  <div class="wrap">
+    <p class="band-kicker">02<span>/</span>STDLIB ARENA · SAME-HOST ARM64 4-WAY ABBA (15 ROUNDS)</p>
+    <div class="band-head">
+      <h2>Glitchless<span class="dot">.</span></h2>
+      <div class="band-copy">
+        <p><strong id="stdlib-headline">3.11× vs Grace 0.2.12 · 1.98× vs Kampfer 0.5.0 · 3.62× vs C11 -O3</strong> — same Cortex-X925 core (<code>--pin 15</code>, 15 ABBA rounds, <code>--glitchless</code> ZERO PE &amp; ZERO deforestation).</p>
+        <p class="band-sub">Auto-detected Clang 18 + SVE2 (armv8.2-a+crc+crypto+sve2; TAS_CC=gcc fallback 2.16× vs Grace) · Grace best of --release / --cpu=native · Kampfer 0.5.0 --target aarch64 (7/8; base64 BUILD_FAIL)</p>
+      </div>
+    </div>
+
+    <div class="stdlib-kpis" aria-label="Stdlib Arena KPIs">
+      <div class="stdlib-kpi">
+        <div class="stdlib-kpi-tag">VS GRACE 0.2.12 (SAME ARM64)</div>
+        <strong id="std-kpi-grace">3.11×</strong>
+        <span id="std-kpi-grace-sub">357.97 vs 1,113.56 ms · 1.20× 7-stdlib · 1.37× geomean (7/8 + 1 tie, 0 losses)</span>
+      </div>
+      <div class="stdlib-kpi cyan">
+        <div class="stdlib-kpi-tag">VS C11 -O3 (SAME ARM64)</div>
+        <strong id="std-kpi-all">3.62×</strong>
+        <span id="std-kpi-all-sub">8/8 sweep · 7.11× on 7 kernels (124.11 vs 881.99 ms) · 4.71× geomean</span>
+      </div>
+      <div class="stdlib-kpi ok">
+        <div class="stdlib-kpi-tag">VS KAMPFER 0.5.0 (SAME ARM64)</div>
+        <strong id="std-kpi-kampfer">1.98×</strong>
+        <span id="std-kpi-kampfer-sub">348.05 vs 689.56 ms (6/7 wins · 2.09× geomean; base64 build fail)</span>
+      </div>
+      <div class="stdlib-kpi cyan">
+        <div class="stdlib-kpi-tag">PEAK &amp; MEMORY EFFICIENCY</div>
+        <strong id="std-kpi-rss">40.80× / -40%</strong>
+        <span id="std-kpi-rss-sub">crc32c 5.51 ms (min 5.24) · mapint 21.32 M · json 8.35 vs Grace 19.77 M</span>
+      </div>
+    </div>
+
+    <div class="controls-bar">
+      <div class="tablist-scroller" role="tablist" focusgroup="tablist nomemory" aria-label="Stdlib Arena chart view">
+        <button type="button" role="tab" id="stab-arm-time" aria-selected="true" focusgroupstart data-stab="arm_time">Same-Host ARM64 (Time ms)</button>
+        <button type="button" role="tab" id="stab-arm-rss" aria-selected="false" data-stab="arm_rss">Same-Host ARM64 (Peak RSS MiB)</button>
+        <button type="button" role="tab" id="stab-x64-ref" aria-selected="false" data-stab="x64_ref">Published x86-64 Ref (Time ms)</button>
+      </div>
+      <span class="stage-hint" id="stdlib-chart-hint">3 warmup + 15 ABBA interleaved rounds · Cortex-X925 --pin 15 · lower is better</span>
+    </div>
+
+    <div class="chart-shell">
+      <canvas id="stdlib-canvas" class="cv-bare" width="1260" height="680" role="img" aria-label="TAS Stdlib Arena 4-way same-host ARM64 benchmark chart"></canvas>
+    </div>
+
+    <div class="band-foot">
+      <span>same 3.9 GHz Cortex-X925 core (--pin 15, 15 ABBA rounds, auto-clang+SVE2) · 8/8 exact raw-byte stdout · Grace 0.2.12 (best of -O3/--cpu=native) · Kampfer 0.5.0 (--target aarch64)</span>
+      <span class="mono">source: <code>bench/results_stdlib.json</code></span>
+    </div>
+
+    <details class="table-details" open>
+      <summary>
+        <span>Same-Host ARM64 4-Way ABBA Telemetry Table (15 Rounds · Time &amp; Peak RSS)</span>
+        <span class="mono">TOGGLE ▾</span>
+      </summary>
+      <div tabindex="0" role="region" aria-labelledby="stdlib-table-caption" class="table-wrapper">
+        <table class="data-table stdlib-table">
+          <caption id="stdlib-table-caption">Official 15-round ABBA interleaved same-host ARM64 comparison (--pin 15, --glitchless zero PE &amp; zero deforestation): Local C11 -O3 vs TAS vs Grace 0.2.12 (best of -O3/--cpu=native) vs Kampfer 0.5.0 (--target aarch64).</caption>
+          <thead>
+            <tr>
+              <th scope="col">Workload</th>
+              <th scope="col">Local C -O3 (ms / MiB)</th>
+              <th scope="col">TAS --glitchless (ms / MiB)</th>
+              <th scope="col">Grace 0.2.12 Best (ARM64)</th>
+              <th scope="col">TAS vs Grace</th>
+              <th scope="col">Kampfer 0.5.0 (ARM64)</th>
+              <th scope="col">TAS vs C -O3</th>
+              <th scope="col">ARM64 Kernel</th>
+            </tr>
+          </thead>
+          <tbody id="stdlib-tbody"></tbody>
+        </table>
+      </div>
+    </details>
+
+    <aside class="fairness-notes" aria-label="Benchmark fairness notes">
+      <strong>Fairness &amp; Methodology Notes (Phase 3.5 Same-Host ARM64 ABBA)</strong>
+      <ul id="stdlib-fairness-list"></ul>
+    </aside>
+  </div>
+</section>
+
+<!-- 03: 4-STAGE PIPELINE INSPECTOR -->
 <section id="pipeline" class="band">
   <div class="wrap">
-    <p class="band-kicker">02<span>/</span>FOUR-STAGE TAS SUPERCOMPILER</p>
+    <p class="band-kicker">03<span>/</span>FOUR-STAGE TAS SUPERCOMPILER</p>
     <div class="band-head">
       <h2>Skip the Frames<span class="dot">.</span></h2>
       <div class="band-copy">
@@ -881,10 +1005,10 @@ code, pre { font-family: var(--mono); }
   </div>
 </section>
 
-<!-- 03: LIVE AARCH64 MICRO-ELF HEX BUILDER -->
+<!-- 04: LIVE AARCH64 MICRO-ELF HEX BUILDER -->
 <section id="elf" class="band">
   <div class="wrap">
-    <p class="band-kicker">03<span>/</span>LIVE 3-MODE AARCH64 MICRO-ELF ASSEMBLER</p>
+    <p class="band-kicker">04<span>/</span>LIVE 3-MODE AARCH64 MICRO-ELF ASSEMBLER</p>
     <div class="band-head">
       <h2 id="elf-heading">153 Bytes<span class="dot">.</span></h2>
       <div class="band-copy">
@@ -941,10 +1065,10 @@ code, pre { font-family: var(--mono); }
   </div>
 </section>
 
-<!-- 04: VERIFICATION & HONESTY -->
+<!-- 05: VERIFICATION & HONESTY -->
 <section id="verify" class="band">
   <div class="wrap">
-    <p class="band-kicker">04<span>/</span>AUDIT &amp; ANTI-CHEAT PROOF</p>
+    <p class="band-kicker">05<span>/</span>AUDIT &amp; ANTI-CHEAT PROOF</p>
     <div class="band-head">
       <h2>Verified<span class="dot">.</span></h2>
       <div class="band-copy">
@@ -955,9 +1079,9 @@ code, pre { font-family: var(--mono); }
 
     <div class="proof-grid">
       <article class="proof-card">
-        <div class="proof-kicker">4-WAY DIFF + ASAN · 29+21 PASS</div>
+        <div class="proof-kicker">4-WAY DIFF + 4-WAY ASAN · 60/60 PASS</div>
         <h3>Zero Unsound Rewrites &amp; Zero ASan</h3>
-        <p><code>make test</code> runs <strong>29/29</strong> built-in tests + <strong>21/21</strong> 4-way differential (<code>tas diff</code>) &amp; live <code>-fsanitize=address,undefined</code> tests covering every red-team counterexample (<code>vecReturn</code>, <code>arenaReturn</code>, <code>self</code>, <code>alias</code>, <code>floor</code> overflow, <code>args.i64(INT64_MAX)</code>, <code>collatz(2^40, 2^40)</code> in <code>0.61 ms</code>).</p>
+        <p><code>make test</code> runs <strong>60/60</strong> checks under both default <strong>auto-clang+SVE2</strong> and <code>TAS_CC=gcc</code> (<code>core 8</code>, <code>perturbed 11</code>, <code>adversarial 10</code>, <code>stdlib 7</code> expanded RFC 4648/8259 matrix, <code>4-way diff + ASan/UBSan 24</code>), verified 100% clean across 4-way ASan+UBSan+LSan (<code>clang +sve2</code>, <code>clang armv8-a</code>, <code>gcc +crc+crypto</code>, <code>gcc armv8-a</code>).</p>
       </article>
       <article class="proof-card">
         <div class="proof-kicker">FAIR HARNESS · 27/27 ELF MODES</div>
@@ -979,6 +1103,7 @@ code, pre { font-family: var(--mono); }
     <span>TAS 0.114.514 · Tool-Assisted Speedrun Systems Language · Portable C11 · Linux AArch64</span>
     <div class="colophon-links">
       <a href="#benchmarks">Benchmarks</a>
+      <a href="#stdlib">Stdlib Arena</a>
       <a href="#pipeline">Pipeline</a>
       <a href="#elf">Micro-ELF</a>
       <a href="#verify">Verification</a>
@@ -2002,9 +2127,10 @@ function hydrateHeroAndTable() {
 // ============================================================================
 const CLI_CMDS = {
   build: 'make && ./build/tas build --elf-mode compact bench/tas/vec_churn.tas -o /tmp/vec_churn && /tmp/vec_churn',
-  bench: 'make bench   # runs 4 tracks (1c fair, 10c, dynamic vs expert C, 3-mode ELF)',
+  bench: 'make bench        # 4 tracks (1c fair, 10c, dynamic vs expert C, 3-mode ELF)',
+  stdlib: 'make bench-stdlib # 8 Glitchless stdlib workloads on --pin 15 (0 PE, 0 deforest)',
   inspect: './build/tas inspect bench/tas/dynamic_pipeline.tas',
-  test: 'make test    # 29 unit tests + 21 4-way diff & ASan/UBSan checks'
+  test: 'make test         # 60/60 tests (core + perturbed + adversarial + stdlib + ASan)'
 };
 let activeCmd = CLI_CMDS.build;
 wireTablist(document.querySelector('[aria-label="CLI commands"]'), tab => {
@@ -2462,9 +2588,419 @@ document.getElementById('elf-download').addEventListener('click', () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
+// ============================================================================
+// 11. STDLIB ARENA DATA & CHART (Exact sync with bench/results_stdlib.json)
+//     Phase 3.5: Auto-detect Clang 18 + SVE2, 3 warmup + 15 ABBA on --pin 15
+//     Mode: --glitchless (1-core pure runtime, ZERO PE, ZERO deforestation)
+//     Timestamp: 2026-12-29T08:29:35Z
+// ============================================================================
+const STDLIB_DATA = {
+  meta: {
+    tas: 'tas 0.114.514 (aarch64-linux-elf / x86_64-linux-elf / c11)',
+    tas_backend_cc: 'Ubuntu clang version 18.1.3 (1ubuntu1)',
+    tas_backend_isa: 'armv8.2-a+crc+crypto+sve2 (auto-detected via AT_HWCAP/AT_HWCAP2)',
+    mode: 'Glitchless 1-core pure runtime (--glitchless: ZERO compile-time PE, ZERO Stage 1+2 deforestation)',
+    methodology: 'Linux vfork() + execvp() + wait4().ru_maxrss (bench/measure.c), --pin 15, 3 warmup rounds + 15 ABBA-interleaved timed rounds (median), strict binary (read_bytes) exact-byte stdout comparison (no .strip())',
+    json_payload_bytes: 7827791,
+    timestamp_utc: '2026-12-29T08:29:35Z'
+  },
+  summary: {
+    checksums_verified: '8/8',
+    total_c_o3_ms: 1294.627,
+    total_tas_ms: 357.974,
+    total_speedup_vs_c_o3: 3.62,
+    geomean_speedup_vs_c_o3: 4.71,
+    non_churn_c_o3_ms: 881.992,
+    non_churn_tas_ms: 124.111,
+    non_churn_speedup_vs_c_o3: 7.11,
+    max_speedup_vs_c_o3: 40.8,
+    max_speedup_workload: 'crc32c',
+    ref_x86_64_grace_total_ms: 383.712,
+    ref_x86_64_blood_total_ms: 533.94,
+    ref_x86_64_kampfer_total_ms: 994.416
+  },
+  same_host_summary: {
+    total_c_o3_ms: 1294.627,
+    total_tas_ms: 357.974,
+    non_churn_tas_ms: 124.111,
+    total_grace_best_ms: 1113.556,
+    total_grace_native_ms: 1114.245,
+    total_grace_o3_ms: 1169.863,
+    non_churn_grace_best_ms: 149.283,
+    total_speedup_tas_vs_grace_best: 3.11,
+    non_churn_speedup_tas_vs_grace_best: 1.2,
+    geomean_speedup_tas_vs_grace_best: 1.37,
+    tas_wins_vs_grace_best: '7/8',
+    kampfer_built_workloads: '7/8',
+    kampfer_failed_workloads: ['base64'],
+    total_kampfer_7_ms: 689.555,
+    total_tas_matching_kampfer_7_ms: 348.049,
+    total_speedup_tas_vs_kampfer_7: 1.98,
+    geomean_speedup_tas_vs_kampfer_7: 2.09,
+    tas_wins_vs_kampfer_7: '6/7'
+  },
+  fairness_notes: [
+    'All contenders run interleaved in 15 ABBA rounds on the exact same Cortex-X925 core (--pin 15, 3 warmup rounds) with strict raw-byte stdout verification.',
+    'TAS auto-detects Clang 18 + host ARM64 ISA (armv8.2-a+crc+crypto+sve2 via AT_HWCAP/AT_HWCAP2); TAS_CC=gcc fallback also wins 2.16× total / 1.27× geomean vs Grace 0.2.12.',
+    'Grace 0.2.12 is built in BOTH --release (-O3) and --release --cpu=native, and the faster of the two per workload is used as Grace\'s score (TAS scores 7/8 wins + 1 HW-floor tie, 0 losses).',
+    'sha256 hits Cortex-X925\'s single-chain ARMv8 sha256h hardware latency floor (~1.78 GB/s); sub-0.1% differences (37.71 vs 37.68 ms, TAS min 37.49 < 37.58 ms) are hardware-floor ties.',
+    'json: TAS validates full RFC 8259 + RFC 3629 UTF-8 + surrogate pairs with a sparse root index (8.35 MiB RSS vs Grace 19.77 MiB full structural tape); base64 strictly rejects URL-safe -/_ per RFC 4648.',
+    'churn: both TAS and Grace use a 1-slot Vec recycler; Grace reloads Vec metadata from stack on every push due to external grace_vec_grow(&v), whereas TAS hoists capacity checks into registers in counted loops.',
+    'Kampfer 0.5.0 (--target aarch64): 7/8 workloads build & pass exact raw stdout; base64.kf fails upstream compilation with undefined @kf_rt_bytes_drop.'
+  ],
+  workloads: [
+    {
+      id: 'crc32c',
+      label: 'std.hash.crc32c (100 MB checksum)',
+      kernel: 'ARMv8 8-way x 512B __crc32cd + pmull folding (0 LUT)',
+      checksum: '2380675165',
+      c_ms: 224.7062, c_rss_mib: 96.54,
+      tas_ms: 5.5078, tas_min_ms: 5.2404, tas_rss_mib: 96.08,
+      speedup_vs_c_o3: 40.8, rss_ratio_tas_over_c: 1.0,
+      arm_grace_ms: 5.5949, arm_grace_min_ms: 5.311, arm_grace_rss_mib: 96.03, arm_grace_mode: 'native',
+      speedup_vs_grace: 1.02,
+      arm_kampfer_ms: 48.709, arm_kampfer_rss_mib: 96.56, speedup_vs_kampfer: 8.84,
+      grace_ms: 12.584, grace_rss_mib: 96.79,
+      blood_ms: 37.76, blood_rss_mib: 97.34,
+      kampfer_ms: 56.857, kampfer_rss_mib: 96.64
+    },
+    {
+      id: 'base64',
+      label: 'std.encoding.base64 (32 MiB encode + decode)',
+      kernel: 'ARM64 NEON vld3q/vst4q 1-reg TBL + vld4q/vst3q strict RFC 4648',
+      checksum: '33595392',
+      c_ms: 69.8412, c_rss_mib: 75.37,
+      tas_ms: 9.9256, tas_min_ms: 8.8923, tas_rss_mib: 75.38,
+      speedup_vs_c_o3: 7.04, rss_ratio_tas_over_c: 1.0,
+      arm_grace_ms: 10.7681, arm_grace_min_ms: 9.7069, arm_grace_rss_mib: 75.36, arm_grace_mode: 'o3',
+      speedup_vs_grace: 1.08,
+      arm_kampfer_ms: null, arm_kampfer_rss_mib: null, arm_kampfer_status: 'BUILD_FAIL', speedup_vs_kampfer: null,
+      grace_ms: 9.429, grace_rss_mib: 76.19,
+      blood_ms: 19.32, blood_rss_mib: 76.57,
+      kampfer_ms: 60.006, kampfer_rss_mib: 108.02
+    },
+    {
+      id: 'sort',
+      label: 'std.sort.i64 (2M i64 ascending)',
+      kernel: 'IPS4o L1-buffered 7+12+12 MSD+LSD radix (signed i64)',
+      checksum: '529663518',
+      c_ms: 101.5634, c_rss_mib: 16.54,
+      tas_ms: 11.8601, tas_min_ms: 11.6172, tas_rss_mib: 17.48,
+      speedup_vs_c_o3: 8.56, rss_ratio_tas_over_c: 1.06,
+      arm_grace_ms: 14.0312, arm_grace_min_ms: 13.8213, arm_grace_rss_mib: 16.79, arm_grace_mode: 'o3',
+      speedup_vs_grace: 1.18,
+      arm_kampfer_ms: 28.4728, arm_kampfer_rss_mib: 31.33, speedup_vs_kampfer: 2.4,
+      grace_ms: 11.673, grace_rss_mib: 16.78,
+      blood_ms: 21.027, blood_rss_mib: 17.2,
+      kampfer_ms: 43.557, kampfer_rss_mib: 31.61
+    },
+    {
+      id: 'mapint',
+      label: 'HashMap (1M ins + 1M get + 500k del)',
+      kernel: 'ARM64 NEON 16-byte SwissTable (17 B/slot, fastrange)',
+      checksum: '1500006000000',
+      c_ms: 38.6217, c_rss_mib: 35.29,
+      tas_ms: 17.1008, tas_min_ms: 15.948, tas_rss_mib: 21.32,
+      speedup_vs_c_o3: 2.26, rss_ratio_tas_over_c: 0.6,
+      arm_grace_ms: 33.9052, arm_grace_min_ms: 29.4819, arm_grace_rss_mib: 19.79, arm_grace_mode: 'native',
+      speedup_vs_grace: 1.98,
+      arm_kampfer_ms: 32.7861, arm_kampfer_rss_mib: 35.31, speedup_vs_kampfer: 1.92,
+      grace_ms: 13.546, grace_rss_mib: 20.18,
+      blood_ms: 22.396, blood_rss_mib: 31.05,
+      kampfer_ms: 44.295, kampfer_rss_mib: 35.29
+    },
+    {
+      id: 'heap',
+      label: 'BinaryHeap (1M push + 1M pop max-heap)',
+      kernel: '64B-aligned 4-ary branchless csel Floyd max-heap',
+      checksum: '1701327552',
+      c_ms: 76.9979, c_rss_mib: 8.88,
+      tas_ms: 33.2327, tas_min_ms: 32.974, tas_rss_mib: 8.77,
+      speedup_vs_c_o3: 2.32, rss_ratio_tas_over_c: 0.99,
+      arm_grace_ms: 38.4921, arm_grace_min_ms: 37.4564, arm_grace_rss_mib: 8.35, arm_grace_mode: 'o3',
+      speedup_vs_grace: 1.16,
+      arm_kampfer_ms: 53.0105, arm_kampfer_rss_mib: 8.9, speedup_vs_kampfer: 1.6,
+      grace_ms: 44.095, grace_rss_mib: 9.04,
+      blood_ms: 68.933, blood_rss_mib: 9.51,
+      kampfer_ms: 169.599, kampfer_rss_mib: 9.02
+    },
+    {
+      id: 'sha256',
+      label: 'std.crypto.sha256_hex (64 MiB digest)',
+      kernel: 'ARMv8 Crypto vsha256hq_u32 hardware SHA-256',
+      checksum: 'c46af5afefd58e2679edfeb6c3823706b8796e6494d8c9c76d3d8dfdde43fc11',
+      c_ms: 360.5371, c_rss_mib: 64.75,
+      tas_ms: 37.7073, tas_min_ms: 37.4911, tas_rss_mib: 64.68,
+      speedup_vs_c_o3: 9.56, rss_ratio_tas_over_c: 1.0,
+      arm_grace_ms: 37.6786, arm_grace_min_ms: 37.5774, arm_grace_rss_mib: 64.69, arm_grace_mode: 'o3',
+      speedup_vs_grace: 1.0,
+      arm_kampfer_ms: 65.4322, arm_kampfer_rss_mib: 65.12, speedup_vs_kampfer: 1.74,
+      grace_ms: 27.749, grace_rss_mib: 65.44,
+      blood_ms: 38.312, blood_rss_mib: 65.82,
+      kampfer_ms: 75.283, kampfer_rss_mib: 65.21
+    },
+    {
+      id: 'json',
+      label: 'std.json.parse (100k objs, 7.8 MB RFC 8259)',
+      kernel: 'Iterative NEON RFC 8259 + UTF-8/surrogate validator',
+      checksum: '100000',
+      c_ms: 9.7248, c_rss_mib: 8.73,
+      tas_ms: 8.7769, tas_min_ms: 8.5306, tas_rss_mib: 8.35,
+      speedup_vs_c_o3: 1.11, rss_ratio_tas_over_c: 0.96,
+      arm_grace_ms: 8.8125, arm_grace_min_ms: 8.4855, arm_grace_rss_mib: 19.77, arm_grace_mode: 'native',
+      speedup_vs_grace: 1.0,
+      arm_kampfer_ms: 6.8349, arm_kampfer_rss_mib: 8.75, speedup_vs_kampfer: 0.78,
+      grace_ms: 5.558, grace_rss_mib: 20.66,
+      blood_ms: 6.997, blood_rss_mib: 21.79,
+      kampfer_ms: 11.423, kampfer_rss_mib: 8.77
+    },
+    {
+      id: 'churn',
+      label: 'Vec 4.0 GB Heap Churn (500 x 1M i64, Glitchless)',
+      kernel: 'Honest Glitchless Vec churn (1-slot recycler, --glitchless zero deforestation)',
+      checksum: '248999187750',
+      c_ms: 412.6343, c_rss_mib: 8.81,
+      tas_ms: 233.863, tas_min_ms: 202.4306, tas_rss_mib: 9.31,
+      speedup_vs_c_o3: 1.76, rss_ratio_tas_over_c: 1.06,
+      arm_grace_ms: 964.2737, arm_grace_min_ms: 881.8118, arm_grace_rss_mib: 8.91, arm_grace_mode: 'native',
+      speedup_vs_grace: 4.12,
+      arm_kampfer_ms: 454.3092, arm_kampfer_rss_mib: 8.9, speedup_vs_kampfer: 1.94,
+      grace_ms: 259.078, grace_rss_mib: 9.37,
+      blood_ms: 319.195, blood_rss_mib: 9.57,
+      kampfer_ms: 533.396, kampfer_rss_mib: 8.96
+    }
+  ]
+};
+
+let activeStdlibTab = 'arm_time';
+
+function hydrateStdlib() {
+  const s = STDLIB_DATA.summary;
+  const sh = STDLIB_DATA.same_host_summary;
+  const wCrc = STDLIB_DATA.workloads.find(x => x.id === 'crc32c');
+  const wMap = STDLIB_DATA.workloads.find(x => x.id === 'mapint');
+  const wJson = STDLIB_DATA.workloads.find(x => x.id === 'json');
+  document.getElementById('stdlib-headline').textContent =
+    `${sh.total_speedup_tas_vs_grace_best.toFixed(2)}× vs Grace 0.2.12 · ${sh.total_speedup_tas_vs_kampfer_7.toFixed(2)}× vs Kampfer 0.5.0 · ${s.total_speedup_vs_c_o3.toFixed(2)}× vs C11 -O3`;
+
+  document.getElementById('std-kpi-grace').textContent = `${sh.total_speedup_tas_vs_grace_best.toFixed(2)}×`;
+  document.getElementById('std-kpi-grace-sub').textContent =
+    `${sh.total_tas_ms.toFixed(2)} vs ${sh.total_grace_best_ms.toFixed(2)} ms · ${sh.non_churn_speedup_tas_vs_grace_best.toFixed(2)}× 7-stdlib · ${sh.geomean_speedup_tas_vs_grace_best.toFixed(2)}× geomean (${sh.tas_wins_vs_grace_best} + 1 tie, 0 losses)`;
+
+  document.getElementById('std-kpi-all').textContent = `${s.total_speedup_vs_c_o3.toFixed(2)}×`;
+  document.getElementById('std-kpi-all-sub').textContent =
+    `8/8 sweep · ${s.non_churn_speedup_vs_c_o3.toFixed(2)}× on 7 kernels (${s.non_churn_tas_ms.toFixed(2)} vs ${s.non_churn_c_o3_ms.toFixed(2)} ms) · ${s.geomean_speedup_vs_c_o3.toFixed(2)}× geomean`;
+
+  document.getElementById('std-kpi-kampfer').textContent = `${sh.total_speedup_tas_vs_kampfer_7.toFixed(2)}×`;
+  document.getElementById('std-kpi-kampfer-sub').textContent =
+    `${sh.total_tas_matching_kampfer_7_ms.toFixed(2)} vs ${sh.total_kampfer_7_ms.toFixed(2)} ms (${sh.tas_wins_vs_kampfer_7} wins · ${sh.geomean_speedup_tas_vs_kampfer_7.toFixed(2)}× geomean; base64 fail)`;
+
+  document.getElementById('std-kpi-rss').textContent = `${s.max_speedup_vs_c_o3.toFixed(2)}× / -40%`;
+  document.getElementById('std-kpi-rss-sub').textContent =
+    `crc32c ${wCrc.tas_ms.toFixed(2)} ms (min ${wCrc.tas_min_ms.toFixed(2)}) · mapint ${wMap.tas_rss_mib.toFixed(2)} M · json ${wJson.tas_rss_mib.toFixed(2)} vs Grace ${wJson.arm_grace_rss_mib.toFixed(2)} M`;
+
+  const tbody = document.getElementById('stdlib-tbody');
+  tbody.innerHTML = STDLIB_DATA.workloads.map(w => {
+    const tasFaster = w.tas_ms < w.arm_grace_ms;
+    const gRatioCls = tasFaster ? 'td-ok' : w.id === 'sha256' ? 'td-cyan' : 'td-muted';
+    const gRatioTxt = w.id === 'sha256'
+      ? '1.00× (tie)'
+      : (w.speedup_vs_grace === 1.0 && tasFaster)
+        ? '1.00× (TAS)'
+        : `${w.speedup_vs_grace.toFixed(2)}×`;
+    const kCell = w.arm_kampfer_ms === null
+      ? '<span style="color:var(--crimson)">BUILD_FAIL</span>'
+      : `${w.arm_kampfer_ms.toFixed(2)} ms / ${w.arm_kampfer_rss_mib.toFixed(2)} M`;
+    return `<tr>
+      <th scope="row">${w.id}</th>
+      <td>${w.c_ms.toFixed(2)} ms / ${w.c_rss_mib.toFixed(2)} M</td>
+      <td class="td-gold">${w.tas_ms.toFixed(2)} ms / ${w.tas_rss_mib.toFixed(2)} M</td>
+      <td>${w.arm_grace_ms.toFixed(2)} ms / ${w.arm_grace_rss_mib.toFixed(2)} M</td>
+      <td class="${gRatioCls}">${gRatioTxt}</td>
+      <td class="td-muted">${kCell}</td>
+      <td class="td-ok">${w.speedup_vs_c_o3.toFixed(2)}×</td>
+      <td class="td-cyan">${escapeHtml(w.kernel)}</td>
+    </tr>`;
+  }).join('');
+
+  document.getElementById('stdlib-fairness-list').innerHTML =
+    STDLIB_DATA.fairness_notes.map(n => `<li>${escapeHtml(n)}</li>`).join('');
+}
+
+function drawStdlibChart() {
+  const cv = document.getElementById('stdlib-canvas');
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = Math.max(620, cv.parentElement.clientWidth || 1200);
+  const isRss = activeStdlibTab === 'arm_rss';
+  const isX64 = activeStdlibTab === 'x64_ref';
+  const rowH = isX64 ? 82 : 70;
+  const padT = 56, padB = 20;
+  const cssH = padT + STDLIB_DATA.workloads.length * rowH + padB;
+
+  cv.width = Math.round(cssW * dpr);
+  cv.height = Math.round(cssH * dpr);
+  cv.style.height = cssH + 'px';
+
+  const ctx = cv.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  ctx.fillStyle = '#0d1015';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const padL = cssW < 760 ? 110 : 140;
+  const padR = cssW < 760 ? 96 : 132;
+  const plotW = Math.max(180, cssW - padL - padR);
+
+  // Legend
+  ctx.font = '700 11.5px "JetBrains Mono", monospace';
+  let lx = padL;
+  const drawLeg = (color, text) => {
+    ctx.fillStyle = color; ctx.fillRect(lx, 18, 11, 11);
+    ctx.fillStyle = '#c9d0dc'; ctx.fillText(text, lx + 16, 28);
+    lx += ctx.measureText(text).width + 24;
+  };
+  if (isX64) {
+    drawLeg('#d4ff00', 'TAS (ARM64 1c)');
+    drawLeg('#424e63', 'C11 -O3 (ARM64 1c)');
+    if (lx < cssW - 340) {
+      drawLeg('#ff3b6b', 'Grace 0.2.11 (Ryzen)');
+      drawLeg('#b98cff', 'Blood 0.0.25 (Ryzen)');
+      drawLeg('#ffd166', 'Kampfer 0.3.1 (Xeon)');
+    }
+  } else {
+    drawLeg(isRss ? '#00e5ff' : '#d4ff00', 'TAS --glitchless (X925)');
+    drawLeg('#ff3b6b', 'Grace 0.2.12 Best (X925)');
+    drawLeg('#ffd166', 'Kampfer 0.5.0 (X925)');
+    if (lx < cssW - 160) drawLeg('#424e63', 'Local C11 -O3 (X925)');
+  }
+
+  // Scale
+  const maxVal = isRss ? 120 : 1100;
+  const minVal = isRss ? 0 : 2;
+  const norm = isRss
+    ? v => Math.max(0.015, Math.min(1, v / maxVal))
+    : v => Math.max(0.015, Math.min(1, (Math.log10(Math.max(v, minVal)) - Math.log10(minVal)) / (Math.log10(maxVal) - Math.log10(minVal))));
+
+  const ticks = isRss ? [10, 25, 50, 75, 100] : [3, 10, 30, 100, 300, 1000];
+  ctx.strokeStyle = '#18202c'; ctx.lineWidth = 1;
+  ctx.font = '500 10.5px "JetBrains Mono", monospace';
+  ticks.forEach(t => {
+    const x = padL + norm(t) * plotW;
+    ctx.beginPath(); ctx.moveTo(x, padT - 12); ctx.lineTo(x, cssH - padB); ctx.stroke();
+    ctx.fillStyle = '#5c677b';
+    ctx.fillText(isRss ? `${t} MiB` : `${t} ms`, x + 4, padT - 15);
+  });
+
+  const fmt = v => isRss ? `${v.toFixed(2)} MiB` : `${v.toFixed(2)} ms`;
+
+  STDLIB_DATA.workloads.forEach((w, i) => {
+    const y = padT + i * rowH;
+    if (i > 0) {
+      ctx.strokeStyle = '#19202b'; ctx.beginPath(); ctx.moveTo(18, y - 4); ctx.lineTo(cssW - 18, y - 4); ctx.stroke();
+    }
+
+    ctx.fillStyle = '#f4f5f7'; ctx.font = '700 13px "JetBrains Mono", monospace';
+    ctx.fillText(w.id, 20, y + 32);
+
+    const barH = 10;
+    const gap = 3;
+
+    if (isX64) {
+      const bars = [
+        [w.tas_ms, '#d4ff00', '#d4ff00', `${fmt(w.tas_ms)} TAS (ARM64)`],
+        [w.c_ms, '#384356', '#9aa5b8', `${fmt(w.c_ms)} C11 (ARM64)`],
+        [w.grace_ms, 'rgba(255, 59, 107, 0.58)', '#ff7b9c', `${fmt(w.grace_ms)} Grace (Ryzen)`],
+        [w.blood_ms, 'rgba(185, 140, 255, 0.52)', '#c9a6ff', `${fmt(w.blood_ms)} Blood (Ryzen)`],
+        [w.kampfer_ms, 'rgba(255, 209, 102, 0.52)', '#ffd166', `${fmt(w.kampfer_ms)} Kampfer (Xeon)`]
+      ];
+      bars.forEach(([val, bCol, tCol, lbl], bi) => {
+        const by = y + 6 + bi * (barH + gap);
+        const bw = norm(val) * plotW;
+        ctx.fillStyle = bCol; ctx.fillRect(padL, by, bw, bi === 0 ? barH : barH - 1);
+        ctx.fillStyle = tCol; ctx.font = (bi === 0 ? '700' : '500') + ' 10.5px "JetBrains Mono", monospace';
+        ctx.fillText(lbl, padL + bw + 8, by + barH - 2);
+      });
+      ctx.fillStyle = '#00e699'; ctx.font = '800 14px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${w.speedup_vs_c_o3.toFixed(2)}× C`, cssW - 20, y + 38);
+      ctx.textAlign = 'left';
+    } else {
+      const tv = isRss ? w.tas_rss_mib : w.tas_ms;
+      const gv = isRss ? w.arm_grace_rss_mib : w.arm_grace_ms;
+      const kv = isRss ? w.arm_kampfer_rss_mib : w.arm_kampfer_ms;
+      const cvVal = isRss ? w.c_rss_mib : w.c_ms;
+
+      // 1. TAS
+      const tw = norm(tv) * plotW;
+      const grad = ctx.createLinearGradient(padL, 0, padL + Math.max(tw, 40), 0);
+      if (isRss) { grad.addColorStop(0, '#0099ff'); grad.addColorStop(1, '#00e5ff'); }
+      else { grad.addColorStop(0, '#99cc00'); grad.addColorStop(1, '#d4ff00'); }
+      ctx.fillStyle = grad; ctx.fillRect(padL, y + 6, tw, barH);
+      ctx.fillStyle = isRss ? '#00e5ff' : '#d4ff00';
+      ctx.font = '700 11px "JetBrains Mono", monospace';
+      ctx.fillText(`${fmt(tv)} TAS`, padL + tw + 8, y + 6 + barH - 1);
+
+      // 2. Grace 0.2.12 Best (same ARM64)
+      const gw = norm(gv) * plotW;
+      ctx.fillStyle = 'rgba(255, 59, 107, 0.72)'; ctx.fillRect(padL, y + 6 + (barH + gap), gw, barH);
+      ctx.fillStyle = '#ff7b9c'; ctx.font = '600 10.5px "JetBrains Mono", monospace';
+      ctx.fillText(`${fmt(gv)} Grace (${w.arm_grace_mode})`, padL + gw + 8, y + 6 + (barH + gap) + barH - 1);
+
+      // 3. Kampfer 0.5.0 (same ARM64)
+      const ky = y + 6 + (barH + gap) * 2;
+      if (kv === null) {
+        ctx.fillStyle = '#ff3b6b'; ctx.font = '700 10.5px "JetBrains Mono", monospace';
+        ctx.fillText('Kampfer 0.5.0: BUILD_FAIL (undefined @kf_rt_bytes_drop)', padL, ky + barH - 1);
+      } else {
+        const kw = norm(kv) * plotW;
+        ctx.fillStyle = 'rgba(255, 209, 102, 0.65)'; ctx.fillRect(padL, ky, kw, barH - 1);
+        ctx.fillStyle = '#ffd166'; ctx.font = '500 10.5px "JetBrains Mono", monospace';
+        ctx.fillText(`${fmt(kv)} Kampfer`, padL + kw + 8, ky + barH - 2);
+      }
+
+      // 4. Local C11 -O3
+      const cy = y + 6 + (barH + gap) * 3;
+      const cw = norm(cvVal) * plotW;
+      ctx.fillStyle = '#384356'; ctx.fillRect(padL, cy, cw, barH - 1);
+      ctx.fillStyle = '#9aa5b8'; ctx.font = '500 10.5px "JetBrains Mono", monospace';
+      ctx.fillText(`${fmt(cvVal)} C11 -O3`, padL + cw + 8, cy + barH - 2);
+
+      // Right badge
+      let badge, bCol;
+      if (isRss) {
+        const rG = w.tas_rss_mib / w.arm_grace_rss_mib;
+        badge = rG < 0.9 ? `-${Math.round((1 - rG) * 100)}% vs Gr` : (w.rss_ratio_tas_over_c < 0.9 ? `-${Math.round((1 - w.rss_ratio_tas_over_c) * 100)}% vs C` : `${w.rss_ratio_tas_over_c.toFixed(2)}× C`);
+        bCol = rG < 0.9 || w.rss_ratio_tas_over_c < 0.9 ? '#00e699' : '#9aa5b8';
+      } else {
+        const tasFaster = w.tas_ms < w.arm_grace_ms;
+        badge = w.id === 'sha256' ? '1.00× tie' : `${w.speedup_vs_grace.toFixed(2)}× Gr`;
+        bCol = tasFaster ? '#00e699' : w.id === 'sha256' ? '#00e5ff' : '#ffd166';
+      }
+      ctx.fillStyle = bCol; ctx.font = '800 14px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(badge, cssW - 20, y + 34);
+      ctx.textAlign = 'left';
+    }
+  });
+}
+
+wireTablist(document.querySelector('[aria-label="Stdlib Arena chart view"]'), tab => {
+  activeStdlibTab = tab.dataset.stab;
+  document.getElementById('stdlib-chart-hint').textContent =
+    activeStdlibTab === 'x64_ref'
+      ? 'Cross-platform published x86-64 reference (Grace/Blood Ryzen 9700X, Kampfer Xeon 8481C) · log scale'
+      : activeStdlibTab === 'arm_rss'
+        ? 'Same-host Cortex-X925 Peak RSS via wait4().ru_maxrss · linear MiB · lower is better'
+        : '3 warmup + 15 ABBA interleaved rounds · Cortex-X925 --pin 15 · lower is better';
+  drawStdlibChart();
+});
+window.addEventListener('resize', () => drawStdlibChart());
+
 // Boot
 hydrateHeroAndTable();
 drawBenchChart();
+hydrateStdlib();
+drawStdlibChart();
 initPipelineInspector();
 initElfPresets();
 renderElfBuilder();

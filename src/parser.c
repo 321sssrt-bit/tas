@@ -171,6 +171,12 @@ static TasType parse_type(Parser *p) {
         ty.kind = TAS_TY_VEC_I64;
     } else if (name_tok.len == 5 && memcmp(name_tok.start, "Bytes", 5) == 0) {
         ty.kind = TAS_TY_BYTES;
+    } else if (name_tok.len == 7 && memcmp(name_tok.start, "HashMap", 7) == 0) {
+        ty.kind = TAS_TY_HASHMAP;
+    } else if (name_tok.len == 10 && memcmp(name_tok.start, "BinaryHeap", 10) == 0) {
+        ty.kind = TAS_TY_BINARY_HEAP;
+    } else if (name_tok.len == 7 && memcmp(name_tok.start, "JsonDoc", 7) == 0) {
+        ty.kind = TAS_TY_JSON_DOC;
     } else if (name_tok.len == 4 && memcmp(name_tok.start, "void", 4) == 0) {
         ty.kind = TAS_TY_VOID;
     } else {
@@ -633,6 +639,12 @@ static TasStmt *parse_stmt(Parser *p, bool *is_bare_expr) {
         return s;
     }
 
+    if (p->cur.kind == TOK_LBRACE) {
+        TasStmt *s = tas_stmt_new(p->prog, TAS_STMT_BLOCK, line);
+        s->u.block_s = parse_block(p);
+        return s;
+    }
+
     if (p->cur.kind == TOK_IF) {
         return parse_if_stmt(p);
     }
@@ -1026,6 +1038,16 @@ bool tas_parse_source(const char *src, size_t len, TasProgram *prog,
 
     skip_stmt_seps(&p);
     while (p.cur.kind != TOK_EOF && !p.had_error) {
+        if (p.cur.kind == TOK_USE) {
+            /* Optional top-level import: use std.<module>[.<item>] */
+            next_tok(&p);
+            if (!expect_tok(&p, TOK_IDENT, "module name after 'use'")) break;
+            while (match_tok(&p, TOK_DOT)) {
+                if (!expect_tok(&p, TOK_IDENT, "identifier after '.'")) break;
+            }
+            skip_stmt_seps(&p);
+            continue;
+        }
         bool is_pub = match_tok(&p, TOK_PUB);
         if (p.cur.kind == TOK_ENUM) {
             if (ec < 32) parse_enum(&p, is_pub, &enums[ec++]);

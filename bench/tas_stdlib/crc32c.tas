@@ -1,0 +1,14 @@
+use std.hash
+
+pub fn main() -> i64 {
+    let n: i64 = 100_000_000
+    var b = Bytes.zeroed(n)
+    var i: i64 = 0
+    while i < n {
+        b[i] = (i * 19 + 7) & 255
+        i += 4096
+    }
+    let digest = std.hash.crc32c(b)
+    println(digest)
+    0
+}

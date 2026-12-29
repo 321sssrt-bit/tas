@@ -43,6 +43,7 @@ static TasTokKind lookup_keyword(const char *s, size_t len) {
             break;
         case 3:
             if (memcmp(s, "pub", 3) == 0) return TOK_PUB;
+            if (memcmp(s, "use", 3) == 0) return TOK_USE;
             if (memcmp(s, "let", 3) == 0) return TOK_LET;
             if (memcmp(s, "var", 3) == 0) return TOK_VAR;
             if (memcmp(s, "mut", 3) == 0) return TOK_MUT;

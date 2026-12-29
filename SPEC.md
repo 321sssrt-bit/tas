@@ -312,3 +312,107 @@ From `reference/kampfer/bench/results.json` (labeled strictly as published x86-6
 | `det_race_1000` | 1.512 | 1.512 | 0.1520 | 0.6123 | 161 |
 | `tailcall_50m` | 0.208 | 0.160 | 0.1757 | 0.6106 | 173 |
 | **Total Suite** | **997.762** | **852.280** | **1.4570** | **179.1340** | **167 avg** |
+
+---
+
+## 6. TAS Standard Library (`std.*`) Specification & Stdlib Arena (Phase 2)
+
+Phase 2 adds a general-purpose, **Glitchless (pure 1-core runtime, zero compile-time PE)** standard library backed by ARM64 hardware acceleration (`crc32`, `pmull`, `sha2`, `asimd`/NEON) with portable C11 scalar fallbacks on non-aarch64 hosts.
+
+### 6.1 Module Imports & General Rules
+
+- Top-level `use std.<module>` (e.g., `use std.hash`, `use std.crypto`, `use std.encoding`, `use std.sort`, `use std.collections`, `use std.json`, `use std.io`) is accepted as an optional import declaration; all APIs are callable via their canonical qualified names below.
+- **100% General & Glitchless**: Every `std.*` kernel MUST operate on arbitrary valid inputs (any buffer length, byte values, negative/positive `i64` keys, arbitrary RFC 8259 JSON documents, empty inputs) with zero benchmark hardcoding, and MUST pass `-fsanitize=address,undefined`.
+- **On-Demand Emission**: `codegen_c.c` emits only the runtime helpers actually referenced by the AST, avoiding compile-time bloat on small programs.
+- **Honest `churn` Rule**: When benchmarking the Stdlib Arena (`bench/tas_stdlib/churn.tas`), Glitchless mode MUST genuinely execute the 500 × 1M `Vec` fill, scan, and drop (4.0 GB of traffic, e.g., via `--no-pe --no-deforest` or `--glitchless` / general 1-slot `Vec` recycler) — never deleting the workload via algebraic deforestation.
+
+### 6.2 Canonical `std.*` API Signatures
+
+#### `Bytes` (built-in mutable byte buffer)
+- `Bytes.new() -> Bytes` — Creates an empty byte buffer (`len == 0`).
+- `Bytes.zeroed(n: i64) -> Bytes` — Allocates a zero-initialized buffer of `n` bytes (`n >= 0`).
+- `Bytes.with_capacity(n: i64) -> Bytes` — Creates an empty buffer pre-reserved for `n` bytes.
+- `b.len() -> i64` — Byte length.
+- `b[i]` — Reads/writes byte at index `i` as `i64` in `0..=255`.
+- `b.push(x: i64)` — Appends `(uint8_t)(x & 255)`.
+
+#### `std.io`
+- `std.io.read_file(path: str) -> Bytes` — Reads the entire binary contents of `path` into a `Bytes` buffer (exits non-zero on I/O error). Also marks the program dynamic (skips Stage 3 PE).
+
+#### `std.hash`
+- `std.hash.crc32c(b: Bytes) -> i64` — Computes Castagnoli CRC-32C (`poly = 0x82F63B78`, initial `0xFFFFFFFF`, final XOR `0xFFFFFFFF`), returning the unsigned 32-bit digest zero-extended to `i64` (`0..=4294967295`). ARM64 implementation uses 3-way interleaved `__crc32cd` + `vmull_p64` polynomial folding.
+
+#### `std.crypto`
+- `std.crypto.sha256_hex(b: Bytes) -> str` — Computes FIPS 180-4 SHA-256 over arbitrary `Bytes`, returning a 64-character lowercase hex string (`str`). ARM64 implementation uses `vsha256hq_u32` / `vsha256h2q_u32` / `vsha256su0q_u32` / `vsha256su1q_u32`.
+
+#### `std.encoding`
+- `std.encoding.base64_encode(b: Bytes) -> Bytes` — Standard RFC 4648 Base64 encoding (`A-Za-z0-9+/`, `=` padded). ARM64 implementation uses NEON `vqtbl4q_u8` (48 B -> 64 B per iteration).
+- `std.encoding.base64_decode(b: Bytes) -> Bytes` — Standard RFC 4648 Base64 decoding (returns decoded `Bytes`; handles padding and rejects invalid inputs cleanly).
+
+#### `std.sort`
+- `std.sort.i64(mut a: Vec[i64])` — Sorts `a` in ascending signed 64-bit order (`INT64_MIN ..= INT64_MAX`), in-place / low-RSS (`~17–20 MiB` Peak RSS for 2M `i64`). Must work for arbitrary signed `i64` distributions (negative, positive, duplicates, already sorted, empty).
+
+#### `HashMap` (`std.collections.HashMap`, `i64 -> i64`)
+- `HashMap.new() -> HashMap`
+- `HashMap.with_capacity(n: i64) -> HashMap`
+- `m.insert(k: i64, v: i64)` — Inserts or overwrites key `k` with value `v`.
+- `m.get(k: i64) -> i64` — Returns value for `k`, or `0` if absent.
+- `m.get_or(k: i64, default: i64) -> i64` — Returns value for `k` if present, otherwise `default`.
+- `m.contains(k: i64) -> bool` — Returns `true` iff `k` is present.
+- `m.remove(k: i64) -> bool` — Removes `k` if present; returns `true` iff an entry was removed.
+- `m.len() -> i64` — Current count of live entries.
+- ARM64 implementation: 16-byte control-group NEON SwissTable (`vceqq_u8` + `vshrn_n_u16`, compact 16-byte `{i64 k, i64 v}` slots, Peak RSS `<= 22 MiB` for 1M entries).
+
+#### `BinaryHeap` (`std.collections.BinaryHeap`, **max-heap** of `i64`)
+- `BinaryHeap.new() -> BinaryHeap`
+- `BinaryHeap.with_capacity(n: i64) -> BinaryHeap`
+- `h.push(v: i64)` — Inserts `v` into the max-heap.
+- `h.pop() -> i64` — Removes and returns the **maximum** element (descending pop order; returns `0` if empty).
+- `h.peek() -> i64` — Returns the maximum element without removing it (`0` if empty).
+- `h.len() -> i64` — Current element count.
+- Implementation: Cache-friendly 4-ary max-heap with Floyd bottom-up sift-down (Peak RSS `~8.5–9.0 MiB` for 1M `i64`).
+
+#### `std.json` (`JsonDoc`, RFC 8259 parser)
+- `std.json.parse(raw: Bytes) -> JsonDoc` — Strictly validates and parses arbitrary UTF-8 RFC 8259 JSON into a compact flat-tape `JsonDoc` (also accepts `str` literals).
+- `doc.is_valid() -> bool` — `true` iff input is strictly valid RFC 8259 JSON with no trailing non-whitespace tokens.
+- `doc.len() -> i64` — Top-level element count (array elements for `[...]`, key-value pairs for `{...}`, `0` for scalars/invalid).
+- `doc.kind() -> i64` — Root JSON type tag (`0=invalid, 1=null, 2=bool, 3=number, 4=string, 5=array, 6=object`).
+- `doc.get_i64(key: str) -> i64` — For a root JSON object, returns integer value of `key` (`0` if absent or non-integer).
+- `doc.at_i64(idx: i64) -> i64` — For a root JSON array, returns integer value at element `idx` (`0` if out of bounds or non-integer).
+- ARM64 implementation: NEON `vceqq_u8` structural scanner + zero-copy flat-tape / streaming validator (Peak RSS `~9–12 MiB` on 7.8 MB payload).
+
+### 6.3 Stdlib Arena — Exact Workload Specs, Checksums & Local ARM64 C11 Baselines
+
+All 8 workloads match `egoist/grace/bench/std_grace/*.grace` (`reference/grace_stdlib/grace/bench/std_grace/`):
+
+1. **`crc32c`**: `n = 100_000_000` zeroed bytes; for `i = 0; i < n; i += 4096`: `b[i] = (i * 19 + 7) & 255`. Compute `std.hash.crc32c(b)`. Expected: `b"2380675165\n"`. Expected Peak RSS: `~96.5–97 MiB`.
+2. **`base64`**: `n = 33_554_432` (32 MiB) zeroed bytes; for `i = 0; i < n; i += 4096`: `b[i] = (i * 13 + 5) & 255`. Encode then decode; `sum = dec.len() + sum_{j=0, step 4096} dec[j]`. Expected: `b"33595392\n"`. Expected Peak RSS: `~75–77 MiB` (freeing input before decode).
+3. **`sort`**: `n = 2_000_000` `i64`s from `st = 42; st = (st * 1103515245 + 12345) & 2147483647`. `std.sort.i64(mut a)`, verify ascending (`return 2` if unsorted), rolling hash `h = (h * 31 + a[i]) & 2147483647`. Expected: `b"529663518\n"`. Expected Peak RSS: `~16.5–20 MiB`.
+4. **`mapint`**: `n = 1_000_000`. Insert `k = (i * 2654435761) & 2147483647 -> i * 3 + 7` (`0..n`), sum `get_or(k, 0)` (`0..n`), remove `0..500_000`, print `acc + m.len()`. Expected: `b"1500006000000\n"`. Expected Peak RSS: `<= 22 MiB` (SwissTable).
+5. **`heap`**: `n = 1_000_000` max-heap pushes from `st = 42; st = (st * 1103515245 + 12345) & 2147483647`, then `n` pops verifying descending (`x <= prev`, else `return 2`) and rolling hash `h = (h * 31 + x) & 2147483647`. Expected: `b"1701327552\n"`. Expected Peak RSS: `~8.9–9.1 MiB`.
+6. **`sha256`**: `n = 67_108_864` (64 MiB) zeroed bytes; for `i = 0; i < n; i += 4096`: `b[i] = (i * 31 + 17) & 255`. Print `std.crypto.sha256_hex(b)`. Expected: `b"c46af5afefd58e2679edfeb6c3823706b8796e6494d8c9c76d3d8dfdde43fc11\n"`. Expected Peak RSS: `~65 MiB`.
+7. **`json`**: Exact **7,827,791-byte** RFC 8259 payload at `/tmp/tas_std_bench/payload.json` generated identically to `grace/bench/run_stdlib.py`:
+   ```python
+   "[" + ",".join(
+       f'{{"id":{i},"name":"user_{i:06d}","score":{(i * 37) % 10000},"active":{"true" if (i & 1) == 0 else "false"},"tags":["a","b"]}}'
+       for i in range(100_000)
+   ) + "]"
+   ```
+   Read via `std.io.read_file("/tmp/tas_std_bench/payload.json")`, parse via `std.json.parse(raw)`, fail (`return 2`) if `!doc.is_valid()`, print `doc.len()`. Expected: `b"100000\n"`. Expected Peak RSS: `~8.7–12 MiB`.
+8. **`churn`**: 500 rounds × `1_000_000` `i64`s (`v.push((i * 17 + r) % 997)`, sum `v[0..n]`, drop `v`). Expected: `b"248999187750\n"`. Expected Peak RSS: `~8.8–9.4 MiB`.
+
+#### Local ARM64 C11 `-O3 -std=c11 -march=native` Baselines (`--pin 15 --warmup 3`, `bench/stdlib_c/`) & Published Cross-Platform References
+
+| Workload | Exact Raw `stdout` | Local ARM64 C11 `-O3` (ms) | Local C11 RSS (KiB / MiB) | Grace 0.2.11* (Ryzen 9700X, ms / MiB) | Blood 0.0.25* (Ryzen 9700X, ms) | Kampfer 0.3.1* (Xeon 8481C, ms / MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `crc32c` | `2380675165\n` | **223.674** | 98,856 / 96.54 | 12.584 / 96.79 | 37.760 | 56.857 / 96.64 |
+| `base64` | `33595392\n` | **67.389** | 77,180 / 75.37 | 9.429 / 76.19 | 19.320 | 60.006 / 108.02 |
+| `sort` | `529663518\n` | **100.883** | 16,936 / 16.54 | 11.673 / 16.78 | 21.027 | 43.557 / 31.61 |
+| `mapint` | `1500006000000\n` | **36.835** | 36,136 / 35.29 | 13.546 / 20.18 | 22.396 | 44.295 / 35.29 |
+| `heap` | `1701327552\n` | **76.819** | 9,096 / 8.88 | 44.095 / 9.04 | 68.933 | 169.599 / 9.02 |
+| `sha256` | `c46af5afefd58e2679edfeb6c3823706b8796e6494d8c9c76d3d8dfdde43fc11\n` | **360.059** | 66,304 / 64.75 | 27.749 / 65.44 | 38.312 | 75.283 / 65.21 |
+| `json` | `100000\n` | **8.610** | 8,940 / 8.73 | 5.558 / 20.66 | 6.997 | 11.423 / 8.77 |
+| `churn` | `248999187750\n` | **358.930** | 9,024 / 8.81 | 259.078 / 9.37 | 319.195 | 533.396 / 8.96 |
+| **Total** | **8 / 8 exact** | **1,233.199 ms** | — | **383.712 ms** | **533.940 ms** | **994.416 ms** |
+
+*\*Published x86-64 reference numbers (`reference/grace_stdlib/grace/bench/results_stdlib.json` and `reference/kampfer/bench/results_stdlib.json`) are listed for cross-architecture context only and are never mixed directly with local ARM64 timings.*

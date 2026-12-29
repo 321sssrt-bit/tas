@@ -1,0 +1,547 @@
+// TAS Phase 2+3 Stdlib Unit Tests — RFC/NIST vectors, boundary lengths, & edge-case matrix
+use std.hash
+use std.crypto
+use std.encoding
+use std.sort
+use std.json
+
+fn make_pat_bytes(n: i64) -> Bytes {
+    var b = Bytes.with_capacity(n)
+    for i in 0..n {
+        b.push((i * 131 + 17) & 255)
+    }
+    b
+}
+
+fn check_sorted_and_sum(a: Vec[i64], expected_sum: i64) {
+    var s: i64 = 0
+    for i in 0..a.len() {
+        if i > 0 { assert(a[i - 1] <= a[i]) }
+        s += a[i]
+    }
+    assert_eq(s, expected_sum)
+}
+
+test "crc32c RFC 3720 & boundary length vectors (0..8192)" {
+    let empty = Bytes.new()
+    assert_eq(std.hash.crc32c(empty), 0)
+
+    // "123456789" -> 0xE3069283 = 3808858755
+    var digits = Bytes.with_capacity(9)
+    for i in 0..9 { digits.push(49 + i) }
+    assert_eq(std.hash.crc32c(digits), 3808858755)
+
+    // 32 zero bytes -> 0x8A9136AA = 2324772522
+    assert_eq(std.hash.crc32c(Bytes.zeroed(32)), 2324772522)
+
+    // 32 0xFF bytes -> 0x62A8AB43 = 1655221059
+    var ff32 = Bytes.with_capacity(32)
+    for i in 0..32 { ff32.push(255) }
+    assert_eq(std.hash.crc32c(ff32), 1655221059)
+
+    // 32 ascending bytes 0..31 -> 0x46DD794E = 1188919630
+    var asc32 = Bytes.with_capacity(32)
+    for i in 0..32 { asc32.push(i) }
+    assert_eq(std.hash.crc32c(asc32), 1188919630)
+
+    // Boundary lengths (0,1,7,15,16,31,32,33,55,56,57,63,64,65,119,120,121,1024,4096,4097,8192)
+    assert_eq(std.hash.crc32c(make_pat_bytes(0)), 0)
+    assert_eq(std.hash.crc32c(make_pat_bytes(1)), 2957514557)
+    assert_eq(std.hash.crc32c(make_pat_bytes(7)), 820857492)
+    assert_eq(std.hash.crc32c(make_pat_bytes(15)), 2646914872)
+    assert_eq(std.hash.crc32c(make_pat_bytes(16)), 4139207542)
+    assert_eq(std.hash.crc32c(make_pat_bytes(31)), 3552847901)
+    assert_eq(std.hash.crc32c(make_pat_bytes(32)), 2995784696)
+    assert_eq(std.hash.crc32c(make_pat_bytes(33)), 2827690990)
+    assert_eq(std.hash.crc32c(make_pat_bytes(55)), 1240048971)
+    assert_eq(std.hash.crc32c(make_pat_bytes(56)), 2625937962)
+    assert_eq(std.hash.crc32c(make_pat_bytes(57)), 3541686288)
+    assert_eq(std.hash.crc32c(make_pat_bytes(63)), 3406992137)
+    assert_eq(std.hash.crc32c(make_pat_bytes(64)), 3339139221)
+    assert_eq(std.hash.crc32c(make_pat_bytes(65)), 3562790602)
+    assert_eq(std.hash.crc32c(make_pat_bytes(119)), 798086579)
+    assert_eq(std.hash.crc32c(make_pat_bytes(120)), 651741988)
+    assert_eq(std.hash.crc32c(make_pat_bytes(121)), 3159760282)
+    assert_eq(std.hash.crc32c(make_pat_bytes(1024)), 1319138823)
+    assert_eq(std.hash.crc32c(make_pat_bytes(4096)), 1351141278)
+    assert_eq(std.hash.crc32c(make_pat_bytes(4097)), 2395528394)
+    assert_eq(std.hash.crc32c(make_pat_bytes(8192)), 1028261129)
+}
+
+test "sha256 FIPS 180-4 & boundary length vectors (0..8192)" {
+    let empty = Bytes.new()
+    assert(std.crypto.sha256_hex(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+    // "abc"
+    var abc = Bytes.with_capacity(3)
+    abc.push(97); abc.push(98); abc.push(99)
+    assert(std.crypto.sha256_hex(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    // 56-byte two-block NIST vector: "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    var two_blk = Bytes.with_capacity(56)
+    for k in 0..14 {
+        for j in 0..4 { two_blk.push(97 + k + j) }
+    }
+    assert_eq(two_blk.len(), 56)
+    assert(std.crypto.sha256_hex(two_blk) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+
+    // Boundary lengths covering 55/56/63/64/119/120-byte padding & multi-block borders
+    assert(std.crypto.sha256_hex(make_pat_bytes(1)) == "4a64a107f0cb32536e5bce6c98c393db21cca7f4ea187ba8c4dca8b51d4ea80a")
+    assert(std.crypto.sha256_hex(make_pat_bytes(7)) == "3ee1a2306d13d6997cfc2dd52277bf6e774e81900ca5be136a1e046486840aa5")
+    assert(std.crypto.sha256_hex(make_pat_bytes(15)) == "d91cde494d51b569990c2f98ee65c512aa5dd8dd8537a5cbcb178eccf4c6ebc3")
+    assert(std.crypto.sha256_hex(make_pat_bytes(16)) == "c9942f160dfb01c00e4672a6ee96d2b0f2e210b35d12001fac79cc8a4519afda")
+    assert(std.crypto.sha256_hex(make_pat_bytes(31)) == "6ea6885aff3c2e1f196ab8148e50e24b0262bcabafac4c84d3c64c79eecc2019")
+    assert(std.crypto.sha256_hex(make_pat_bytes(32)) == "43599ef388fde687ef9376c222e271b733efb0b6982a7810af4a0cbd5a0050e3")
+    assert(std.crypto.sha256_hex(make_pat_bytes(33)) == "494429bb371f5d9fbd3d20a65986a827a6f0059deeb28b157d5a42b82d2f00b4")
+    assert(std.crypto.sha256_hex(make_pat_bytes(55)) == "59aaae80b8e7958f5757b4ac9274f1fd57ec0dc7aa8349319102316781b92006")
+    assert(std.crypto.sha256_hex(make_pat_bytes(56)) == "dca902d31487ffab357ce36cc5abc6947fbb69127ec04c468ba5687268c4bf7c")
+    assert(std.crypto.sha256_hex(make_pat_bytes(57)) == "ca0042f1f8b6a02ba5a30af121a9b69daa34b07bb22b2b320c05abe21df875a0")
+    assert(std.crypto.sha256_hex(make_pat_bytes(63)) == "b8e655e9e7ad413b96f0a371eb1d6db71dcca27f4eee35892517cbe4bfaa6f9a")
+    assert(std.crypto.sha256_hex(make_pat_bytes(64)) == "e5146be62accc56709594cb45c651b361df94f622cbb09b91ea3ca7a2060bd53")
+    assert(std.crypto.sha256_hex(make_pat_bytes(65)) == "4b6c6774f0cbcd776a90e187b9494e04ca880c0afe3ea1c5cad51c8bbcb41f74")
+    assert(std.crypto.sha256_hex(make_pat_bytes(119)) == "3244509f8746f6fb511ca8a72a292a4d7d12e456cce283c03f169dbbcb0d512e")
+    assert(std.crypto.sha256_hex(make_pat_bytes(120)) == "c5236e50172da3b69c903dcd3b3bb8ce855182f79364d1b59ed36367aa25e468")
+    assert(std.crypto.sha256_hex(make_pat_bytes(121)) == "2a6c4ca54a436f1578c38ea6f16047e4c5919b8b9efc2612f32a0e7f178d1352")
+    assert(std.crypto.sha256_hex(make_pat_bytes(1024)) == "575383deff0775797e1ff4c82da069141937c843a81cbe50959a96bcfa88140e")
+    assert(std.crypto.sha256_hex(make_pat_bytes(4096)) == "c741eee93580a334bae702208e5c0595d8e32eb07d562c52d56ca5f86e78f8a8")
+    assert(std.crypto.sha256_hex(make_pat_bytes(4097)) == "6b828a41dabc57049f86a8a1b0ceac3e4112258b236a527395c8116c99424ffd")
+    assert(std.crypto.sha256_hex(make_pat_bytes(8192)) == "0dd21bd42470a439e676fa1e6e4706bb7909712910d854e229671a51a26a3941")
+}
+
+test "base64 RFC 4648 lengths 0..67, padding, & strict invalid rejection" {
+    // "f" -> "Zg=="
+    var f1 = Bytes.new()
+    f1.push(102)
+    let ef1 = std.encoding.base64_encode(f1)
+    assert_eq(ef1.len(), 4)
+    assert_eq(ef1[0], 90); assert_eq(ef1[1], 103); assert_eq(ef1[2], 61); assert_eq(ef1[3], 61)
+
+    // "fo" -> "Zm8="
+    var f2 = Bytes.new()
+    f2.push(102); f2.push(111)
+    let ef2 = std.encoding.base64_encode(f2)
+    assert_eq(ef2.len(), 4)
+    assert_eq(ef2[0], 90); assert_eq(ef2[1], 109); assert_eq(ef2[2], 56); assert_eq(ef2[3], 61)
+
+    // "foo" -> "Zm9v"
+    var f3 = Bytes.new()
+    f3.push(102); f3.push(111); f3.push(111)
+    let ef3 = std.encoding.base64_encode(f3)
+    assert_eq(ef3.len(), 4)
+    assert_eq(ef3[0], 90); assert_eq(ef3[1], 109); assert_eq(ef3[2], 57); assert_eq(ef3[3], 118)
+
+    // Exhaustive round-trip across lengths 0..=67 (and 199..=201)
+    for n in 0..=67 {
+        let raw = make_pat_bytes(n)
+        let enc = std.encoding.base64_encode(raw)
+        let dec = std.encoding.base64_decode(enc)
+        assert_eq(dec.len(), n)
+        for i in 0..n { assert_eq(dec[i], raw[i]) }
+    }
+    for n in 199..=201 {
+        let raw = make_pat_bytes(n)
+        let enc = std.encoding.base64_encode(raw)
+        let dec = std.encoding.base64_decode(enc)
+        assert_eq(dec.len(), n)
+        for i in 0..n { assert_eq(dec[i], raw[i]) }
+    }
+
+    // Non-multiple-of-4 lengths -> empty Bytes
+    for bad_n in 1..=3 {
+        var b = Bytes.new()
+        for _ in 0..bad_n { b.push(65) }
+        assert_eq(std.encoding.base64_decode(b).len(), 0)
+    }
+    var b5 = Bytes.new()
+    for _ in 0..5 { b5.push(65) }
+    assert_eq(std.encoding.base64_decode(b5).len(), 0)
+
+    // Invalid characters: "!!!!" and "Zm9$"
+    var bad_ch1 = Bytes.new()
+    bad_ch1.push(33); bad_ch1.push(33); bad_ch1.push(33); bad_ch1.push(33)
+    assert_eq(std.encoding.base64_decode(bad_ch1).len(), 0)
+
+    var bad_ch2 = Bytes.new()
+    bad_ch2.push(90); bad_ch2.push(109); bad_ch2.push(57); bad_ch2.push(36)
+    assert_eq(std.encoding.base64_decode(bad_ch2).len(), 0)
+
+    // Misplaced '=': "A===", "AA=A", "=AAA", "====", "AAAA=AAA"
+    var p1 = Bytes.new()
+    p1.push(65); p1.push(61); p1.push(61); p1.push(61)
+    assert_eq(std.encoding.base64_decode(p1).len(), 0)
+
+    var p2 = Bytes.new()
+    p2.push(65); p2.push(65); p2.push(61); p2.push(65)
+    assert_eq(std.encoding.base64_decode(p2).len(), 0)
+
+    var p3 = Bytes.new()
+    p3.push(61); p3.push(65); p3.push(65); p3.push(65)
+    assert_eq(std.encoding.base64_decode(p3).len(), 0)
+
+    var p4 = Bytes.new()
+    p4.push(61); p4.push(61); p4.push(61); p4.push(61)
+    assert_eq(std.encoding.base64_decode(p4).len(), 0)
+
+    var p5 = Bytes.new()
+    p5.push(65); p5.push(65); p5.push(65); p5.push(65)
+    p5.push(61); p5.push(65); p5.push(65); p5.push(65)
+    assert_eq(std.encoding.base64_decode(p5).len(), 0)
+
+    // Non-zero trailing padding bits per RFC 4648 §3.5: "Zh==" and "Zm9="
+    var nz2 = Bytes.new()
+    nz2.push(90); nz2.push(104); nz2.push(61); nz2.push(61)
+    assert_eq(std.encoding.base64_decode(nz2).len(), 0)
+
+    var nz1 = Bytes.new()
+    nz1.push(90); nz1.push(109); nz1.push(57); nz1.push(61)
+    assert_eq(std.encoding.base64_decode(nz1).len(), 0)
+}
+
+test "std.sort.i64 boundary lengths, high-bit diffs, cross-sign & outliers" {
+    let imin: i64 = -9223372036854775807 - 1
+    let imax: i64 = 9223372036854775807
+
+    // Lengths 0, 1, 31, 32, 33, 65, 257 with signed values
+    var lens = Vec.new()
+    lens.push(0); lens.push(1); lens.push(31); lens.push(32)
+    lens.push(33); lens.push(65); lens.push(257)
+    var st: i64 = 1234567
+    for li in 0..lens.len() {
+        let n = lens[li]
+        var r = Vec.with_capacity(n)
+        var sb: i64 = 0
+        for _ in 0..n {
+            st = (st * 1103515245 + 12345) & 2147483647
+            let v = st - 1073741824
+            sb += v
+            r.push(v)
+        }
+        std.sort.i64(mut r)
+        assert_eq(r.len(), n)
+        check_sorted_and_sum(r, sb)
+    }
+
+    // All-equal (65 elements)
+    var eq = Vec.with_capacity(65)
+    for _ in 0..65 { eq.push(-7) }
+    std.sort.i64(mut eq)
+    check_sorted_and_sum(eq, 65 * -7)
+
+    // Reverse-sorted (65 elements)
+    var rev = Vec.with_capacity(65)
+    var rsum: i64 = 0
+    for i in 0..65 {
+        let v = 32 - i
+        rsum += v
+        rev.push(v)
+    }
+    std.sort.i64(mut rev)
+    assert_eq(rev[0], -32)
+    assert_eq(rev[64], 32)
+    check_sorted_and_sum(rev, rsum)
+
+    // Cross-sign extremes + duplicates
+    var a = Vec.new()
+    a.push(0); a.push(imax); a.push(-1); a.push(imin); a.push(-100); a.push(42); a.push(-1); a.push(42)
+    std.sort.i64(mut a)
+    assert_eq(a[0], imin)
+    assert_eq(a[1], -100)
+    assert_eq(a[2], -1)
+    assert_eq(a[3], -1)
+    assert_eq(a[4], 0)
+    assert_eq(a[5], 42)
+    assert_eq(a[6], 42)
+    assert_eq(a[7], imax)
+
+    // High-bit-only diffs (only top 8..16 bits differ)
+    var hi = Vec.new()
+    var hsum: i64 = 0
+    for k in 0..40 {
+        let shift_val = ((k * 7 + 3) % 16) - 8
+        let v = (shift_val << 56) + 12345
+        hsum += v
+        hi.push(v)
+    }
+    std.sort.i64(mut hi)
+    check_sorted_and_sum(hi, hsum)
+
+    // One out-of-range outlier in an otherwise small positive array
+    var out = Vec.with_capacity(70)
+    var osum: i64 = 0
+    for i in 0..68 {
+        let v = (i * 19 + 5) % 100
+        osum += v
+        out.push(v)
+    }
+    out.push(imin)
+    out.push(imax)
+    osum += imin
+    osum += imax
+    std.sort.i64(mut out)
+    assert_eq(out[0], imin)
+    assert_eq(out[69], imax)
+    check_sorted_and_sum(out, osum)
+}
+
+test "BinaryHeap lengths 0..20, duplicate extremes & mixed push/pop/peek" {
+    let imin: i64 = -9223372036854775807 - 1
+    let imax: i64 = 9223372036854775807
+
+    // Empty heap
+    var empty = BinaryHeap.new()
+    assert_eq(empty.len(), 0)
+    assert_eq(empty.peek(), 0)
+    assert_eq(empty.pop(), 0)
+
+    // Exhaustive lengths 0..=20 (every 4-ary tail remainder 0/1/2/3 & level boundary)
+    var st: i64 = 99991
+    for n in 0..=20 {
+        var h = BinaryHeap.with_capacity(n)
+        var ref = Vec.with_capacity(n)
+        for _ in 0..n {
+            st = (st * 1103515245 + 12345) & 2147483647
+            let v = (st % 500) - 250
+            h.push(v)
+            ref.push(v)
+        }
+        assert_eq(h.len(), n)
+        std.sort.i64(mut ref)
+        if n > 0 { assert_eq(h.peek(), ref[n - 1]) }
+        for i in 0..n {
+            assert_eq(h.pop(), ref[n - 1 - i])
+        }
+        assert_eq(h.len(), 0)
+    }
+
+    // Duplicate extremes
+    var ex = BinaryHeap.new()
+    ex.push(0); ex.push(imin); ex.push(imax); ex.push(imin); ex.push(imax); ex.push(-1); ex.push(0)
+    assert_eq(ex.pop(), imax)
+    assert_eq(ex.pop(), imax)
+    assert_eq(ex.pop(), 0)
+    assert_eq(ex.pop(), 0)
+    assert_eq(ex.pop(), -1)
+    assert_eq(ex.pop(), imin)
+    assert_eq(ex.pop(), imin)
+    assert_eq(ex.len(), 0)
+
+    // Mixed interleaved push/pop/peek
+    var mx = BinaryHeap.new()
+    mx.push(10); mx.push(50); mx.push(30); mx.push(20); mx.push(40)
+    assert_eq(mx.peek(), 50)
+    assert_eq(mx.pop(), 50)
+    assert_eq(mx.pop(), 40)
+    mx.push(45); mx.push(35); mx.push(100); mx.push(-5)
+    assert_eq(mx.peek(), 100)
+    assert_eq(mx.pop(), 100)
+    assert_eq(mx.pop(), 45)
+    assert_eq(mx.pop(), 35)
+    assert_eq(mx.pop(), 30)
+    assert_eq(mx.pop(), 20)
+    assert_eq(mx.pop(), 10)
+    assert_eq(mx.pop(), -5)
+    assert_eq(mx.len(), 0)
+}
+
+test "HashMap collisions, tombstone overwrite, zero values & extreme keys" {
+    let imin: i64 = -9223372036854775807 - 1
+    let imax: i64 = 9223372036854775807
+
+    var m = HashMap.new()
+    assert_eq(m.len(), 0)
+    assert_eq(m.get(1), 0)
+    assert_eq(m.get_or(1, -99), -99)
+    assert(!m.contains(1))
+    assert(!m.remove(1))
+
+    // Zero-valued entry vs missing key
+    m.insert(42, 0)
+    assert(m.contains(42))
+    assert_eq(m.get(42), 0)
+    assert_eq(m.get_or(42, -77), 0)
+    assert(!m.contains(43))
+    assert_eq(m.get_or(43, -77), -77)
+
+    // Extreme keys (INT64_MIN, INT64_MAX, -1, 0, 1)
+    m.insert(imin, -111)
+    m.insert(imax, 222)
+    m.insert(-1, 333)
+    m.insert(0, 444)
+    assert_eq(m.get(imin), -111)
+    assert_eq(m.get(imax), 222)
+    assert_eq(m.get(-1), 333)
+    assert_eq(m.get(0), 444)
+
+    // Colliding low-bit keys + tombstone overwrite of existing key
+    var cm = HashMap.with_capacity(16)
+    for i in 0..40 { cm.insert(i * 65536, i + 1) }
+    assert_eq(cm.len(), 40)
+    // Remove even keys (leaves tombstones), then overwrite remaining odd keys
+    for i in 0..20 { assert(cm.remove(i * 2 * 65536)) }
+    assert_eq(cm.len(), 20)
+    for i in 0..20 { cm.insert((i * 2 + 1) * 65536, i * 100 + 9) }
+    // Overwriting existing keys after tombstones MUST NOT duplicate or change len
+    assert_eq(cm.len(), 20)
+    for i in 0..20 {
+        assert_eq(cm.get((i * 2 + 1) * 65536), i * 100 + 9)
+        assert(!cm.contains(i * 2 * 65536))
+    }
+
+    // Multiple delete + reinsert cycles
+    for round in 0..3 {
+        for i in -30..60 { cm.insert(i, i * 5 + round) }
+        for i in -30..30 { assert(cm.remove(i)) }
+    }
+    assert_eq(cm.len(), 50)
+    assert_eq(cm.get(59), 59 * 5 + 2)
+    assert(!cm.contains(0))
+}
+
+test "std.json.parse RFC 8259 valid UTF-8/escapes/surrogates & strict invalid matrix" {
+    // Valid nested object: {"a":42,"b":-7,"ok":true,"s":"x\n\u0041\uD83D\uDE00"}
+    var obj = Bytes.new()
+    obj.push(123); obj.push(34); obj.push(97); obj.push(34); obj.push(58)
+    obj.push(52); obj.push(50); obj.push(44)
+    obj.push(34); obj.push(98); obj.push(34); obj.push(58)
+    obj.push(45); obj.push(55); obj.push(44)
+    obj.push(34); obj.push(111); obj.push(107); obj.push(34); obj.push(58)
+    obj.push(116); obj.push(114); obj.push(117); obj.push(101); obj.push(44)
+    obj.push(34); obj.push(115); obj.push(34); obj.push(58); obj.push(34)
+    obj.push(120); obj.push(92); obj.push(110)
+    // \u0041
+    obj.push(92); obj.push(117); obj.push(48); obj.push(48); obj.push(52); obj.push(49)
+    // \uD83D\uDE00 (valid surrogate pair)
+    obj.push(92); obj.push(117); obj.push(68); obj.push(56); obj.push(51); obj.push(68)
+    obj.push(92); obj.push(117); obj.push(68); obj.push(69); obj.push(48); obj.push(48)
+    obj.push(34); obj.push(125)
+    let doc_obj = std.json.parse(obj)
+    assert(doc_obj.is_valid())
+    assert_eq(doc_obj.kind(), 6)
+    assert_eq(doc_obj.len(), 4)
+    assert_eq(doc_obj.get_i64("a"), 42)
+    assert_eq(doc_obj.get_i64("b"), -7)
+    assert_eq(doc_obj.get_i64("missing"), 0)
+
+    // Valid raw UTF-8 (2-byte é, 3-byte 中, 4-byte 😀) inside string: ["é中😀"]
+    var utf8_ok = Bytes.new()
+    utf8_ok.push(91); utf8_ok.push(34)
+    utf8_ok.push(0xC3); utf8_ok.push(0xA9)
+    utf8_ok.push(0xE4); utf8_ok.push(0xB8); utf8_ok.push(0xAD)
+    utf8_ok.push(0xF0); utf8_ok.push(0x9F); utf8_ok.push(0x98); utf8_ok.push(0x80)
+    utf8_ok.push(34); utf8_ok.push(93)
+    assert(std.json.parse(utf8_ok).is_valid())
+
+    // Valid array: [10,-20,300]
+    var arr = Bytes.new()
+    arr.push(91); arr.push(49); arr.push(48); arr.push(44)
+    arr.push(45); arr.push(50); arr.push(48); arr.push(44)
+    arr.push(51); arr.push(48); arr.push(48); arr.push(93)
+    let doc_arr = std.json.parse(arr)
+    assert(doc_arr.is_valid())
+    assert_eq(doc_arr.kind(), 5)
+    assert_eq(doc_arr.len(), 3)
+    assert_eq(doc_arr.at_i64(0), 10)
+    assert_eq(doc_arr.at_i64(1), -20)
+    assert_eq(doc_arr.at_i64(2), 300)
+    assert_eq(doc_arr.at_i64(5), 0)
+
+    // Invalid: trailing comma [1,]
+    var bad1 = Bytes.new()
+    bad1.push(91); bad1.push(49); bad1.push(44); bad1.push(93)
+    assert(!std.json.parse(bad1).is_valid())
+
+    // Invalid: leading zero [01]
+    var bad2 = Bytes.new()
+    bad2.push(91); bad2.push(48); bad2.push(49); bad2.push(93)
+    assert(!std.json.parse(bad2).is_valid())
+
+    // Invalid: trailing decimal [1.]
+    var bad_dot = Bytes.new()
+    bad_dot.push(91); bad_dot.push(49); bad_dot.push(46); bad_dot.push(93)
+    assert(!std.json.parse(bad_dot).is_valid())
+
+    // Invalid: incomplete exponent [1e+]
+    var bad_exp = Bytes.new()
+    bad_exp.push(91); bad_exp.push(49); bad_exp.push(101); bad_exp.push(43); bad_exp.push(93)
+    assert(!std.json.parse(bad_exp).is_valid())
+
+    // Invalid: bad escape ["\x"]
+    var bad_esc = Bytes.new()
+    bad_esc.push(91); bad_esc.push(34); bad_esc.push(92); bad_esc.push(120); bad_esc.push(34); bad_esc.push(93)
+    assert(!std.json.parse(bad_esc).is_valid())
+
+    // Invalid: lone high surrogate ["\uD800"] & lone low surrogate ["\uDC00"]
+    var bad_hi = Bytes.new()
+    bad_hi.push(91); bad_hi.push(34); bad_hi.push(92); bad_hi.push(117)
+    bad_hi.push(68); bad_hi.push(56); bad_hi.push(48); bad_hi.push(48); bad_hi.push(34); bad_hi.push(93)
+    assert(!std.json.parse(bad_hi).is_valid())
+
+    var bad_lo = Bytes.new()
+    bad_lo.push(91); bad_lo.push(34); bad_lo.push(92); bad_lo.push(117)
+    bad_lo.push(68); bad_lo.push(67); bad_lo.push(48); bad_lo.push(48); bad_lo.push(34); bad_lo.push(93)
+    assert(!std.json.parse(bad_lo).is_valid())
+
+    // Invalid raw UTF-8: overlong 0xC0 0xAF, UTF-8 surrogate 0xED 0xA0 0x80,
+    // >U+10FFFF 0xF4 0x90 0x80 0x80, stray continuation 0x80, truncated 0xC3
+    var bad_u1 = Bytes.new()
+    bad_u1.push(34); bad_u1.push(0xC0); bad_u1.push(0xAF); bad_u1.push(34)
+    assert(!std.json.parse(bad_u1).is_valid())
+
+    var bad_u2 = Bytes.new()
+    bad_u2.push(34); bad_u2.push(0xED); bad_u2.push(0xA0); bad_u2.push(0x80); bad_u2.push(34)
+    assert(!std.json.parse(bad_u2).is_valid())
+
+    var bad_u3 = Bytes.new()
+    bad_u3.push(34); bad_u3.push(0xF4); bad_u3.push(0x90); bad_u3.push(0x80); bad_u3.push(0x80); bad_u3.push(34)
+    assert(!std.json.parse(bad_u3).is_valid())
+
+    var bad_u4 = Bytes.new()
+    bad_u4.push(34); bad_u4.push(0x80); bad_u4.push(34)
+    assert(!std.json.parse(bad_u4).is_valid())
+
+    var bad_u5 = Bytes.new()
+    bad_u5.push(34); bad_u5.push(0xC3); bad_u5.push(34)
+    assert(!std.json.parse(bad_u5).is_valid())
+
+    // NUL-safe key lookup: {"a\u0000b":7,"a":9} -> get_i64("a") == 9
+    var nul_key = Bytes.new()
+    nul_key.push(123); nul_key.push(34); nul_key.push(97)
+    nul_key.push(92); nul_key.push(117); nul_key.push(48); nul_key.push(48); nul_key.push(48); nul_key.push(48)
+    nul_key.push(98); nul_key.push(34); nul_key.push(58); nul_key.push(55); nul_key.push(44)
+    nul_key.push(34); nul_key.push(97); nul_key.push(34); nul_key.push(58); nul_key.push(57); nul_key.push(125)
+    let doc_nk = std.json.parse(nul_key)
+    assert(doc_nk.is_valid())
+    assert_eq(doc_nk.len(), 2)
+    assert_eq(doc_nk.get_i64("a"), 9)
+
+    // Overflow-safe large number is still valid RFC 8259 JSON: [99999999999999999999999999]
+    var big_num = Bytes.new()
+    big_num.push(91)
+    for _ in 0..26 { big_num.push(57) }
+    big_num.push(93)
+    assert(std.json.parse(big_num).is_valid())
+
+    // Invalid: unclosed string "hi, unclosed array [1,2, trailing garbage {}{}
+    var unclosed_s = Bytes.new()
+    unclosed_s.push(34); unclosed_s.push(104); unclosed_s.push(105)
+    assert(!std.json.parse(unclosed_s).is_valid())
+
+    var unclosed_a = Bytes.new()
+    unclosed_a.push(91); unclosed_a.push(49); unclosed_a.push(44); unclosed_a.push(50)
+    assert(!std.json.parse(unclosed_a).is_valid())
+
+    var bad_trail = Bytes.new()
+    bad_trail.push(123); bad_trail.push(125); bad_trail.push(123); bad_trail.push(125)
+    assert(!std.json.parse(bad_trail).is_valid())
+
+    // Nesting depth boundary: 512 valid, 513 rejected
+    var deep_ok = Bytes.with_capacity(1024)
+    for _ in 0..512 { deep_ok.push(91) }
+    for _ in 0..512 { deep_ok.push(93) }
+    assert(std.json.parse(deep_ok).is_valid())
+
+    var deep_bad = Bytes.with_capacity(1026)
+    for _ in 0..513 { deep_bad.push(91) }
+    for _ in 0..513 { deep_bad.push(93) }
+    assert(!std.json.parse(deep_bad).is_valid())
+}

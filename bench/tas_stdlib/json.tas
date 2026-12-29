@@ -1,0 +1,10 @@
+use std.io
+use std.json
+
+pub fn main() -> i64 {
+    let raw = std.io.read_file("/tmp/tas_std_bench/payload.json")
+    let doc = std.json.parse(raw)
+    if !doc.is_valid() { return 2 }
+    println(doc.len())
+    0
+}

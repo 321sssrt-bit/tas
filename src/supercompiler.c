@@ -244,91 +244,118 @@ static bool expr_is_pure(const TasExpr *e) {
     }
 }
 
-static bool expr_uses_runtime_args(const TasExpr *e);
-static bool block_uses_runtime_args(const TasBlock *b);
+static void expr_scan_dynamic(const TasExpr *e, bool *uses_args, bool *uses_io);
+static void block_scan_dynamic(const TasBlock *b, bool *uses_args, bool *uses_io);
 
-static bool stmt_uses_runtime_args(const TasStmt *s) {
-    if (!s) return false;
+static void stmt_scan_dynamic(const TasStmt *s, bool *uses_args, bool *uses_io) {
+    if (!s) return;
     switch (s->kind) {
-        case TAS_STMT_LET:          return expr_uses_runtime_args(s->u.let_s.init);
-        case TAS_STMT_ASSIGN:       return expr_uses_runtime_args(s->u.assign_s.value);
-        case TAS_STMT_INDEX_ASSIGN: return expr_uses_runtime_args(s->u.index_assign_s.index) ||
-                                           expr_uses_runtime_args(s->u.index_assign_s.value);
-        case TAS_STMT_IF:           return expr_uses_runtime_args(s->u.if_s.cond) ||
-                                           block_uses_runtime_args(&s->u.if_s.then_b) ||
-                                           (s->u.if_s.has_else && block_uses_runtime_args(&s->u.if_s.else_b));
-        case TAS_STMT_WHILE:        return expr_uses_runtime_args(s->u.while_s.cond) ||
-                                           block_uses_runtime_args(&s->u.while_s.body);
-        case TAS_STMT_FOR:          return expr_uses_runtime_args(s->u.for_s.start) ||
-                                           expr_uses_runtime_args(s->u.for_s.end) ||
-                                           block_uses_runtime_args(&s->u.for_s.body);
-        case TAS_STMT_RETURN:       return expr_uses_runtime_args(s->u.return_s.value);
+        case TAS_STMT_LET:          expr_scan_dynamic(s->u.let_s.init, uses_args, uses_io); break;
+        case TAS_STMT_ASSIGN:       expr_scan_dynamic(s->u.assign_s.value, uses_args, uses_io); break;
+        case TAS_STMT_INDEX_ASSIGN:
+            expr_scan_dynamic(s->u.index_assign_s.index, uses_args, uses_io);
+            expr_scan_dynamic(s->u.index_assign_s.value, uses_args, uses_io);
+            break;
+        case TAS_STMT_IF:
+            expr_scan_dynamic(s->u.if_s.cond, uses_args, uses_io);
+            block_scan_dynamic(&s->u.if_s.then_b, uses_args, uses_io);
+            if (s->u.if_s.has_else) block_scan_dynamic(&s->u.if_s.else_b, uses_args, uses_io);
+            break;
+        case TAS_STMT_WHILE:
+            expr_scan_dynamic(s->u.while_s.cond, uses_args, uses_io);
+            block_scan_dynamic(&s->u.while_s.body, uses_args, uses_io);
+            break;
+        case TAS_STMT_FOR:
+            expr_scan_dynamic(s->u.for_s.start, uses_args, uses_io);
+            expr_scan_dynamic(s->u.for_s.end, uses_args, uses_io);
+            block_scan_dynamic(&s->u.for_s.body, uses_args, uses_io);
+            break;
+        case TAS_STMT_RETURN:       expr_scan_dynamic(s->u.return_s.value, uses_args, uses_io); break;
         case TAS_STMT_BECOME:
-            for (size_t i = 0; i < s->u.become_s.arg_count; i++) {
-                if (expr_uses_runtime_args(s->u.become_s.args[i].expr)) return true;
-            }
-            return false;
-        case TAS_STMT_WITH_ARENA:   return block_uses_runtime_args(&s->u.with_arena_s.body);
-        case TAS_STMT_WITH_DET:     return expr_uses_runtime_args(s->u.with_det_s.seed) ||
-                                           block_uses_runtime_args(&s->u.with_det_s.body);
-        case TAS_STMT_ASSERT:       return expr_uses_runtime_args(s->u.assert_s.cond) ||
-                                           (s->u.assert_s.is_eq && expr_uses_runtime_args(s->u.assert_s.rhs));
-        case TAS_STMT_EXPR:         return expr_uses_runtime_args(s->u.expr_s.expr);
-        case TAS_STMT_BLOCK:        return block_uses_runtime_args(&s->u.block_s);
-        default:                    return false;
+            for (size_t i = 0; i < s->u.become_s.arg_count; i++)
+                expr_scan_dynamic(s->u.become_s.args[i].expr, uses_args, uses_io);
+            break;
+        case TAS_STMT_WITH_ARENA:   block_scan_dynamic(&s->u.with_arena_s.body, uses_args, uses_io); break;
+        case TAS_STMT_WITH_DET:
+            expr_scan_dynamic(s->u.with_det_s.seed, uses_args, uses_io);
+            block_scan_dynamic(&s->u.with_det_s.body, uses_args, uses_io);
+            break;
+        case TAS_STMT_ASSERT:
+            expr_scan_dynamic(s->u.assert_s.cond, uses_args, uses_io);
+            if (s->u.assert_s.is_eq) expr_scan_dynamic(s->u.assert_s.rhs, uses_args, uses_io);
+            break;
+        case TAS_STMT_EXPR:         expr_scan_dynamic(s->u.expr_s.expr, uses_args, uses_io); break;
+        case TAS_STMT_BLOCK:        block_scan_dynamic(&s->u.block_s, uses_args, uses_io); break;
+        default:                    break;
     }
 }
 
-static bool block_uses_runtime_args(const TasBlock *b) {
-    if (!b) return false;
-    for (size_t i = 0; i < b->count; i++) {
-        if (stmt_uses_runtime_args(b->stmts[i])) return true;
-    }
-    return expr_uses_runtime_args(b->tail_expr);
+static void block_scan_dynamic(const TasBlock *b, bool *uses_args, bool *uses_io) {
+    if (!b) return;
+    for (size_t i = 0; i < b->count; i++) stmt_scan_dynamic(b->stmts[i], uses_args, uses_io);
+    expr_scan_dynamic(b->tail_expr, uses_args, uses_io);
 }
 
-static bool expr_uses_runtime_args(const TasExpr *e) {
-    if (!e) return false;
+static void expr_scan_dynamic(const TasExpr *e, bool *uses_args, bool *uses_io) {
+    if (!e) return;
     switch (e->kind) {
         case TAS_EXPR_METHOD_CALL:
             if (is_var(e->u.method_call.receiver, "args") &&
                 (strcmp(e->u.method_call.method, "count") == 0 ||
                  strcmp(e->u.method_call.method, "i64") == 0)) {
-                return true;
+                *uses_args = true;
             }
-            if (expr_uses_runtime_args(e->u.method_call.receiver)) return true;
-            for (size_t i = 0; i < e->u.method_call.arg_count; i++) {
-                if (expr_uses_runtime_args(e->u.method_call.args[i].expr)) return true;
+            if (is_field_on(e->u.method_call.receiver, "std", "io")) {
+                *uses_io = true;
             }
-            return false;
+            expr_scan_dynamic(e->u.method_call.receiver, uses_args, uses_io);
+            for (size_t i = 0; i < e->u.method_call.arg_count; i++)
+                expr_scan_dynamic(e->u.method_call.args[i].expr, uses_args, uses_io);
+            break;
         case TAS_EXPR_BINOP:
-            return expr_uses_runtime_args(e->u.binop.left) || expr_uses_runtime_args(e->u.binop.right);
+            expr_scan_dynamic(e->u.binop.left, uses_args, uses_io);
+            expr_scan_dynamic(e->u.binop.right, uses_args, uses_io);
+            break;
         case TAS_EXPR_UNOP:
-            return expr_uses_runtime_args(e->u.unop.operand);
+            expr_scan_dynamic(e->u.unop.operand, uses_args, uses_io);
+            break;
         case TAS_EXPR_CALL:
-            for (size_t i = 0; i < e->u.call.arg_count; i++) {
-                if (expr_uses_runtime_args(e->u.call.args[i].expr)) return true;
-            }
-            return false;
+            for (size_t i = 0; i < e->u.call.arg_count; i++)
+                expr_scan_dynamic(e->u.call.args[i].expr, uses_args, uses_io);
+            break;
         case TAS_EXPR_INDEX:
-            return expr_uses_runtime_args(e->u.index.base) || expr_uses_runtime_args(e->u.index.index);
+            expr_scan_dynamic(e->u.index.base, uses_args, uses_io);
+            expr_scan_dynamic(e->u.index.index, uses_args, uses_io);
+            break;
         case TAS_EXPR_MATCH:
-            if (expr_uses_runtime_args(e->u.match_expr.scrutinee)) return true;
-            for (size_t i = 0; i < e->u.match_expr.arm_count; i++) {
-                if (block_uses_runtime_args(&e->u.match_expr.arms[i].body)) return true;
-            }
-            return false;
+            expr_scan_dynamic(e->u.match_expr.scrutinee, uses_args, uses_io);
+            for (size_t i = 0; i < e->u.match_expr.arm_count; i++)
+                block_scan_dynamic(&e->u.match_expr.arms[i].body, uses_args, uses_io);
+            break;
         case TAS_EXPR_RACE:
-            return block_uses_runtime_args(&e->u.race.left) || block_uses_runtime_args(&e->u.race.right);
+            block_scan_dynamic(&e->u.race.left, uses_args, uses_io);
+            block_scan_dynamic(&e->u.race.right, uses_args, uses_io);
+            break;
         case TAS_EXPR_BLOCK:
-            return block_uses_runtime_args(&e->u.block);
+            block_scan_dynamic(&e->u.block, uses_args, uses_io);
+            break;
         case TAS_EXPR_TERNARY:
-            return expr_uses_runtime_args(e->u.ternary.cond) ||
-                   expr_uses_runtime_args(e->u.ternary.then_expr) ||
-                   expr_uses_runtime_args(e->u.ternary.else_expr);
+            expr_scan_dynamic(e->u.ternary.cond, uses_args, uses_io);
+            expr_scan_dynamic(e->u.ternary.then_expr, uses_args, uses_io);
+            expr_scan_dynamic(e->u.ternary.else_expr, uses_args, uses_io);
+            break;
         default:
-            return false;
+            break;
     }
+}
+
+void tas_scan_dynamic_effects(TasProgram *prog) {
+    bool ua = false, ui = false;
+    for (size_t i = 0; i < prog->fn_count; i++) {
+        block_scan_dynamic(&prog->fns[i].body, &ua, &ui);
+    }
+    prog->uses_args = ua;
+    prog->uses_io = ui;
 }
 
 static bool expr_equal(const TasExpr *a, const TasExpr *b) {
@@ -2244,14 +2271,8 @@ skip_poly:
 }
 
 void tas_supercompile_stage12(TasProgram *prog, TasTrace *trace) {
-    /* Detect runtime CLI args usage across all functions */
-    prog->uses_args = false;
-    for (size_t i = 0; i < prog->fn_count; i++) {
-        if (block_uses_runtime_args(&prog->fns[i].body)) {
-            prog->uses_args = true;
-            break;
-        }
-    }
+    /* Detect runtime CLI args and std.io usage across all functions */
+    tas_scan_dynamic_effects(prog);
 
     /* Stage 1: Frame-Skip */
     for (size_t i = 0; i < prog->fn_count; i++) {
@@ -2564,6 +2585,9 @@ typedef enum {
     VAL_VEC_I64,
     VAL_BYTES,
     VAL_ENUM,
+    VAL_HASHMAP,
+    VAL_BINARY_HEAP,
+    VAL_JSON_DOC,
 } ValKind;
 
 typedef struct PeVec {
@@ -2575,7 +2599,42 @@ typedef struct PeVec {
 typedef struct PeBytes {
     uint8_t *data;
     size_t   len;
+    size_t   cap;
 } PeBytes;
+
+typedef struct PeMapSlot {
+    int64_t key;
+    int64_t val;
+    uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
+} PeMapSlot;
+
+typedef struct PeHashMap {
+    PeMapSlot *slots;
+    size_t     cap;
+    size_t     len;
+    size_t     used; /* occupied + tombstones */
+} PeHashMap;
+
+typedef struct PeBinaryHeap {
+    int64_t *data;
+    size_t   len;
+    size_t   cap;
+} PeBinaryHeap;
+
+typedef struct PeJsonEntry {
+    char   *key; /* NULL for array element */
+    size_t  key_len;
+    int64_t val;
+    bool    is_int;
+} PeJsonEntry;
+
+typedef struct PeJsonDoc {
+    bool         valid;
+    int64_t      kind; /* 0=invalid, 1=null, 2=bool, 3=number, 4=string, 5=array, 6=object */
+    int64_t      len;
+    PeJsonEntry *entries;
+    size_t       entry_count;
+} PeJsonDoc;
 
 typedef struct PeVal PeVal;
 
@@ -2589,12 +2648,15 @@ typedef struct PeEnumObj {
 struct PeVal {
     ValKind kind;
     union {
-        int64_t    i64;
-        bool       b;
-        const char *str;
-        PeVec     *vec;
-        PeBytes   *bytes;
-        PeEnumObj *en;
+        int64_t       i64;
+        bool          b;
+        const char   *str;
+        PeVec        *vec;
+        PeBytes      *bytes;
+        PeEnumObj    *en;
+        PeHashMap    *map;
+        PeBinaryHeap *heap;
+        PeJsonDoc    *jdoc;
     } u;
 };
 
@@ -2670,11 +2732,657 @@ static void pe_free_allocs(PeCtx *ctx) {
             PeEnumObj *e = (PeEnumObj *)cur->ptr;
             free(e->fields);
             free(e);
+        } else if (cur->kind == 3) {
+            free(cur->ptr);
+        } else if (cur->kind == 4) {
+            PeHashMap *m = (PeHashMap *)cur->ptr;
+            free(m->slots);
+            free(m);
+        } else if (cur->kind == 5) {
+            PeBinaryHeap *h = (PeBinaryHeap *)cur->ptr;
+            free(h->data);
+            free(h);
+        } else if (cur->kind == 6) {
+            PeJsonDoc *d = (PeJsonDoc *)cur->ptr;
+            for (size_t i = 0; i < d->entry_count; i++) free(d->entries[i].key);
+            free(d->entries);
+            free(d);
         }
         free(cur);
         cur = next;
     }
     ctx->allocs = NULL;
+}
+
+/* ---- Portable Scalar Stdlib Reference Kernels (for `tas test` & `tas diff`) ---- */
+
+static int64_t pe_ref_crc32c(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc >> 1) ^ (0x82F63B78u & (uint32_t)(-(int32_t)(crc & 1u)));
+        }
+    }
+    return (int64_t)(uint32_t)(crc ^ 0xFFFFFFFFu);
+}
+
+static inline uint32_t pe_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void pe_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[4*i]<<24)|((uint32_t)blk[4*i+1]<<16)|((uint32_t)blk[4*i+2]<<8)|blk[4*i+3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = pe_rotr32(w[i-15], 7) ^ pe_rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+        uint32_t s1 = pe_rotr32(w[i-2], 17) ^ pe_rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=st[0],b=st[1],c=st[2],d=st[3],e=st[4],f=st[5],g=st[6],h=st[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = pe_rotr32(e, 6) ^ pe_rotr32(e, 11) ^ pe_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + K[i] + w[i];
+        uint32_t S0 = pe_rotr32(a, 2) ^ pe_rotr32(a, 13) ^ pe_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+    }
+    st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;
+}
+
+static const char *pe_ref_sha256_hex(PeCtx *ctx, const uint8_t *data, size_t len) {
+    uint32_t st[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    size_t off = 0;
+    while (off + 64u <= len) { pe_sha256_block(st, data + off); off += 64u; }
+    uint8_t tail[128] = {0};
+    size_t rem = len - off;
+    if (rem) memcpy(tail, data + off, rem);
+    tail[rem] = 0x80u;
+    size_t tlen = (rem + 9u <= 64u) ? 64u : 128u;
+    uint64_t bits = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; i++) tail[tlen - 8u + (size_t)i] = (uint8_t)(bits >> (56 - 8*i));
+    pe_sha256_block(st, tail);
+    if (tlen == 128u) pe_sha256_block(st, tail + 64);
+
+    static const char HEX[17] = "0123456789abcdef";
+    char *out = (char *)malloc(65);
+    for (int i = 0; i < 8; i++) {
+        for (int j = 0; j < 8; j++) {
+            out[i * 8 + j] = HEX[(st[i] >> (28 - 4 * j)) & 15u];
+        }
+    }
+    out[64] = '\0';
+    pe_track_alloc(ctx, 3, out);
+    return out;
+}
+
+static PeBytes *pe_ref_b64_encode(PeCtx *ctx, const uint8_t *src, size_t len) {
+    static const char ENC[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t olen = ((len + 2u) / 3u) * 4u;
+    PeBytes *by = (PeBytes *)calloc(1, sizeof(PeBytes));
+    by->len = olen;
+    by->cap = olen;
+    if (olen > 0) by->data = (uint8_t *)malloc(olen);
+    size_t i = 0, j = 0;
+    while (i + 3u <= len) {
+        uint32_t v = ((uint32_t)src[i]<<16)|((uint32_t)src[i+1]<<8)|src[i+2];
+        by->data[j++] = (uint8_t)ENC[(v>>18)&63u];
+        by->data[j++] = (uint8_t)ENC[(v>>12)&63u];
+        by->data[j++] = (uint8_t)ENC[(v>>6)&63u];
+        by->data[j++] = (uint8_t)ENC[v&63u];
+        i += 3u;
+    }
+    if (i < len) {
+        uint32_t v = (uint32_t)src[i] << 16;
+        if (i + 1u < len) v |= (uint32_t)src[i+1] << 8;
+        by->data[j++] = (uint8_t)ENC[(v>>18)&63u];
+        by->data[j++] = (uint8_t)ENC[(v>>12)&63u];
+        by->data[j++] = (i + 1u < len) ? (uint8_t)ENC[(v>>6)&63u] : (uint8_t)'=';
+        by->data[j++] = (uint8_t)'=';
+    }
+    pe_track_alloc(ctx, 1, by);
+    return by;
+}
+
+static int pe_b64_val(uint8_t c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
+    if (c >= '0' && c <= '9') return 52 + (c - '0');
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static PeBytes *pe_ref_b64_decode(PeCtx *ctx, const uint8_t *src, size_t len) {
+    PeBytes *by = (PeBytes *)calloc(1, sizeof(PeBytes));
+    pe_track_alloc(ctx, 1, by);
+    if (len == 0) return by;
+    if ((len & 3u) != 0) return by;
+    size_t pad = 0;
+    if (src[len - 1] == '=') pad++;
+    if (len >= 2 && src[len - 2] == '=') pad++;
+    size_t olen = (len / 4u) * 3u - pad;
+    uint8_t *buf = olen > 0 ? (uint8_t *)malloc(olen) : NULL;
+    size_t j = 0, full_end = pad ? (len - 4u) : len;
+    for (size_t i = 0; i < full_end; i += 4u) {
+        int a = pe_b64_val(src[i]), b = pe_b64_val(src[i+1]);
+        int c = pe_b64_val(src[i+2]), d = pe_b64_val(src[i+3]);
+        if ((a | b | c | d) < 0) { free(buf); return by; }
+        uint32_t v = ((uint32_t)a<<18)|((uint32_t)b<<12)|((uint32_t)c<<6)|(uint32_t)d;
+        buf[j++] = (uint8_t)(v >> 16);
+        buf[j++] = (uint8_t)(v >> 8);
+        buf[j++] = (uint8_t)v;
+    }
+    if (pad) {
+        int a = pe_b64_val(src[full_end]), b = pe_b64_val(src[full_end+1]);
+        if ((a | b) < 0) { free(buf); return by; }
+        if (pad == 2) {
+            if ((b & 0x0F) != 0) { free(buf); return by; }
+            uint32_t v = ((uint32_t)a<<18)|((uint32_t)b<<12);
+            buf[j++] = (uint8_t)(v >> 16);
+        } else {
+            int c = pe_b64_val(src[full_end+2]);
+            if (c < 0 || (c & 0x03) != 0) { free(buf); return by; }
+            uint32_t v = ((uint32_t)a<<18)|((uint32_t)b<<12)|((uint32_t)c<<6);
+            buf[j++] = (uint8_t)(v >> 16);
+            buf[j++] = (uint8_t)(v >> 8);
+        }
+    }
+    by->data = buf;
+    by->len = olen;
+    by->cap = olen;
+    return by;
+}
+
+static int pe_cmp_i64(const void *pa, const void *pb) {
+    int64_t a = *(const int64_t *)pa;
+    int64_t b = *(const int64_t *)pb;
+    return (a > b) - (a < b);
+}
+
+static inline size_t pe_hash_i64(int64_t k) {
+    uint64_t x = (uint64_t)k;
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (size_t)x;
+}
+
+static void pe_map_rehash(PeHashMap *m, size_t new_cap) {
+    size_t cap = 16;
+    while (cap < new_cap) cap *= 2;
+    PeMapSlot *ns = (PeMapSlot *)calloc(cap, sizeof(PeMapSlot));
+    size_t mask = cap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            size_t idx = pe_hash_i64(m->slots[i].key) & mask;
+            while (ns[idx].state == 1) idx = (idx + 1) & mask;
+            ns[idx] = m->slots[i];
+        }
+    }
+    free(m->slots);
+    m->slots = ns;
+    m->cap = cap;
+    m->used = m->len;
+}
+
+static void pe_map_insert(PeHashMap *m, int64_t k, int64_t v) {
+    if (m->cap == 0 || (m->used + 1) * 10 >= m->cap * 7) {
+        pe_map_rehash(m, m->cap ? m->cap * 2 : 16);
+    }
+    size_t mask = m->cap - 1;
+    size_t idx = pe_hash_i64(k) & mask;
+    size_t first_tomb = SIZE_MAX;
+    for (;;) {
+        if (m->slots[idx].state == 0) {
+            size_t dst = (first_tomb != SIZE_MAX) ? first_tomb : idx;
+            if (first_tomb == SIZE_MAX) m->used++;
+            m->slots[dst].key = k;
+            m->slots[dst].val = v;
+            m->slots[dst].state = 1;
+            m->len++;
+            return;
+        }
+        if (m->slots[idx].state == 1 && m->slots[idx].key == k) {
+            m->slots[idx].val = v;
+            return;
+        }
+        if (m->slots[idx].state == 2 && first_tomb == SIZE_MAX) first_tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+}
+
+static bool pe_map_find(const PeHashMap *m, int64_t k, int64_t *out_v) {
+    if (m->cap == 0) return false;
+    size_t mask = m->cap - 1;
+    size_t idx = pe_hash_i64(k) & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) return false;
+        if (m->slots[idx].state == 1 && m->slots[idx].key == k) {
+            if (out_v) *out_v = m->slots[idx].val;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static bool pe_map_remove(PeHashMap *m, int64_t k) {
+    if (m->cap == 0) return false;
+    size_t mask = m->cap - 1;
+    size_t idx = pe_hash_i64(k) & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) return false;
+        if (m->slots[idx].state == 1 && m->slots[idx].key == k) {
+            m->slots[idx].state = 2;
+            m->len--;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static void pe_heap_push(PeBinaryHeap *h, int64_t v) {
+    if (h->len == h->cap) {
+        size_t nc = h->cap ? h->cap * 2 : 16;
+        h->data = (int64_t *)realloc(h->data, nc * sizeof(int64_t));
+        h->cap = nc;
+    }
+    size_t i = h->len++;
+    while (i > 0) {
+        size_t p = (i - 1) >> 1;
+        if (h->data[p] >= v) break;
+        h->data[i] = h->data[p];
+        i = p;
+    }
+    h->data[i] = v;
+}
+
+static int64_t pe_heap_pop(PeBinaryHeap *h) {
+    if (h->len == 0) return 0;
+    int64_t top = h->data[0];
+    int64_t last = h->data[--h->len];
+    if (h->len > 0) {
+        size_t i = 0;
+        for (;;) {
+            size_t l = 2 * i + 1;
+            if (l >= h->len) break;
+            size_t r = l + 1;
+            size_t best = (r < h->len && h->data[r] > h->data[l]) ? r : l;
+            if (last >= h->data[best]) break;
+            h->data[i] = h->data[best];
+            i = best;
+        }
+        h->data[i] = last;
+    }
+    return top;
+}
+
+/* Strict RFC 8259 scalar reference JSON parser/validator */
+typedef struct {
+    const uint8_t *s;
+    size_t         len;
+    size_t         pos;
+    int            depth;
+} PeJsonParser;
+
+static void pe_jp_ws(PeJsonParser *p) {
+    while (p->pos < p->len) {
+        uint8_t c = p->s[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p->pos++;
+        else break;
+    }
+}
+
+static int pe_jp_hex_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool pe_jp_hex4(const uint8_t *s, size_t len, size_t pos, uint32_t *out) {
+    if (pos + 4 > len) return false;
+    uint32_t v = 0;
+    for (int k = 0; k < 4; k++) {
+        int d = pe_jp_hex_val(s[pos + (size_t)k]);
+        if (d < 0) return false;
+        v = (v << 4) | (uint32_t)d;
+    }
+    *out = v;
+    return true;
+}
+
+static size_t pe_jp_emit_utf8(char *dst, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        dst[0] = (char)cp;
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        dst[0] = (char)(0xC0u | (cp >> 6));
+        dst[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        dst[0] = (char)(0xE0u | (cp >> 12));
+        dst[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    dst[0] = (char)(0xF0u | (cp >> 18));
+    dst[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+static bool pe_jp_string(PeJsonParser *p, char **out_str, size_t *out_len) {
+    if (p->pos >= p->len || p->s[p->pos] != '"') return false;
+    p->pos++;
+    size_t start = p->pos;
+    bool has_esc = false;
+    while (p->pos < p->len) {
+        uint8_t c = p->s[p->pos++];
+        if (c == '"') {
+            if (out_str) {
+                size_t raw_len = (p->pos - 1) - start;
+                char *buf = (char *)malloc(raw_len + 1);
+                if (!has_esc) {
+                    memcpy(buf, p->s + start, raw_len);
+                    buf[raw_len] = '\0';
+                    if (out_len) *out_len = raw_len;
+                } else {
+                    size_t oi = 0;
+                    size_t end_pos = p->pos - 1;
+                    for (size_t k = start; k < end_pos; k++) {
+                        if (p->s[k] == '\\' && k + 1 < end_pos) {
+                            k++;
+                            switch (p->s[k]) {
+                                case '"':  buf[oi++] = '"'; break;
+                                case '\\': buf[oi++] = '\\'; break;
+                                case '/':  buf[oi++] = '/'; break;
+                                case 'b':  buf[oi++] = '\b'; break;
+                                case 'f':  buf[oi++] = '\f'; break;
+                                case 'n':  buf[oi++] = '\n'; break;
+                                case 'r':  buf[oi++] = '\r'; break;
+                                case 't':  buf[oi++] = '\t'; break;
+                                case 'u': {
+                                    uint32_t u1 = 0;
+                                    (void)pe_jp_hex4(p->s, end_pos, k + 1, &u1);
+                                    k += 4;
+                                    uint32_t cp = u1;
+                                    if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                                        uint32_t u2 = 0;
+                                        (void)pe_jp_hex4(p->s, end_pos, k + 3, &u2);
+                                        k += 6;
+                                        cp = 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u));
+                                    }
+                                    oi += pe_jp_emit_utf8(buf + oi, cp);
+                                    break;
+                                }
+                                default:   buf[oi++] = (char)p->s[k]; break;
+                            }
+                        } else {
+                            buf[oi++] = (char)p->s[k];
+                        }
+                    }
+                    buf[oi] = '\0';
+                    if (out_len) *out_len = oi;
+                }
+                *out_str = buf;
+            }
+            return true;
+        }
+        if (c < 0x20u) return false;
+        if (c == '\\') {
+            has_esc = true;
+            if (p->pos >= p->len) return false;
+            uint8_t e = p->s[p->pos++];
+            if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                continue;
+            } else if (e == 'u') {
+                uint32_t u1 = 0;
+                if (!pe_jp_hex4(p->s, p->len, p->pos, &u1)) return false;
+                p->pos += 4;
+                if (u1 >= 0xDC00u && u1 <= 0xDFFFu) return false; /* lone low surrogate */
+                if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
+                    if (p->pos + 6 > p->len || p->s[p->pos] != '\\' || p->s[p->pos + 1] != 'u') {
+                        return false; /* lone high surrogate */
+                    }
+                    uint32_t u2 = 0;
+                    if (!pe_jp_hex4(p->s, p->len, p->pos + 2, &u2)) return false;
+                    if (u2 < 0xDC00u || u2 > 0xDFFFu) return false;
+                    p->pos += 6;
+                }
+            } else {
+                return false;
+            }
+        } else if (c >= 0x80u) {
+            /* Strict RFC 3629 UTF-8 validation */
+            if (c >= 0xC2u && c <= 0xDFu) {
+                if (p->pos >= p->len || (p->s[p->pos] & 0xC0u) != 0x80u) return false;
+                p->pos++;
+            } else if (c == 0xE0u) {
+                if (p->pos + 2 > p->len) return false;
+                uint8_t c1 = p->s[p->pos], c2 = p->s[p->pos + 1];
+                if (c1 < 0xA0u || c1 > 0xBFu || (c2 & 0xC0u) != 0x80u) return false;
+                p->pos += 2;
+            } else if ((c >= 0xE1u && c <= 0xECu) || (c >= 0xEEu && c <= 0xEFu)) {
+                if (p->pos + 2 > p->len) return false;
+                if ((p->s[p->pos] & 0xC0u) != 0x80u || (p->s[p->pos + 1] & 0xC0u) != 0x80u) return false;
+                p->pos += 2;
+            } else if (c == 0xEDu) {
+                if (p->pos + 2 > p->len) return false;
+                uint8_t c1 = p->s[p->pos], c2 = p->s[p->pos + 1];
+                if (c1 < 0x80u || c1 > 0x9Fu || (c2 & 0xC0u) != 0x80u) return false; /* rejects surrogates */
+                p->pos += 2;
+            } else if (c == 0xF0u) {
+                if (p->pos + 3 > p->len) return false;
+                uint8_t c1 = p->s[p->pos], c2 = p->s[p->pos + 1], c3 = p->s[p->pos + 2];
+                if (c1 < 0x90u || c1 > 0xBFu || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+                p->pos += 3;
+            } else if (c >= 0xF1u && c <= 0xF3u) {
+                if (p->pos + 3 > p->len) return false;
+                if ((p->s[p->pos] & 0xC0u) != 0x80u || (p->s[p->pos + 1] & 0xC0u) != 0x80u ||
+                    (p->s[p->pos + 2] & 0xC0u) != 0x80u) return false;
+                p->pos += 3;
+            } else if (c == 0xF4u) {
+                if (p->pos + 3 > p->len) return false;
+                uint8_t c1 = p->s[p->pos], c2 = p->s[p->pos + 1], c3 = p->s[p->pos + 2];
+                if (c1 < 0x80u || c1 > 0x8Fu || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+                p->pos += 3;
+            } else {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+static bool pe_jp_number(PeJsonParser *p, bool *out_is_int, int64_t *out_val) {
+    size_t start = p->pos;
+    bool neg = false;
+    if (p->pos < p->len && p->s[p->pos] == '-') { neg = true; p->pos++; }
+    if (p->pos >= p->len) return false;
+    uint64_t acc = 0;
+    uint64_t limit = neg ? (1ULL << 63) : ((1ULL << 63) - 1ULL);
+    bool overflow = false;
+    if (p->s[p->pos] == '0') {
+        p->pos++;
+    } else if (p->s[p->pos] >= '1' && p->s[p->pos] <= '9') {
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') {
+            uint64_t d = (uint64_t)(p->s[p->pos++] - '0');
+            if (!overflow) {
+                if (acc > (limit - d) / 10ULL) overflow = true;
+                else acc = acc * 10ULL + d;
+            }
+        }
+    } else {
+        return false;
+    }
+    bool is_float = false;
+    if (p->pos < p->len && p->s[p->pos] == '.') {
+        is_float = true;
+        p->pos++;
+        if (p->pos >= p->len || p->s[p->pos] < '0' || p->s[p->pos] > '9') return false;
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    }
+    if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        is_float = true;
+        p->pos++;
+        if (p->pos < p->len && (p->s[p->pos] == '+' || p->s[p->pos] == '-')) p->pos++;
+        if (p->pos >= p->len || p->s[p->pos] < '0' || p->s[p->pos] > '9') return false;
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    }
+    if (p->pos == start) return false;
+    if (out_is_int) *out_is_int = (!is_float && !overflow);
+    if (out_val) *out_val = overflow ? 0 : (neg ? (int64_t)(0ULL - acc) : (int64_t)acc);
+    return true;
+}
+
+static bool pe_jp_value(PeJsonParser *p, int64_t *out_kind, bool *out_is_int, int64_t *out_int,
+                        PeJsonDoc *top_doc);
+
+static bool pe_jp_value(PeJsonParser *p, int64_t *out_kind, bool *out_is_int, int64_t *out_int,
+                        PeJsonDoc *top_doc) {
+    if (out_is_int) *out_is_int = false;
+    if (out_int) *out_int = 0;
+    pe_jp_ws(p);
+    if (p->pos >= p->len || p->depth > 512) return false;
+    uint8_t c = p->s[p->pos];
+    if (c == 'n') {
+        if (p->pos + 4 <= p->len && memcmp(p->s + p->pos, "null", 4) == 0) {
+            p->pos += 4; if (out_kind) *out_kind = 1; return true;
+        }
+        return false;
+    }
+    if (c == 't') {
+        if (p->pos + 4 <= p->len && memcmp(p->s + p->pos, "true", 4) == 0) {
+            p->pos += 4; if (out_kind) *out_kind = 2; return true;
+        }
+        return false;
+    }
+    if (c == 'f') {
+        if (p->pos + 5 <= p->len && memcmp(p->s + p->pos, "false", 5) == 0) {
+            p->pos += 5; if (out_kind) *out_kind = 2; return true;
+        }
+        return false;
+    }
+    if (c == '"') {
+        if (out_kind) *out_kind = 4;
+        return pe_jp_string(p, NULL, NULL);
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        if (out_kind) *out_kind = 3;
+        return pe_jp_number(p, out_is_int, out_int);
+    }
+    if (c == '[') {
+        if (p->depth >= 512) return false;
+        if (out_kind) *out_kind = 5;
+        p->pos++;
+        p->depth++;
+        pe_jp_ws(p);
+        if (p->pos < p->len && p->s[p->pos] == ']') { p->pos++; p->depth--; return true; }
+        size_t cap = 0;
+        for (;;) {
+            bool elem_is_int = false;
+            int64_t elem_val = 0;
+            if (!pe_jp_value(p, NULL, &elem_is_int, &elem_val, NULL)) return false;
+            if (top_doc) {
+                if (top_doc->entry_count == cap) {
+                    cap = cap ? cap * 2 : 16;
+                    top_doc->entries = (PeJsonEntry *)realloc(top_doc->entries, cap * sizeof(PeJsonEntry));
+                }
+                top_doc->entries[top_doc->entry_count].key = NULL;
+                top_doc->entries[top_doc->entry_count].key_len = 0;
+                top_doc->entries[top_doc->entry_count].val = elem_val;
+                top_doc->entries[top_doc->entry_count].is_int = elem_is_int;
+                top_doc->entry_count++;
+                top_doc->len++;
+            }
+            pe_jp_ws(p);
+            if (p->pos >= p->len) return false;
+            if (p->s[p->pos] == ',') { p->pos++; continue; }
+            if (p->s[p->pos] == ']') { p->pos++; p->depth--; return true; }
+            return false;
+        }
+    }
+    if (c == '{') {
+        if (p->depth >= 512) return false;
+        if (out_kind) *out_kind = 6;
+        p->pos++;
+        p->depth++;
+        pe_jp_ws(p);
+        if (p->pos < p->len && p->s[p->pos] == '}') { p->pos++; p->depth--; return true; }
+        size_t cap = 0;
+        for (;;) {
+            pe_jp_ws(p);
+            char *key = NULL;
+            size_t key_len = 0;
+            if (!pe_jp_string(p, top_doc ? &key : NULL, top_doc ? &key_len : NULL)) { free(key); return false; }
+            pe_jp_ws(p);
+            if (p->pos >= p->len || p->s[p->pos] != ':') { free(key); return false; }
+            p->pos++;
+            bool val_is_int = false;
+            int64_t val_int = 0;
+            if (!pe_jp_value(p, NULL, &val_is_int, &val_int, NULL)) { free(key); return false; }
+            if (top_doc) {
+                if (top_doc->entry_count == cap) {
+                    cap = cap ? cap * 2 : 16;
+                    top_doc->entries = (PeJsonEntry *)realloc(top_doc->entries, cap * sizeof(PeJsonEntry));
+                }
+                top_doc->entries[top_doc->entry_count].key = key;
+                top_doc->entries[top_doc->entry_count].key_len = key_len;
+                top_doc->entries[top_doc->entry_count].val = val_int;
+                top_doc->entries[top_doc->entry_count].is_int = val_is_int;
+                top_doc->entry_count++;
+                top_doc->len++;
+            } else {
+                free(key);
+            }
+            pe_jp_ws(p);
+            if (p->pos >= p->len) return false;
+            if (p->s[p->pos] == ',') { p->pos++; continue; }
+            if (p->s[p->pos] == '}') { p->pos++; p->depth--; return true; }
+            return false;
+        }
+    }
+    return false;
+}
+
+static PeJsonDoc *pe_ref_json_parse(PeCtx *ctx, const uint8_t *data, size_t len) {
+    PeJsonDoc *doc = (PeJsonDoc *)calloc(1, sizeof(PeJsonDoc));
+    pe_track_alloc(ctx, 6, doc);
+    PeJsonParser jp = { data, len, 0, 0 };
+    int64_t kind = 0;
+    if (pe_jp_value(&jp, &kind, NULL, NULL, doc)) {
+        pe_jp_ws(&jp);
+        if (jp.pos == jp.len) {
+            doc->valid = true;
+            doc->kind = kind;
+            return doc;
+        }
+    }
+    doc->valid = false;
+    doc->kind = 0;
+    doc->len = 0;
+    return doc;
 }
 
 static void pe_stdout_append(TasPEResult *res, const char *data, size_t len) {
@@ -2718,6 +3426,7 @@ static PeVal pe_clone_val(PeCtx *ctx, PeVal v) {
         PeBytes *src = v.u.bytes;
         PeBytes *dst = (PeBytes *)calloc(1, sizeof(PeBytes));
         dst->len = src->len;
+        dst->cap = src->len;
         if (src->len > 0) {
             dst->data = (uint8_t *)malloc(src->len);
             memcpy(dst->data, src->data, src->len);
@@ -2726,6 +3435,37 @@ static PeVal pe_clone_val(PeCtx *ctx, PeVal v) {
         PeVal out;
         out.kind = VAL_BYTES;
         out.u.bytes = dst;
+        return out;
+    }
+    if (v.kind == VAL_HASHMAP && v.u.map) {
+        PeHashMap *src = v.u.map;
+        PeHashMap *dst = (PeHashMap *)calloc(1, sizeof(PeHashMap));
+        dst->cap = src->cap;
+        dst->len = src->len;
+        dst->used = src->used;
+        if (src->cap > 0) {
+            dst->slots = (PeMapSlot *)malloc(src->cap * sizeof(PeMapSlot));
+            memcpy(dst->slots, src->slots, src->cap * sizeof(PeMapSlot));
+        }
+        pe_track_alloc(ctx, 4, dst);
+        PeVal out;
+        out.kind = VAL_HASHMAP;
+        out.u.map = dst;
+        return out;
+    }
+    if (v.kind == VAL_BINARY_HEAP && v.u.heap) {
+        PeBinaryHeap *src = v.u.heap;
+        PeBinaryHeap *dst = (PeBinaryHeap *)calloc(1, sizeof(PeBinaryHeap));
+        dst->len = src->len;
+        dst->cap = src->len;
+        if (src->len > 0) {
+            dst->data = (int64_t *)malloc(src->len * sizeof(int64_t));
+            memcpy(dst->data, src->data, src->len * sizeof(int64_t));
+        }
+        pe_track_alloc(ctx, 5, dst);
+        PeVal out;
+        out.kind = VAL_BINARY_HEAP;
+        out.u.heap = dst;
         return out;
     }
     return v;
@@ -3234,6 +3974,14 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
             PeVal l = pe_eval_expr(ctx, e->u.binop.left, frame_base);
             PeVal r = pe_eval_expr(ctx, e->u.binop.right, frame_base);
             if (ctx->failed) return res;
+            if (l.kind == VAL_STR && r.kind == VAL_STR) {
+                if (e->u.binop.op == TAS_OP_EQ) {
+                    res.kind = VAL_BOOL; res.u.b = (strcmp(l.u.str, r.u.str) == 0); return res;
+                }
+                if (e->u.binop.op == TAS_OP_NE) {
+                    res.kind = VAL_BOOL; res.u.b = (strcmp(l.u.str, r.u.str) != 0); return res;
+                }
+            }
             int64_t a = l.u.i64, b = r.u.i64;
             switch (e->u.binop.op) {
                 case TAS_OP_ADD:    res.kind = VAL_I64;  res.u.i64 = (int64_t)((uint64_t)a + (uint64_t)b); break;
@@ -3303,6 +4051,71 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
             TasExpr *recv = e->u.method_call.receiver;
             const char *m = e->u.method_call.method;
 
+            /* Qualified std.<mod>.<fn>(...) calls */
+            if (recv->kind == TAS_EXPR_FIELD && is_var(recv->u.field.receiver, "std")) {
+                const char *mod = recv->u.field.field;
+                if (strcmp(mod, "hash") == 0 && strcmp(m, "crc32c") == 0 &&
+                    e->u.method_call.arg_count == 1) {
+                    PeVal bv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed || bv.kind != VAL_BYTES) { pe_fail(ctx, e->line, "crc32c expects Bytes"); return res; }
+                    res.kind = VAL_I64;
+                    res.u.i64 = pe_ref_crc32c(bv.u.bytes->data, bv.u.bytes->len);
+                    return res;
+                }
+                if (strcmp(mod, "crypto") == 0 && strcmp(m, "sha256_hex") == 0 &&
+                    e->u.method_call.arg_count == 1) {
+                    PeVal bv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed || bv.kind != VAL_BYTES) { pe_fail(ctx, e->line, "sha256_hex expects Bytes"); return res; }
+                    res.kind = VAL_STR;
+                    res.u.str = pe_ref_sha256_hex(ctx, bv.u.bytes->data, bv.u.bytes->len);
+                    return res;
+                }
+                if (strcmp(mod, "encoding") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal bv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed || bv.kind != VAL_BYTES) { pe_fail(ctx, e->line, "base64 expects Bytes"); return res; }
+                    if (strcmp(m, "base64_encode") == 0) {
+                        res.kind = VAL_BYTES;
+                        res.u.bytes = pe_ref_b64_encode(ctx, bv.u.bytes->data, bv.u.bytes->len);
+                        return res;
+                    }
+                    if (strcmp(m, "base64_decode") == 0) {
+                        res.kind = VAL_BYTES;
+                        res.u.bytes = pe_ref_b64_decode(ctx, bv.u.bytes->data, bv.u.bytes->len);
+                        return res;
+                    }
+                }
+                if (strcmp(mod, "sort") == 0 && strcmp(m, "i64") == 0 &&
+                    e->u.method_call.arg_count == 1) {
+                    PeVal vv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed || vv.kind != VAL_VEC_I64) { pe_fail(ctx, e->line, "std.sort.i64 expects Vec[i64]"); return res; }
+                    if (vv.u.vec->len > 1) {
+                        qsort(vv.u.vec->data, vv.u.vec->len, sizeof(int64_t), pe_cmp_i64);
+                    }
+                    return res;
+                }
+                if (strcmp(mod, "json") == 0 && strcmp(m, "parse") == 0 &&
+                    e->u.method_call.arg_count == 1) {
+                    PeVal rv0 = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed) return res;
+                    if (rv0.kind == VAL_BYTES) {
+                        res.kind = VAL_JSON_DOC;
+                        res.u.jdoc = pe_ref_json_parse(ctx, rv0.u.bytes->data, rv0.u.bytes->len);
+                        return res;
+                    }
+                    if (rv0.kind == VAL_STR) {
+                        res.kind = VAL_JSON_DOC;
+                        res.u.jdoc = pe_ref_json_parse(ctx, (const uint8_t *)rv0.u.str, strlen(rv0.u.str));
+                        return res;
+                    }
+                    pe_fail(ctx, e->line, "std.json.parse expects Bytes or str");
+                    return res;
+                }
+                if (strcmp(mod, "io") == 0 && strcmp(m, "read_file") == 0) {
+                    pe_fail(ctx, e->line, "std.io.read_file is dynamic (not evaluable in pure PE)");
+                    return res;
+                }
+            }
+
             /* Static constructors & runtime intrinsics */
             if (recv->kind == TAS_EXPR_VAR) {
                 const char *rn = recv->u.var_name;
@@ -3320,15 +4133,48 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                     res.u.vec = v;
                     return res;
                 }
-                if (strcmp(rn, "Bytes") == 0 && strcmp(m, "zeroed") == 0 &&
-                    e->u.method_call.arg_count == 1) {
-                    PeVal n = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                if (strcmp(rn, "Bytes") == 0) {
                     PeBytes *by = (PeBytes *)calloc(1, sizeof(PeBytes));
-                    by->len = n.u.i64 > 0 ? (size_t)n.u.i64 : 0;
-                    if (by->len > 0) by->data = (uint8_t *)calloc(by->len, 1);
+                    if (strcmp(m, "zeroed") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal n = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        by->len = n.u.i64 > 0 ? (size_t)n.u.i64 : 0;
+                        by->cap = by->len;
+                        if (by->len > 0) by->data = (uint8_t *)calloc(by->len, 1);
+                    } else if (strcmp(m, "with_capacity") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal cap = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (cap.u.i64 > 0) {
+                            by->cap = (size_t)cap.u.i64;
+                            by->data = (uint8_t *)malloc(by->cap);
+                        }
+                    }
                     pe_track_alloc(ctx, 1, by);
                     res.kind = VAL_BYTES;
                     res.u.bytes = by;
+                    return res;
+                }
+                if (strcmp(rn, "HashMap") == 0) {
+                    PeHashMap *mp = (PeHashMap *)calloc(1, sizeof(PeHashMap));
+                    if (strcmp(m, "with_capacity") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal cap = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (cap.u.i64 > 0) pe_map_rehash(mp, (size_t)cap.u.i64 * 2);
+                    }
+                    pe_track_alloc(ctx, 4, mp);
+                    res.kind = VAL_HASHMAP;
+                    res.u.map = mp;
+                    return res;
+                }
+                if (strcmp(rn, "BinaryHeap") == 0) {
+                    PeBinaryHeap *hp = (PeBinaryHeap *)calloc(1, sizeof(PeBinaryHeap));
+                    if (strcmp(m, "with_capacity") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal cap = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (cap.u.i64 > 0) {
+                            hp->cap = (size_t)cap.u.i64;
+                            hp->data = (int64_t *)malloc(hp->cap * sizeof(int64_t));
+                        }
+                    }
+                    pe_track_alloc(ctx, 5, hp);
+                    res.kind = VAL_BINARY_HEAP;
+                    res.u.heap = hp;
                     return res;
                 }
                 if (strcmp(rn, "Clock") == 0 && strcmp(m, "now") == 0) {
@@ -3361,7 +4207,7 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                 }
             }
 
-            /* Instance methods on Vec / Bytes */
+            /* Instance methods on Vec / Bytes / HashMap / BinaryHeap / JsonDoc */
             PeVal rv = pe_eval_expr(ctx, recv, frame_base);
             if (ctx->failed) return res;
             if (rv.kind == VAL_VEC_I64) {
@@ -3381,10 +4227,118 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                     res.u.i64 = (int64_t)v->len;
                     return res;
                 }
-            } else if (rv.kind == VAL_BYTES && strcmp(m, "len") == 0) {
-                res.kind = VAL_I64;
-                res.u.i64 = (int64_t)rv.u.bytes->len;
-                return res;
+            } else if (rv.kind == VAL_BYTES) {
+                PeBytes *by = rv.u.bytes;
+                if (strcmp(m, "len") == 0) {
+                    res.kind = VAL_I64;
+                    res.u.i64 = (int64_t)by->len;
+                    return res;
+                }
+                if (strcmp(m, "push") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal x = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (by->len == by->cap) {
+                        size_t nc = by->cap ? by->cap * 2 : 16;
+                        by->data = (uint8_t *)realloc(by->data, nc);
+                        by->cap = nc;
+                    }
+                    by->data[by->len++] = (uint8_t)(x.u.i64 & 255);
+                    return res;
+                }
+            } else if (rv.kind == VAL_HASHMAP) {
+                PeHashMap *mp = rv.u.map;
+                if (strcmp(m, "insert") == 0 && e->u.method_call.arg_count == 2) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    PeVal v = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                    pe_map_insert(mp, k.u.i64, v.u.i64);
+                    return res;
+                }
+                if (strcmp(m, "get") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    int64_t out_v = 0;
+                    (void)pe_map_find(mp, k.u.i64, &out_v);
+                    res.kind = VAL_I64; res.u.i64 = out_v;
+                    return res;
+                }
+                if (strcmp(m, "get_or") == 0 && e->u.method_call.arg_count == 2) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    PeVal def = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                    int64_t out_v = def.u.i64;
+                    (void)pe_map_find(mp, k.u.i64, &out_v);
+                    res.kind = VAL_I64; res.u.i64 = out_v;
+                    return res;
+                }
+                if (strcmp(m, "contains") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    res.kind = VAL_BOOL; res.u.b = pe_map_find(mp, k.u.i64, NULL);
+                    return res;
+                }
+                if (strcmp(m, "remove") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    res.kind = VAL_BOOL; res.u.b = pe_map_remove(mp, k.u.i64);
+                    return res;
+                }
+                if (strcmp(m, "len") == 0) {
+                    res.kind = VAL_I64; res.u.i64 = (int64_t)mp->len;
+                    return res;
+                }
+            } else if (rv.kind == VAL_BINARY_HEAP) {
+                PeBinaryHeap *hp = rv.u.heap;
+                if (strcmp(m, "push") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal v = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    pe_heap_push(hp, v.u.i64);
+                    return res;
+                }
+                if (strcmp(m, "pop") == 0) {
+                    res.kind = VAL_I64; res.u.i64 = pe_heap_pop(hp);
+                    return res;
+                }
+                if (strcmp(m, "peek") == 0) {
+                    res.kind = VAL_I64; res.u.i64 = hp->len > 0 ? hp->data[0] : 0;
+                    return res;
+                }
+                if (strcmp(m, "len") == 0) {
+                    res.kind = VAL_I64; res.u.i64 = (int64_t)hp->len;
+                    return res;
+                }
+            } else if (rv.kind == VAL_JSON_DOC) {
+                PeJsonDoc *doc = rv.u.jdoc;
+                if (strcmp(m, "is_valid") == 0) {
+                    res.kind = VAL_BOOL; res.u.b = doc->valid;
+                    return res;
+                }
+                if (strcmp(m, "len") == 0) {
+                    res.kind = VAL_I64; res.u.i64 = doc->len;
+                    return res;
+                }
+                if (strcmp(m, "kind") == 0) {
+                    res.kind = VAL_I64; res.u.i64 = doc->kind;
+                    return res;
+                }
+                if (strcmp(m, "get_i64") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal kv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    res.kind = VAL_I64; res.u.i64 = 0;
+                    if (doc->valid && doc->kind == 6 && kv.kind == VAL_STR) {
+                        size_t qlen = strlen(kv.u.str);
+                        for (size_t i = 0; i < doc->entry_count; i++) {
+                            if (doc->entries[i].key && doc->entries[i].key_len == qlen &&
+                                memcmp(doc->entries[i].key, kv.u.str, qlen) == 0 &&
+                                doc->entries[i].is_int) {
+                                res.u.i64 = doc->entries[i].val;
+                                break;
+                            }
+                        }
+                    }
+                    return res;
+                }
+                if (strcmp(m, "at_i64") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal iv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    res.kind = VAL_I64; res.u.i64 = 0;
+                    if (doc->valid && doc->kind == 5 && iv.u.i64 >= 0 &&
+                        (size_t)iv.u.i64 < doc->entry_count && doc->entries[iv.u.i64].is_int) {
+                        res.u.i64 = doc->entries[iv.u.i64].val;
+                    }
+                    return res;
+                }
             }
             pe_fail(ctx, e->line, "unknown method '.%s()'", m);
             return res;
@@ -3606,20 +4560,13 @@ static PeVal pe_call_fn(PeCtx *ctx, const TasFn *fn, const PeVal *args,
 
 bool tas_supercompile_pe(TasProgram *prog, TasTrace *trace, TasPEResult *out) {
     memset(out, 0, sizeof(*out));
-    /* Dynamic CLI args check (also works when called without stage12) */
-    bool uses_args = prog->uses_args;
-    if (!uses_args) {
-        for (size_t i = 0; i < prog->fn_count; i++) {
-            if (block_uses_runtime_args(&prog->fns[i].body)) {
-                uses_args = true;
-                prog->uses_args = true;
-                break;
-            }
-        }
-    }
-    if (uses_args) {
-        snprintf(out->error, sizeof(out->error), "uses runtime CLI args (dynamic program)");
-        tas_trace_add(trace, 3, "Any%/PE-Dynamic", "runtime CLI args detected -> native C11 backend");
+    /* Dynamic CLI args & std.io check (also works when called without stage12) */
+    tas_scan_dynamic_effects(prog);
+    if (prog->uses_args || prog->uses_io) {
+        snprintf(out->error, sizeof(out->error), "%s",
+                 prog->uses_io ? "uses std.io runtime I/O (dynamic program)"
+                               : "uses runtime CLI args (dynamic program)");
+        tas_trace_add(trace, 3, "Any%/PE-Dynamic", "%s -> native C11 backend", out->error);
         return false;
     }
 

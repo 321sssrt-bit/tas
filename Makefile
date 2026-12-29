@@ -15,7 +15,7 @@ SRCS := src/ast.c \
 OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
 HDRS := src/tas.h src/backend.h
 
-.PHONY: all test bench clean
+.PHONY: all test bench bench-stdlib clean
 
 all: $(BIN)
 
@@ -32,10 +32,14 @@ test: $(BIN)
 	@./$(BIN) test tests/core_tests.tas
 	@./$(BIN) test tests/perturbed_tests.tas
 	@./$(BIN) test tests/adversarial_tests.tas
+	@./$(BIN) test tests/stdlib_tests.tas
 	@bash tests/run_diff_tests.sh ./$(BIN)
 
 bench: $(BIN)
 	@bash bench/run_bench.sh
+
+bench-stdlib: $(BIN)
+	@bash bench/run_stdlib.sh
 
 clean:
 	rm -rf $(BUILD) bench/bin
