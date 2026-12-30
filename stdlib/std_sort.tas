@@ -1,4 +1,7 @@
 // TAS Route B — std.sort.i64 (L1 IPS4o 7+12+12 + General 64-bit Signed MSD/LSD Radix Sort)
+//
+// Zero-mul address arithmetic (<< 2 / << 3 / << 8), pointer-walk hot loops, and inlined 256B NEON
+// block copies inside IPS4o (eliminating ~187k out-of-line __tas_memcpy calls on 2M elements).
 
 use "rt_alloc.tas"
 use "rt_vec_bytes.tas"
@@ -6,15 +9,15 @@ use "rt_vec_bytes.tas"
 fn sort_isort_i64(a: i64, n: i64) {
     var i: i64 = 1
     while i < n {
-        let x = __tas_load_i64(a + i * 8)
+        let x = __tas_load_i64(a + (i << 3))
         var j = i
         while j > 0 {
-            let prev = __tas_load_i64(a + (j - 1) * 8)
+            let prev = __tas_load_i64(a + ((j - 1) << 3))
             if prev <= x { break }
-            __tas_store_i64(a + j * 8, prev)
+            __tas_store_i64(a + (j << 3), prev)
             j -= 1
         }
-        __tas_store_i64(a + j * 8, x)
+        __tas_store_i64(a + (j << 3), x)
         i += 1
     }
 }
@@ -29,37 +32,50 @@ fn sort_lsd_12_12(a: i64, n: i64, tmp: i64) {
     let c1 = __tas_alloca(16384)
     __tas_memzero(c0, 16384)
     __tas_memzero(c1, 16384)
-    for i in 0..n {
-        let u = __tas_load_i64(a + i * 8)
-        let b0 = (u & 4095) * 4
-        let b1 = (ushr(u, 12) & 4095) * 4
-        __tas_store_u32(c0 + b0, __tas_load_u32(c0 + b0) + 1)
-        __tas_store_u32(c1 + b1, __tas_load_u32(c1 + b1) + 1)
+
+    let a_end = a + (n << 3)
+    var pa = a
+    while pa < a_end {
+        let u = __tas_load_i64(pa)
+        let p0 = c0 + ((u & 4095) << 2)
+        __tas_store_u32(p0, __tas_load_u32(p0) + 1)
+        let p1 = c1 + ((ushr(u, 12) & 4095) << 2)
+        __tas_store_u32(p1, __tas_load_u32(p1) + 1)
+        pa += 8
     }
-    var p0: i64 = 0
-    var p1: i64 = 0
-    for k in 0..4096 {
-        let off = k * 4
-        let t0 = __tas_load_u32(c0 + off)
-        __tas_store_u32(c0 + off, p0)
-        p0 += t0
-        let t1 = __tas_load_u32(c1 + off)
-        __tas_store_u32(c1 + off, p1)
-        p1 += t1
+
+    var s0: i64 = 0
+    var s1: i64 = 0
+    var k: i64 = 0
+    while k < 16384 {
+        let t0 = __tas_load_u32(c0 + k)
+        __tas_store_u32(c0 + k, s0)
+        s0 += t0
+        let t1 = __tas_load_u32(c1 + k)
+        __tas_store_u32(c1 + k, s1)
+        s1 += t1
+        k += 4
     }
-    for i in 0..n {
-        let x = __tas_load_i64(a + i * 8)
-        let off = (x & 4095) * 4
-        let pos = __tas_load_u32(c0 + off)
-        __tas_store_u32(c0 + off, pos + 1)
-        __tas_store_i64(tmp + pos * 8, x)
+
+    pa = a
+    while pa < a_end {
+        let x = __tas_load_i64(pa)
+        let cp = c0 + ((x & 4095) << 2)
+        let pos = __tas_load_u32(cp)
+        __tas_store_u32(cp, pos + 1)
+        __tas_store_i64(tmp + (pos << 3), x)
+        pa += 8
     }
-    for i in 0..n {
-        let x = __tas_load_i64(tmp + i * 8)
-        let off = (ushr(x, 12) & 4095) * 4
-        let pos = __tas_load_u32(c1 + off)
-        __tas_store_u32(c1 + off, pos + 1)
-        __tas_store_i64(a + pos * 8, x)
+
+    let tmp_end = tmp + (n << 3)
+    var pt = tmp
+    while pt < tmp_end {
+        let x = __tas_load_i64(pt)
+        let cp = c1 + ((ushr(x, 12) & 4095) << 2)
+        let pos = __tas_load_u32(cp)
+        __tas_store_u32(cp, pos + 1)
+        __tas_store_i64(a + (pos << 3), x)
+        pt += 8
     }
 }
 
@@ -70,8 +86,11 @@ fn sort_lsd_i64(a: i64, tmp: i64, n: i64, max_byte: i64) {
     }
     let first = __tas_load_i64(a)
     var diff: i64 = 0
-    for i in 1..n {
-        diff = diff | (__tas_load_i64(a + i * 8) ^ first)
+    var p = a + 8
+    let pend = a + (n << 3)
+    while p < pend {
+        diff = diff | (__tas_load_i64(p) ^ first)
+        p += 8
     }
     if diff == 0 { return }
     if max_byte <= 2 && ushr(diff, 24) == 0 {
@@ -83,7 +102,7 @@ fn sort_lsd_i64(a: i64, tmp: i64, n: i64, max_byte: i64) {
     var dst = tmp
     var b: i64 = 0
     while b <= max_byte {
-        let sh = b * 8
+        let sh = b << 3
         if (ushr(diff, sh) & 255) == 0 {
             b += 1
             continue
@@ -91,23 +110,29 @@ fn sort_lsd_i64(a: i64, tmp: i64, n: i64, max_byte: i64) {
         var xorm: i64 = 0
         if b == 7 { xorm = 0x80 }
         __tas_memzero(cnt, 1024)
-        for i in 0..n {
-            let dig = ((ushr(__tas_load_i64(src + i * 8), sh) & 255) ^ xorm) * 4
+        var ps = src
+        let s_end = src + (n << 3)
+        while ps < s_end {
+            let dig = ((ushr(__tas_load_i64(ps), sh) & 255) ^ xorm) << 2
             __tas_store_u32(cnt + dig, __tas_load_u32(cnt + dig) + 1)
+            ps += 8
         }
         var pos: i64 = 0
-        for k in 0..256 {
-            let off = k * 4
-            let c = __tas_load_u32(cnt + off)
-            __tas_store_u32(cnt + off, pos)
+        var ko: i64 = 0
+        while ko < 1024 {
+            let c = __tas_load_u32(cnt + ko)
+            __tas_store_u32(cnt + ko, pos)
             pos += c
+            ko += 4
         }
-        for i in 0..n {
-            let v = __tas_load_i64(src + i * 8)
-            let off = ((ushr(v, sh) & 255) ^ xorm) * 4
-            let p = __tas_load_u32(cnt + off)
-            __tas_store_u32(cnt + off, p + 1)
-            __tas_store_i64(dst + p * 8, v)
+        ps = src
+        while ps < s_end {
+            let v = __tas_load_i64(ps)
+            let cp = cnt + (((ushr(v, sh) & 255) ^ xorm) << 2)
+            let idx = __tas_load_u32(cp)
+            __tas_store_u32(cp, idx + 1)
+            __tas_store_i64(dst + (idx << 3), v)
+            ps += 8
         }
         let sw = src
         src = dst
@@ -115,7 +140,7 @@ fn sort_lsd_i64(a: i64, tmp: i64, n: i64, max_byte: i64) {
         b += 1
     }
     if src != a {
-        __tas_memcpy(a, src, n * 8)
+        __tas_memcpy(a, src, n << 3)
     }
 }
 
@@ -130,19 +155,24 @@ fn sort_msd_i64(a: i64, n: i64, byte_idx0: i64, scratch: i64, scratch_cap: i64) 
             sort_lsd_i64(a, scratch, n, byte_idx)
             return
         }
-        let sh = byte_idx * 8
+        let sh = byte_idx << 3
         var xorm: i64 = 0
         if byte_idx == 7 { xorm = 0x80 }
 
         let cnt = __tas_alloca(2048) // 256 x i64
         __tas_memzero(cnt, 2048)
-        for i in 0..n {
-            let d = (ushr(__tas_load_i64(a + i * 8), sh) & 255) ^ xorm
-            __tas_store_i64(cnt + d * 8, __tas_load_i64(cnt + d * 8) + 1)
+        var pa = a
+        let a_end = a + (n << 3)
+        while pa < a_end {
+            let d = ((ushr(__tas_load_i64(pa), sh) & 255) ^ xorm) << 3
+            __tas_store_i64(cnt + d, __tas_load_i64(cnt + d) + 1)
+            pa += 8
         }
         var non_empty: i64 = 0
-        for k in 0..256 {
-            if __tas_load_i64(cnt + k * 8) != 0 { non_empty += 1 }
+        var ko: i64 = 0
+        while ko < 2048 {
+            if __tas_load_i64(cnt + ko) != 0 { non_empty += 1 }
+            ko += 8
         }
         if non_empty <= 1 {
             byte_idx -= 1
@@ -152,45 +182,47 @@ fn sort_msd_i64(a: i64, n: i64, byte_idx0: i64, scratch: i64, scratch_cap: i64) 
         let cur = __tas_alloca(2048)
         let end = __tas_alloca(2048)
         var p: i64 = 0
-        for k in 0..256 {
-            let ko = k * 8
+        ko = 0
+        while ko < 2048 {
             __tas_store_i64(off + ko, p)
             __tas_store_i64(cur + ko, p)
             p += __tas_load_i64(cnt + ko)
             __tas_store_i64(end + ko, p)
+            ko += 8
         }
         for k in 0..256 {
-            let ko = k * 8
-            let ek = __tas_load_i64(end + ko)
-            while __tas_load_i64(cur + ko) < ek {
-                let ck = __tas_load_i64(cur + ko)
-                var v = __tas_load_i64(a + ck * 8)
+            let ko2 = k << 3
+            let ek = __tas_load_i64(end + ko2)
+            while __tas_load_i64(cur + ko2) < ek {
+                let ck = __tas_load_i64(cur + ko2)
+                var v = __tas_load_i64(a + (ck << 3))
                 var b = (ushr(v, sh) & 255) ^ xorm
                 if b == k {
-                    __tas_store_i64(cur + ko, ck + 1)
+                    __tas_store_i64(cur + ko2, ck + 1)
                 } else {
                     while b != k {
-                        let bo = b * 8
+                        let bo = b << 3
                         let cb = __tas_load_i64(cur + bo)
-                        let t = __tas_load_i64(a + cb * 8)
-                        __tas_store_i64(a + cb * 8, v)
+                        let t = __tas_load_i64(a + (cb << 3))
+                        __tas_store_i64(a + (cb << 3), v)
                         __tas_store_i64(cur + bo, cb + 1)
                         v = t
                         b = (ushr(v, sh) & 255) ^ xorm
                     }
-                    __tas_store_i64(a + ck * 8, v)
-                    __tas_store_i64(cur + ko, ck + 1)
+                    __tas_store_i64(a + (ck << 3), v)
+                    __tas_store_i64(cur + ko2, ck + 1)
                 }
             }
         }
         if byte_idx > 0 {
-            for k in 0..256 {
-                let ko = k * 8
+            ko = 0
+            while ko < 2048 {
                 let ck = __tas_load_i64(cnt + ko)
                 if ck > 1 {
                     let ok = __tas_load_i64(off + ko)
-                    sort_msd_i64(a + ok * 8, ck, byte_idx - 1, scratch, scratch_cap)
+                    sort_msd_i64(a + (ok << 3), ck, byte_idx - 1, scratch, scratch_cap)
                 }
+                ko += 8
             }
         }
         return
@@ -210,22 +242,34 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
     let owner = __tas_alloc(max_blks)
     var wblk: i64 = 0
 
-    for i in 0..n {
-        let x = __tas_load_i64(a + i * 8)
+    var pa = a
+    let a_end = a + (n << 3)
+    while pa < a_end {
+        let x = __tas_load_i64(pa)
         let d = ushr(x, 24) & 0x7F
         var c = __tas_load_u8(bcnt + d)
-        let dst_buf = buf + d * 256
-        __tas_store_i64(dst_buf + c * 8, x)
+        let dst_buf = buf + (d << 8)
+        __tas_store_i64(dst_buf + (c << 3), x)
         c += 1
         if c == 32 {
-            __tas_memcpy(a + (wblk << 8), dst_buf, 256)
+            // Inlined 256B NEON copy (zero function call)
+            let wp = a + (wblk << 8)
+            var co: i64 = 0
+            while co < 256 {
+                __tas_vstore(wp + co,      __tas_vload(dst_buf + co))
+                __tas_vstore(wp + co + 16, __tas_vload(dst_buf + co + 16))
+                __tas_vstore(wp + co + 32, __tas_vload(dst_buf + co + 32))
+                __tas_vstore(wp + co + 48, __tas_vload(dst_buf + co + 48))
+                co += 64
+            }
             __tas_store_u8(owner + wblk, d)
             wblk += 1
-            let ob = __tas_load_u32(out_blk_cnt + d * 4)
-            __tas_store_u32(out_blk_cnt + d * 4, ob + 1)
+            let obp = out_blk_cnt + (d << 2)
+            __tas_store_u32(obp, __tas_load_u32(obp) + 1)
             c = 0
         }
         __tas_store_u8(bcnt + d, c)
+        pa += 8
     }
 
     let bstart = __tas_alloca(1024) // 128 x i64
@@ -233,18 +277,18 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
     let bcur   = __tas_alloca(1024)
     var boff: i64 = 0
     for d in 0..128 {
-        let doff = d * 8
+        let doff = d << 3
         __tas_store_i64(bstart + doff, boff)
         __tas_store_i64(bcur + doff, boff)
-        boff += __tas_load_u32(out_blk_cnt + d * 4)
+        boff += __tas_load_u32(out_blk_cnt + (d << 2))
         __tas_store_i64(bend + doff, boff)
     }
 
-    // In-place cycle permutation of 32-element (256B) blocks
+    // In-place cycle permutation of 32-element (256B) blocks with inlined NEON 256B swap
     let ba = __tas_alloca(256)
     let bb = __tas_alloca(256)
     for d in 0..128 {
-        let doff = d * 8
+        let doff = d << 3
         let ed = __tas_load_i64(bend + doff)
         while __tas_load_i64(bcur + doff) < ed {
             let pos = __tas_load_i64(bcur + doff)
@@ -255,14 +299,37 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
             }
             var cp = ba
             var np = bb
-            __tas_memcpy(cp, a + (pos << 8), 256)
+            let pos_p = a + (pos << 8)
+            var co: i64 = 0
+            while co < 256 {
+                __tas_vstore(cp + co,      __tas_vload(pos_p + co))
+                __tas_vstore(cp + co + 16, __tas_vload(pos_p + co + 16))
+                __tas_vstore(cp + co + 32, __tas_vload(pos_p + co + 32))
+                __tas_vstore(cp + co + 48, __tas_vload(pos_p + co + 48))
+                co += 64
+            }
             while true {
-                let dsto = dst * 8
+                let dsto = dst << 3
                 let tgt = __tas_load_i64(bcur + dsto)
                 __tas_store_i64(bcur + dsto, tgt + 1)
                 let ndst = __tas_load_u8(owner + tgt)
-                __tas_memcpy(np, a + (tgt << 8), 256)
-                __tas_memcpy(a + (tgt << 8), cp, 256)
+                let tgt_p = a + (tgt << 8)
+                co = 0
+                while co < 256 {
+                    let v0 = __tas_vload(tgt_p + co)
+                    let v1 = __tas_vload(tgt_p + co + 16)
+                    let v2 = __tas_vload(tgt_p + co + 32)
+                    let v3 = __tas_vload(tgt_p + co + 48)
+                    __tas_vstore(tgt_p + co,      __tas_vload(cp + co))
+                    __tas_vstore(tgt_p + co + 16, __tas_vload(cp + co + 16))
+                    __tas_vstore(tgt_p + co + 32, __tas_vload(cp + co + 32))
+                    __tas_vstore(tgt_p + co + 48, __tas_vload(cp + co + 48))
+                    __tas_vstore(np + co,      v0)
+                    __tas_vstore(np + co + 16, v1)
+                    __tas_vstore(np + co + 32, v2)
+                    __tas_vstore(np + co + 48, v3)
+                    co += 64
+                }
                 __tas_store_u8(owner + tgt, dst)
                 let sw = cp
                 cp = np
@@ -270,7 +337,14 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
                 dst = ndst
                 if dst == d { break }
             }
-            __tas_memcpy(a + (pos << 8), cp, 256)
+            co = 0
+            while co < 256 {
+                __tas_vstore(pos_p + co,      __tas_vload(cp + co))
+                __tas_vstore(pos_p + co + 16, __tas_vload(cp + co + 16))
+                __tas_vstore(pos_p + co + 32, __tas_vload(cp + co + 32))
+                __tas_vstore(pos_p + co + 48, __tas_vload(cp + co + 48))
+                co += 64
+            }
             __tas_store_u8(owner + pos, d)
             __tas_store_i64(bcur + doff, pos + 1)
         }
@@ -283,25 +357,25 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
     var foff: i64 = 0
     var max_b: i64 = 0
     for d in 0..128 {
-        let doff = d * 8
+        let doff = d << 3
         __tas_store_i64(fstart + doff, foff)
-        let sz = (__tas_load_u32(out_blk_cnt + d * 4) << 5) + __tas_load_u8(bcnt + d)
+        let sz = (__tas_load_u32(out_blk_cnt + (d << 2)) << 5) + __tas_load_u8(bcnt + d)
         __tas_store_i64(fcnt + doff, sz)
         if sz > max_b { max_b = sz }
         foff += sz
     }
     var d: i64 = 127
     while d >= 0 {
-        let doff = d * 8
-        let full = __tas_load_u32(out_blk_cnt + d * 4) << 5
+        let doff = d << 3
+        let full = __tas_load_u32(out_blk_cnt + (d << 2)) << 5
         let soff = __tas_load_i64(bstart + doff) << 5
         let fs = __tas_load_i64(fstart + doff)
         if full > 0 && fs != soff {
-            __tas_memmove(a + fs * 8, a + soff * 8, full * 8)
+            __tas_memmove(a + (fs << 3), a + (soff << 3), full << 3)
         }
         let rem = __tas_load_u8(bcnt + d)
         if rem > 0 {
-            __tas_memcpy(a + (fs + full) * 8, buf + d * 256, rem * 8)
+            __tas_memcpy(a + ((fs + full) << 3), buf + (d << 8), rem << 3)
         }
         d -= 1
     }
@@ -309,12 +383,12 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
     var scap = max_b
     if scap > 65536 { scap = 65536 }
     if scap < 1 { scap = 1 }
-    let scratch = __tas_alloc(scap * 8)
+    let scratch = __tas_alloc(scap << 3)
     for k in 0..128 {
-        let ko = k * 8
+        let ko = k << 3
         let sz = __tas_load_i64(fcnt + ko)
         if sz <= 1 { continue }
-        let base = a + __tas_load_i64(fstart + ko) * 8
+        let base = a + (__tas_load_i64(fstart + ko) << 3)
         if sz <= 65536 {
             sort_lsd_12_12(base, sz, scratch)
         } else {
@@ -336,11 +410,14 @@ pub fn __tas_sort_i64(mut v: RtVec) {
     var diff: i64 = 0
     var sorted = true
     var prev = first
-    for i in 1..n {
-        let cur = __tas_load_i64(a + i * 8)
+    var pa = a + 8
+    let a_end = a + (n << 3)
+    while pa < a_end {
+        let cur = __tas_load_i64(pa)
         if cur < prev { sorted = false }
         prev = cur
         diff = diff | (cur ^ first)
+        pa += 8
     }
     if sorted || diff == 0 { return }
 
@@ -350,12 +427,12 @@ pub fn __tas_sort_i64(mut v: RtVec) {
     }
 
     var top_byte: i64 = 7
-    while top_byte > 0 && (ushr(diff, top_byte * 8) & 255) == 0 {
+    while top_byte > 0 && (ushr(diff, top_byte << 3) & 255) == 0 {
         top_byte -= 1
     }
     var scap = n
     if scap > 65536 { scap = 65536 }
-    let scratch = __tas_alloc(scap * 8)
+    let scratch = __tas_alloc(scap << 3)
     sort_msd_i64(a, n, top_byte, scratch, scap)
     __tas_free(scratch)
 }

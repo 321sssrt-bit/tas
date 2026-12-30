@@ -43,7 +43,7 @@ pub fn __tas_vec_with_capacity(cap: i64) -> RtVec {
     if cap <= 0 {
         return RtVec { data: 0, len: 0, cap: 0 }
     }
-    let d = __tas_alloc(cap * 8)
+    let d = __tas_alloc(cap << 3)
     RtVec { data: d, len: 0, cap: cap }
 }
 
@@ -51,7 +51,7 @@ pub fn __tas_vec_zeroed(n: i64) -> RtVec {
     if n <= 0 {
         return RtVec { data: 0, len: 0, cap: 0 }
     }
-    let d = __tas_alloc_zeroed(n * 8)
+    let d = __tas_alloc_zeroed(n << 3)
     RtVec { data: d, len: n, cap: n }
 }
 
@@ -59,7 +59,7 @@ pub fn __tas_vec_clone(src: RtVec) -> RtVec {
     if src.len <= 0 {
         return RtVec { data: 0, len: 0, cap: 0 }
     }
-    let bytes = src.len * 8
+    let bytes = src.len << 3
     let d = __tas_alloc(bytes)
     __tas_memcpy(d, src.data, bytes)
     RtVec { data: d, len: src.len, cap: src.len }
@@ -69,9 +69,9 @@ pub fn __tas_vec_grow(mut v: RtVec, need: i64) {
     var nc = v.cap
     if nc <= 0 { nc = 16 }
     while nc < need {
-        nc *= 2
+        nc = nc << 1
     }
-    let nd = __tas_realloc(v.data, nc * 8)
+    let nd = __tas_realloc(v.data, nc << 3)
     v.data = nd
     v.cap = nc
 }
@@ -83,19 +83,21 @@ pub fn __tas_vec_reserve(mut v: RtVec, need: i64) {
 }
 
 pub fn __tas_vec_push(mut v: RtVec, x: i64) {
-    if v.len == v.cap {
+    let l = v.len
+    if l == v.cap {
         var need: i64 = 16
         if v.cap > 0 { need = v.cap + 1 }
         __tas_vec_grow(mut v, need)
     }
-    __tas_store_i64(v.data + v.len * 8, x)
-    v.len += 1
+    __tas_store_i64(v.data + (l << 3), x)
+    v.len = l + 1
 }
 
 pub fn __tas_vec_pop(mut v: RtVec) -> i64 {
     if v.len <= 0 { return 0 }
-    v.len -= 1
-    __tas_load_i64(v.data + v.len * 8)
+    let nl = v.len - 1
+    v.len = nl
+    __tas_load_i64(v.data + (nl << 3))
 }
 
 pub fn __tas_vec_clear(mut v: RtVec) {
@@ -107,11 +109,11 @@ pub fn __tas_vec_len(v: RtVec) -> i64 {
 }
 
 pub fn __tas_vec_get(v: RtVec, idx: i64) -> i64 {
-    __tas_load_i64(v.data + idx * 8)
+    __tas_load_i64(v.data + (idx << 3))
 }
 
 pub fn __tas_vec_set(mut v: RtVec, idx: i64, val: i64) {
-    __tas_store_i64(v.data + idx * 8, val)
+    __tas_store_i64(v.data + (idx << 3), val)
 }
 
 pub fn __tas_vec_free(mut v: RtVec) {

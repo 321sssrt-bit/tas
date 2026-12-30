@@ -1,5 +1,7 @@
 // TAS Route B — std.encoding.base64 (Strict RFC 4648 §3.5, ARM64 NEON ld3/tbl/st4 & ld4/3-LUT/st3)
 //
+// Zero-call hot NEON loops: encode/decode map steps fully inlined so err_acc and all LUTs stay in v-regs.
+//
 // BSS offsets used:
 //   [488]        tables_inited bitmask (bit 1 = Base64 tables initialized)
 //   [4864..5120) B64_DEC[256] (0xFF = invalid, 0..63 = valid)
@@ -77,22 +79,6 @@ fn b64_init_tables() {
     __tas_store_i64(bss + 488, flags | 2)
 }
 
-fn b64_enc_map1(x: v128, v51: v128, v25: v128, off_lut: v128) -> v128 {
-    // x in 0..63: (x > 25) unsigned is identical to (x >= 26)
-    let idx = __tas_vsub_16b(__tas_vqsub_16b(x, v51), __tas_vcmhi_16b(x, v25))
-    __tas_vadd_16b(x, __tas_vtbl1(off_lut, idx))
-}
-
-fn b64_dec_map1(v: v128, lo_lut: v128, hi_lut: v128, roll_lut: v128,
-                v0f: v128, v2f: v128, mut err_acc: v128) -> v128 {
-    let hi = __tas_vushr_16b(v, 4)
-    let lo = __tas_vand(v, v0f)
-    let bad = __tas_vand(__tas_vtbl1(lo_lut, lo), __tas_vtbl1(hi_lut, hi))
-    err_acc = __tas_vorr(err_acc, bad)
-    let idx = __tas_vadd_16b(hi, __tas_vcmeq_16b(v, v2f))
-    __tas_vadd_16b(v, __tas_vtbl1(roll_lut, idx))
-}
-
 pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
     let len = b.len
     if b.data == 0 || len <= 0 {
@@ -101,13 +87,13 @@ pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
     b64_init_tables()
     let bss = __tas_rt_bss()
     let enc_tbl = bss + 5696
-    let olen = ((len + 2) / 3) * 4
+    let olen = ((len + 2) / 3) << 2
     let dst = __tas_alloc(olen + 32)
     let src = b.data
     var i: i64 = 0
     var j: i64 = 0
 
-    // NEON 48B -> 64B loop (vld3 -> 1-reg vtbl1 -> vst4)
+    // NEON 48B -> 64B zero-call loop (vld3 -> inlined 1-reg vtbl1 -> vst4)
     let off_lut = __tas_vload(bss + 5632)
     let v51 = __tas_vdup_16b(51)
     let v25 = __tas_vdup_16b(25)
@@ -115,20 +101,34 @@ pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
     var in0 = __tas_vdup_16b(0)
     var in1 = __tas_vdup_16b(0)
     var in2 = __tas_vdup_16b(0)
-    while i + 48 <= len {
-        __tas_vld3(src + i, mut in0, mut in1, mut in2)
+    var sp = src
+    var dp = dst
+    let sp_end = src + len - 48
+    while sp <= sp_end {
+        __tas_vld3(sp, mut in0, mut in1, mut in2)
         let e0 = __tas_vushr_16b(in0, 2)
         let e1 = __tas_vand(__tas_vorr(__tas_vshl_16b(in0, 4), __tas_vushr_16b(in1, 4)), m3f)
         let e2 = __tas_vand(__tas_vorr(__tas_vshl_16b(in1, 2), __tas_vushr_16b(in2, 6)), m3f)
         let e3 = __tas_vand(in2, m3f)
-        let o0 = b64_enc_map1(e0, v51, v25, off_lut)
-        let o1 = b64_enc_map1(e1, v51, v25, off_lut)
-        let o2 = b64_enc_map1(e2, v51, v25, off_lut)
-        let o3 = b64_enc_map1(e3, v51, v25, off_lut)
-        __tas_vst4(dst + j, o0, o1, o2, o3)
-        i += 48
-        j += 64
+
+        let idx0 = __tas_vsub_16b(__tas_vqsub_16b(e0, v51), __tas_vcmhi_16b(e0, v25))
+        let o0 = __tas_vadd_16b(e0, __tas_vtbl1(off_lut, idx0))
+
+        let idx1 = __tas_vsub_16b(__tas_vqsub_16b(e1, v51), __tas_vcmhi_16b(e1, v25))
+        let o1 = __tas_vadd_16b(e1, __tas_vtbl1(off_lut, idx1))
+
+        let idx2 = __tas_vsub_16b(__tas_vqsub_16b(e2, v51), __tas_vcmhi_16b(e2, v25))
+        let o2 = __tas_vadd_16b(e2, __tas_vtbl1(off_lut, idx2))
+
+        let idx3 = __tas_vsub_16b(__tas_vqsub_16b(e3, v51), __tas_vcmhi_16b(e3, v25))
+        let o3 = __tas_vadd_16b(e3, __tas_vtbl1(off_lut, idx3))
+
+        __tas_vst4(dp, o0, o1, o2, o3)
+        sp += 48
+        dp += 64
     }
+    i = sp - src
+    j = dp - dst
 
     // Scalar 3B -> 4B tail
     while i + 3 <= len {
@@ -178,14 +178,12 @@ pub fn __tas_base64_decode(b: RtBytes) -> RtBytes {
     b64_init_tables()
     let bss = __tas_rt_bss()
     let dec_tbl = bss + 4864
-    let olen = (len / 4) * 3 - pad
+    let olen = ushr(len, 2) * 3 - pad
     let dst = __tas_alloc(olen + 32)
     var full_end = len
     if pad > 0 { full_end = len - 4 }
-    var i: i64 = 0
-    var j: i64 = 0
 
-    // NEON 256B (4x64B) & 64B strict RFC 4648 decode loop
+    // NEON 64B -> 48B zero-call strict RFC 4648 decode loop (err_acc stays in v-reg!)
     let lo_lut = __tas_vload(bss + 5648)
     let hi_lut = __tas_vload(bss + 5664)
     let roll_lut = __tas_vload(bss + 5680)
@@ -196,43 +194,46 @@ pub fn __tas_base64_decode(b: RtBytes) -> RtBytes {
     var c1 = __tas_vdup_16b(0)
     var c2 = __tas_vdup_16b(0)
     var c3 = __tas_vdup_16b(0)
+    var sp = src
+    var dp = dst
+    let sp_end = src + full_end - 64
 
-    while i + 256 <= full_end {
-        for _ in 0..4 {
-            __tas_vld4(src + i, mut c0, mut c1, mut c2, mut c3)
-            let d0 = b64_dec_map1(c0, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
-            let d1 = b64_dec_map1(c1, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
-            let d2 = b64_dec_map1(c2, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
-            let d3 = b64_dec_map1(c3, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
-            let o0 = __tas_vorr(__tas_vshl_16b(d0, 2), __tas_vushr_16b(d1, 4))
-            let o1 = __tas_vorr(__tas_vshl_16b(d1, 4), __tas_vushr_16b(d2, 2))
-            let o2 = __tas_vorr(__tas_vshl_16b(d2, 6), d3)
-            __tas_vst3(dst + j, o0, o1, o2)
-            i += 64
-            j += 48
-        }
-        if __tas_vumaxv_16b(err_acc) != 0 {
-            __tas_free(dst)
-            return RtBytes { data: 0, len: 0, cap: 0 }
-        }
-    }
-    while i + 64 <= full_end {
-        __tas_vld4(src + i, mut c0, mut c1, mut c2, mut c3)
-        let d0 = b64_dec_map1(c0, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
-        let d1 = b64_dec_map1(c1, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
-        let d2 = b64_dec_map1(c2, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
-        let d3 = b64_dec_map1(c3, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+    while sp <= sp_end {
+        __tas_vld4(sp, mut c0, mut c1, mut c2, mut c3)
+
+        let hi0 = __tas_vushr_16b(c0, 4)
+        let lo0 = __tas_vand(c0, v0f)
+        err_acc = __tas_vorr(err_acc, __tas_vand(__tas_vtbl1(lo_lut, lo0), __tas_vtbl1(hi_lut, hi0)))
+        let d0 = __tas_vadd_16b(c0, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi0, __tas_vcmeq_16b(c0, v2f))))
+
+        let hi1 = __tas_vushr_16b(c1, 4)
+        let lo1 = __tas_vand(c1, v0f)
+        err_acc = __tas_vorr(err_acc, __tas_vand(__tas_vtbl1(lo_lut, lo1), __tas_vtbl1(hi_lut, hi1)))
+        let d1 = __tas_vadd_16b(c1, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi1, __tas_vcmeq_16b(c1, v2f))))
+
+        let hi2 = __tas_vushr_16b(c2, 4)
+        let lo2 = __tas_vand(c2, v0f)
+        err_acc = __tas_vorr(err_acc, __tas_vand(__tas_vtbl1(lo_lut, lo2), __tas_vtbl1(hi_lut, hi2)))
+        let d2 = __tas_vadd_16b(c2, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi2, __tas_vcmeq_16b(c2, v2f))))
+
+        let hi3 = __tas_vushr_16b(c3, 4)
+        let lo3 = __tas_vand(c3, v0f)
+        err_acc = __tas_vorr(err_acc, __tas_vand(__tas_vtbl1(lo_lut, lo3), __tas_vtbl1(hi_lut, hi3)))
+        let d3 = __tas_vadd_16b(c3, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi3, __tas_vcmeq_16b(c3, v2f))))
+
         let o0 = __tas_vorr(__tas_vshl_16b(d0, 2), __tas_vushr_16b(d1, 4))
         let o1 = __tas_vorr(__tas_vshl_16b(d1, 4), __tas_vushr_16b(d2, 2))
         let o2 = __tas_vorr(__tas_vshl_16b(d2, 6), d3)
-        __tas_vst3(dst + j, o0, o1, o2)
-        i += 64
-        j += 48
+        __tas_vst3(dp, o0, o1, o2)
+        sp += 64
+        dp += 48
     }
     if __tas_vumaxv_16b(err_acc) != 0 {
         __tas_free(dst)
         return RtBytes { data: 0, len: 0, cap: 0 }
     }
+    var i = sp - src
+    var j = dp - dst
 
     // Scalar 4B -> 3B tail
     while i < full_end {

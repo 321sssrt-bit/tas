@@ -1,16 +1,14 @@
 // TAS Route B — std.json (Iterative NEON RFC 8259 + full RFC 3629 UTF-8 & surrogate validator)
 //
+// Zero-call hot paths: NEON plain-ASCII string scan, whitespace skip, and nested number scan are
+// fully inlined in json_parse_raw (hoisting vq/vb/v20 once); slow escapes/UTF-8/root-int helpers
+// are called only when actually encountered.
+//
 // Exact 24B ABI layout matching docs/NATIVE_BACKEND_SPEC.md:
 //   0: meta    = valid | (kind << 1)
 //                kind: 0=invalid, 1=null, 2=bool, 3=number, 4=string, 5=array, 6=object
 //   8: len     = root element/member count
-//  16: idx_ptr = 0 if no top-level integer scalars, else ptr to 48B JsonIndex:
-//                  +0:  obj_ints (ptr to 24B {key_ptr, key_len, val})
-//                  +8:  obj_count
-//                  +16: obj_cap
-//                  +24: arr_ints (ptr to 16B {idx, val})
-//                  +32: arr_count
-//                  +40: arr_cap
+//  16: idx_ptr = 0 if no top-level integer scalars, else ptr to 48B JsonIndex
 //
 // BSS offsets used:
 //   [488]        tables_inited bitmask (bit 2 = JSON tables initialized)
@@ -97,8 +95,8 @@ pub fn __tas_json_clone(src: RtJsonDoc) -> RtJsonDoc {
     let ac = __tas_load_i64(si + 32)
     if ac > 0 {
         let src_arr = __tas_load_i64(si + 24)
-        let dst_arr = __tas_alloc(ac * 16)
-        __tas_memcpy(dst_arr, src_arr, ac * 16)
+        let dst_arr = __tas_alloc(ac << 4)
+        __tas_memcpy(dst_arr, src_arr, ac << 4)
         __tas_store_i64(di + 24, dst_arr)
         __tas_store_i64(di + 32, ac)
         __tas_store_i64(di + 40, ac)
@@ -108,9 +106,7 @@ pub fn __tas_json_clone(src: RtJsonDoc) -> RtJsonDoc {
 
 fn json_skip_ws(p0: i64, end: i64, ws_tbl: i64) -> i64 {
     var p = p0
-    while p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
-        p += 1
-    }
+    while p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 { p += 1 }
     p
 }
 
@@ -176,7 +172,6 @@ fn json_scan_escape(p0: i64, end: i64, hex_tbl: i64) -> i64 {
     if p0 >= end { return 0 }
     let e = __tas_load_u8(p0)
     var p = p0 + 1
-    // '"', '\\', '/', 'b', 'f', 'n', 'r', 't'
     if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
         return p
     }
@@ -196,10 +191,11 @@ fn json_scan_escape(p0: i64, end: i64, hex_tbl: i64) -> i64 {
     0
 }
 
-fn json_scan_str(p0: i64, end: i64, hex_tbl: i64) -> i64 {
-    var p = p0 + 1
-    let vq  = __tas_vdup_16b(34)   // '"'
-    let vb  = __tas_vdup_16b(92)   // '\\'
+// Cold path: called when a string encounters escape, UTF-8 >= 0x80, control char, or < 16B tail
+fn json_scan_str_slow(p0: i64, end: i64, hex_tbl: i64) -> i64 {
+    var p = p0
+    let vq  = __tas_vdup_16b(34)
+    let vb  = __tas_vdup_16b(92)
     let v20 = __tas_vdup_16b(0x20)
     while end - p >= 16 {
         let v = __tas_vload(p)
@@ -241,7 +237,7 @@ fn json_scan_str(p0: i64, end: i64, hex_tbl: i64) -> i64 {
     0
 }
 
-fn json_scan_num(p0: i64, end: i64, want_int: bool, mut out_is_int: i64, mut out_ival: i64) -> i64 {
+fn json_scan_num_root(p0: i64, end: i64, mut out_is_int: i64, mut out_ival: i64) -> i64 {
     var p = p0
     var neg = false
     if p < end && __tas_load_u8(p) == 45 {
@@ -272,7 +268,7 @@ fn json_scan_num(p0: i64, end: i64, want_int: bool, mut out_is_int: i64, mut out
     } else {
         return 0
     }
-    if p < end && __tas_load_u8(p) == 46 { // '.'
+    if p < end && __tas_load_u8(p) == 46 {
         pure_int = false
         p += 1
         if p >= end || ugt(__tas_load_u8(p) - 48, 9) { return 0 }
@@ -281,7 +277,7 @@ fn json_scan_num(p0: i64, end: i64, want_int: bool, mut out_is_int: i64, mut out
     }
     if p < end {
         let ec = __tas_load_u8(p)
-        if ec == 101 || ec == 69 { // 'e' | 'E'
+        if ec == 101 || ec == 69 {
             pure_int = false
             p += 1
             if p < end {
@@ -293,18 +289,16 @@ fn json_scan_num(p0: i64, end: i64, want_int: bool, mut out_is_int: i64, mut out
             while p < end && ule(__tas_load_u8(p) - 48, 9) { p += 1 }
         }
     }
-    if want_int {
-        if pure_int {
-            var lim: i64 = 9223372036854775807
-            if neg { lim = -9223372036854775807 - 1 }
-            if ugt(acc, lim) { pure_int = false }
-        }
-        if pure_int {
-            out_is_int = 1
-            if neg { out_ival = 0 - acc } else { out_ival = acc }
-        } else {
-            out_is_int = 0
-        }
+    if pure_int {
+        var lim: i64 = 9223372036854775807
+        if neg { lim = -9223372036854775807 - 1 }
+        if ugt(acc, lim) { pure_int = false }
+    }
+    if pure_int {
+        out_is_int = 1
+        if neg { out_ival = 0 - acc } else { out_ival = acc }
+    } else {
+        out_is_int = 0
     }
     p
 }
@@ -379,7 +373,7 @@ fn json_record_obj_int(mut idx_ptr: i64, ks: i64, ke: i64, iv: i64, hex_tbl: i64
     let ocap = __tas_load_i64(idx_ptr + 16)
     if oc == ocap {
         var nc: i64 = 16
-        if ocap > 0 { nc = ocap * 2 }
+        if ocap > 0 { nc = ocap << 1 }
         obj_ints = __tas_realloc(obj_ints, nc * 24)
         __tas_store_i64(idx_ptr, obj_ints)
         __tas_store_i64(idx_ptr + 16, nc)
@@ -400,12 +394,12 @@ fn json_record_arr_int(mut idx_ptr: i64, arr_idx: i64, iv: i64) {
     let acap = __tas_load_i64(idx_ptr + 40)
     if ac == acap {
         var nc: i64 = 16
-        if acap > 0 { nc = acap * 2 }
-        arr_ints = __tas_realloc(arr_ints, nc * 16)
+        if acap > 0 { nc = acap << 1 }
+        arr_ints = __tas_realloc(arr_ints, nc << 4)
         __tas_store_i64(idx_ptr + 24, arr_ints)
         __tas_store_i64(idx_ptr + 40, nc)
     }
-    let ent = arr_ints + ac * 16
+    let ent = arr_ints + (ac << 4)
     __tas_store_i64(ent, arr_idx)
     __tas_store_i64(ent + 8, iv)
     __tas_store_i64(idx_ptr + 32, ac + 1)
@@ -430,9 +424,12 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
     var cur_key_e: i64 = 0
     var idx_ptr: i64 = 0
 
-    if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
-        p = json_skip_ws(p, end, ws_tbl)
-    }
+    // Hoist NEON string-scan constants ONCE for entire document!
+    let vq  = __tas_vdup_16b(34)
+    let vb  = __tas_vdup_16b(92)
+    let v20 = __tas_vdup_16b(0x20)
+
+    while p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 { p += 1 }
     if p >= end {
         return RtJsonDoc { meta: 0, len: 0, idx_ptr: 0 }
     }
@@ -456,35 +453,98 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
     var failed = false
     while true {
         if state == 0 {
-            if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
-                p = json_skip_ws(p, end, ws_tbl)
-            }
             if p >= end { failed = true; break }
-            let c = __tas_load_u8(p)
+            var c = __tas_load_u8(p)
+            if c <= 32 {
+                p = json_skip_ws(p, end, ws_tbl)
+                if p >= end { failed = true; break }
+                c = __tas_load_u8(p)
+            }
             if c == 34 {
-                p = json_scan_str(p, end, hex_tbl)
-                if p == 0 { failed = true; break }
+                // Inlined NEON fast-path plain-ASCII string scan
+                p += 1
+                var str_done = false
+                while end - p >= 16 {
+                    let v = __tas_vload(p)
+                    let m1 = __tas_vorr(__tas_vcmeq_16b(v, vq), __tas_vcmeq_16b(v, vb))
+                    let m2 = __tas_vorr(__tas_vcmhi_16b(v20, v), __tas_vcmlt0_16b(v))
+                    let m64 = __tas_vshrn4_u64(__tas_vorr(m1, m2))
+                    if m64 != 0 {
+                        p += ushr(ctz(m64), 2)
+                        if __tas_load_u8(p) == 34 {
+                            p += 1
+                            str_done = true
+                        }
+                        break
+                    }
+                    p += 16
+                }
+                if !str_done {
+                    p = json_scan_str_slow(p, end, hex_tbl)
+                    if p == 0 { failed = true; break }
+                }
                 state = 2
             } else if ule(c - 48, 9) || c == 45 {
-                var is_i: i64 = 0
-                var iv: i64 = 0
-                p = json_scan_num(p, end, sp == 1, mut is_i, mut iv)
-                if p == 0 { failed = true; break }
-                if sp == 1 && is_i != 0 {
-                    if root_kind == 6 && cur_key_s != 0 {
-                        json_record_obj_int(mut idx_ptr, cur_key_s, cur_key_e, iv, hex_tbl)
-                    } else if root_kind == 5 {
-                        json_record_arr_int(mut idx_ptr, root_len, iv)
+                if sp == 1 {
+                    var is_i: i64 = 0
+                    var iv: i64 = 0
+                    p = json_scan_num_root(p, end, mut is_i, mut iv)
+                    if p == 0 { failed = true; break }
+                    if is_i != 0 {
+                        if root_kind == 6 && cur_key_s != 0 {
+                            json_record_obj_int(mut idx_ptr, cur_key_s, cur_key_e, iv, hex_tbl)
+                        } else if root_kind == 5 {
+                            json_record_arr_int(mut idx_ptr, root_len, iv)
+                        }
+                    }
+                } else {
+                    // Inlined zero-call nested number validator
+                    if c == 45 {
+                        p += 1
+                        if p >= end { failed = true; break }
+                    }
+                    let nc = __tas_load_u8(p)
+                    if nc == 48 {
+                        p += 1
+                    } else if ule(nc - 49, 8) {
+                        p += 1
+                        while p < end && ule(__tas_load_u8(p) - 48, 9) { p += 1 }
+                    } else {
+                        failed = true
+                        break
+                    }
+                    if p < end && __tas_load_u8(p) == 46 {
+                        p += 1
+                        if p >= end || ugt(__tas_load_u8(p) - 48, 9) { failed = true; break }
+                        p += 1
+                        while p < end && ule(__tas_load_u8(p) - 48, 9) { p += 1 }
+                    }
+                    if p < end {
+                        let ec = __tas_load_u8(p)
+                        if ec == 101 || ec == 69 {
+                            p += 1
+                            if p < end {
+                                let sc = __tas_load_u8(p)
+                                if sc == 43 || sc == 45 { p += 1 }
+                            }
+                            if p >= end || ugt(__tas_load_u8(p) - 48, 9) { failed = true; break }
+                            p += 1
+                            while p < end && ule(__tas_load_u8(p) - 48, 9) { p += 1 }
+                        }
                     }
                 }
                 state = 2
             } else if c == 123 {
                 if sp >= 512 { failed = true; break }
                 p += 1
-                if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                if p >= end { failed = true; break }
+                var cc = __tas_load_u8(p)
+                if cc <= 32 {
                     p = json_skip_ws(p, end, ws_tbl)
+                    if p >= end { failed = true; break }
+                    cc = __tas_load_u8(p)
                 }
-                if p < end && __tas_load_u8(p) == 125 {
+                if cc == 125 {
                     p += 1
                     state = 2
                 } else {
@@ -495,10 +555,14 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
             } else if c == 91 {
                 if sp >= 512 { failed = true; break }
                 p += 1
-                if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                if p >= end { failed = true; break }
+                var cc = __tas_load_u8(p)
+                if cc <= 32 {
                     p = json_skip_ws(p, end, ws_tbl)
+                    if p >= end { failed = true; break }
+                    cc = __tas_load_u8(p)
                 }
-                if p < end && __tas_load_u8(p) == 93 {
+                if cc == 93 {
                     p += 1
                     state = 2
                 } else {
@@ -526,18 +590,46 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
                 break
             }
         } else if state == 1 {
-            if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+            if p >= end { failed = true; break }
+            var kc = __tas_load_u8(p)
+            if kc <= 32 {
                 p = json_skip_ws(p, end, ws_tbl)
+                if p >= end { failed = true; break }
+                kc = __tas_load_u8(p)
             }
-            if p >= end || __tas_load_u8(p) != 34 { failed = true; break }
+            if kc != 34 { failed = true; break }
             if sp == 1 { cur_key_s = p }
-            p = json_scan_str(p, end, hex_tbl)
-            if p == 0 { failed = true; break }
-            if sp == 1 { cur_key_e = p }
-            if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
-                p = json_skip_ws(p, end, ws_tbl)
+            // Inlined NEON fast-path key scan
+            p += 1
+            var key_done = false
+            while end - p >= 16 {
+                let v = __tas_vload(p)
+                let m1 = __tas_vorr(__tas_vcmeq_16b(v, vq), __tas_vcmeq_16b(v, vb))
+                let m2 = __tas_vorr(__tas_vcmhi_16b(v20, v), __tas_vcmlt0_16b(v))
+                let m64 = __tas_vshrn4_u64(__tas_vorr(m1, m2))
+                if m64 != 0 {
+                    p += ushr(ctz(m64), 2)
+                    if __tas_load_u8(p) == 34 {
+                        p += 1
+                        key_done = true
+                    }
+                    break
+                }
+                p += 16
             }
-            if p >= end || __tas_load_u8(p) != 58 { failed = true; break }
+            if !key_done {
+                p = json_scan_str_slow(p, end, hex_tbl)
+                if p == 0 { failed = true; break }
+            }
+            if sp == 1 { cur_key_e = p }
+            if p >= end { failed = true; break }
+            var col = __tas_load_u8(p)
+            if col <= 32 {
+                p = json_skip_ws(p, end, ws_tbl)
+                if p >= end { failed = true; break }
+                col = __tas_load_u8(p)
+            }
+            if col != 58 { failed = true; break }
             p += 1
             state = 0
         } else {
@@ -548,11 +640,13 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
                     root_len += 1
                     cur_key_s = 0
                 }
-                if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
-                    p = json_skip_ws(p, end, ws_tbl)
-                }
                 if p >= end { failed = true; break }
-                let nx = __tas_load_u8(p)
+                var nx = __tas_load_u8(p)
+                if nx <= 32 {
+                    p = json_skip_ws(p, end, ws_tbl)
+                    if p >= end { failed = true; break }
+                    nx = __tas_load_u8(p)
+                }
                 if __tas_load_u8(stack + sp - 1) == 1 {
                     if nx == 44 { p += 1; state = 1; resumed = true; break }
                     if nx == 125 { p += 1; sp -= 1; continue }
@@ -567,9 +661,7 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
             }
             if failed { break }
             if resumed { continue }
-            if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
-                p = json_skip_ws(p, end, ws_tbl)
-            }
+            if p < end && __tas_load_u8(p) <= 32 { p = json_skip_ws(p, end, ws_tbl) }
             if p != end { failed = true }
             break
         }
@@ -640,8 +732,8 @@ pub fn __tas_json_at_i64(d: RtJsonDoc, idx: i64) -> i64 {
     var hi = ac
     while lo < hi {
         let mid = lo + ushr(hi - lo, 1)
-        let mi = __tas_load_i64(arr_ints + mid * 16)
-        if mi == idx { return __tas_load_i64(arr_ints + mid * 16 + 8) }
+        let mi = __tas_load_i64(arr_ints + (mid << 4))
+        if mi == idx { return __tas_load_i64(arr_ints + (mid << 4) + 8) }
         if mi < idx { lo = mid + 1 } else { hi = mid }
     }
     0

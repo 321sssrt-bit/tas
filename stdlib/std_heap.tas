@@ -4,6 +4,7 @@
 //   0: data (ptr = raw + 56, so data[1] is 64B-aligned -> all 4-child groups 32B-aligned!)
 //   8: len
 //  16: cap
+// Hot push/pop loops use << 3 shifts (zero 3-cycle madd) and minimal live registers.
 
 use "rt_alloc.tas"
 
@@ -14,7 +15,7 @@ pub struct RtBinaryHeap {
 }
 
 fn heap_alloc_buf(cap: i64) -> i64 {
-    let bytes = (cap + 16) * 8
+    let bytes = (cap + 16) << 3
     var align: i64 = 64
     let two_mb: i64 = 2097152
     if bytes >= two_mb { align = two_mb }
@@ -51,17 +52,17 @@ pub fn __tas_heap_free(mut h: RtBinaryHeap) {
 pub fn __tas_heap_clone(src: RtBinaryHeap) -> RtBinaryHeap {
     if src.len <= 0 { return __tas_heap_new() }
     var dst = __tas_heap_with_capacity(src.len)
-    __tas_memcpy(dst.data, src.data, src.len * 8)
+    __tas_memcpy(dst.data, src.data, src.len << 3)
     dst.len = src.len
     dst
 }
 
 fn heap_grow(mut h: RtBinaryHeap) {
     var nc: i64 = 64
-    if h.cap > 0 { nc = h.cap * 2 }
+    if h.cap > 0 { nc = h.cap << 1 }
     let nd = heap_alloc_buf(nc)
     if h.len > 0 {
-        __tas_memcpy(nd, h.data, h.len * 8)
+        __tas_memcpy(nd, h.data, h.len << 3)
     }
     heap_free_buf(h.data)
     h.data = nd
@@ -69,20 +70,20 @@ fn heap_grow(mut h: RtBinaryHeap) {
 }
 
 pub fn __tas_heap_push(mut h: RtBinaryHeap, val: i64) {
-    if h.len == h.cap {
+    var i = h.len
+    if i == h.cap {
         heap_grow(mut h)
     }
     let d = h.data
-    var i = h.len
     h.len = i + 1
     while i > 0 {
         let p = ushr(i - 1, 2)
-        let pv = __tas_load_i64(d + p * 8)
+        let pv = __tas_load_i64(d + (p << 3))
         if pv >= val { break }
-        __tas_store_i64(d + i * 8, pv)
+        __tas_store_i64(d + (i << 3), pv)
         i = p
     }
-    __tas_store_i64(d + i * 8, val)
+    __tas_store_i64(d + (i << 3), val)
 }
 
 pub fn __tas_heap_peek(h: RtBinaryHeap) -> i64 {
@@ -95,13 +96,14 @@ pub fn __tas_heap_len(h: RtBinaryHeap) -> i64 {
 }
 
 pub fn __tas_heap_pop(mut h: RtBinaryHeap) -> i64 {
-    if h.len <= 0 { return 0 }
+    let n0 = h.len
+    if n0 <= 0 { return 0 }
     let d = h.data
     let top = __tas_load_i64(d)
-    let n = h.len - 1
+    let n = n0 - 1
     h.len = n
     if n == 0 { return top }
-    let last = __tas_load_i64(d + n * 8)
+    let last = __tas_load_i64(d + (n << 3))
     var i: i64 = 0
     let limit = ushr(n - 1, 2)
 
@@ -110,56 +112,57 @@ pub fn __tas_heap_pop(mut h: RtBinaryHeap) -> i64 {
         let c0 = (i << 2) + 1
         let gc = (c0 << 2) + 1
         if gc + 8 < n {
-            __tas_prfm_read(d + gc * 8)
-            __tas_prfm_read(d + (gc + 8) * 8)
+            let gcp = d + (gc << 3)
+            __tas_prfm_read(gcp)
+            __tas_prfm_read(gcp + 64)
         }
-        let cp = d + c0 * 8
+        let cp = d + (c0 << 3)
         let v0 = __tas_load_i64(cp)
         let v1 = __tas_load_i64(cp + 8)
+        let m0 = __tas_csel_gt(v1, v0, v1, v0)
+        let b0 = __tas_csel_gt(v1, v0, c0 + 1, c0)
+
         let v2 = __tas_load_i64(cp + 16)
         let v3 = __tas_load_i64(cp + 24)
-        let c1 = c0 + 1
-        let c2 = c0 + 2
-        let c3 = c0 + 3
-        let m0 = __tas_csel_gt(v1, v0, v1, v0)
-        let b0 = __tas_csel_gt(v1, v0, c1, c0)
         let m1 = __tas_csel_gt(v3, v2, v3, v2)
-        let b1 = __tas_csel_gt(v3, v2, c3, c2)
+        let b1 = __tas_csel_gt(v3, v2, c0 + 3, c0 + 2)
+
         let mv = __tas_csel_gt(m1, m0, m1, m0)
         let best = __tas_csel_gt(m1, m0, b1, b0)
-        __tas_store_i64(d + i * 8, mv)
+        __tas_store_i64(d + (i << 3), mv)
         i = best
     }
 
     // Handle partial last group (< 4 children)
     let c0 = (i << 2) + 1
     if c0 < n {
+        let cp = d + (c0 << 3)
         var best = c0
-        var mv = __tas_load_i64(d + c0 * 8)
+        var mv = __tas_load_i64(cp)
         if c0 + 1 < n {
-            let v1 = __tas_load_i64(d + (c0 + 1) * 8)
+            let v1 = __tas_load_i64(cp + 8)
             if v1 > mv { mv = v1; best = c0 + 1 }
         }
         if c0 + 2 < n {
-            let v2 = __tas_load_i64(d + (c0 + 2) * 8)
+            let v2 = __tas_load_i64(cp + 16)
             if v2 > mv { mv = v2; best = c0 + 2 }
         }
         if c0 + 3 < n {
-            let v3 = __tas_load_i64(d + (c0 + 3) * 8)
+            let v3 = __tas_load_i64(cp + 24)
             if v3 > mv { mv = v3; best = c0 + 3 }
         }
-        __tas_store_i64(d + i * 8, mv)
+        __tas_store_i64(d + (i << 3), mv)
         i = best
     }
 
     // Short Floyd sift-up for `last`
     while i > 0 {
         let p = ushr(i - 1, 2)
-        let pv = __tas_load_i64(d + p * 8)
+        let pv = __tas_load_i64(d + (p << 3))
         if pv >= last { break }
-        __tas_store_i64(d + i * 8, pv)
+        __tas_store_i64(d + (i << 3), pv)
         i = p
     }
-    __tas_store_i64(d + i * 8, last)
+    __tas_store_i64(d + (i << 3), last)
     top
 }
