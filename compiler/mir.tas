@@ -71,6 +71,7 @@ pub fn MIR_OP_MADD() -> i64    { 32 } // a * b + c
 pub fn MIR_OP_MSUB() -> i64    { 33 } // c - a * b
 pub fn MIR_OP_CMP() -> i64     { 34 } // cmp(a, b, pred=c) -> 0/1
 pub fn MIR_OP_SELECT() -> i64  { 35 } // select(cond=a, true_v=b, false_v=c)
+pub fn MIR_OP_CSEL_GT() -> i64 { 36 } // csel_gt(a, b, extra->[t, f])
 
 // Memory Ops (40..59)
 pub fn MIR_OP_LOAD8_U() -> i64    { 40 }
@@ -108,8 +109,9 @@ pub fn MIR_OP_CRC32CB() -> i64   { 80 }
 pub fn MIR_OP_CRC32CH() -> i64   { 81 }
 pub fn MIR_OP_CRC32CW() -> i64   { 82 }
 pub fn MIR_OP_CRC32CX() -> i64   { 83 }
-pub fn MIR_OP_PMULL_LO() -> i64  { 84 }
-pub fn MIR_OP_PMULL_HI() -> i64  { 85 }
+pub fn MIR_OP_PMULL_LO() -> i64     { 84 }
+pub fn MIR_OP_PMULL_HI() -> i64     { 85 }
+pub fn MIR_OP_PMULL_LO_I64() -> i64 { 90 }
 pub fn MIR_OP_SHA256H() -> i64   { 86 }
 pub fn MIR_OP_SHA256H2() -> i64  { 87 }
 pub fn MIR_OP_SHA256SU0() -> i64 { 88 }
@@ -156,6 +158,7 @@ pub fn MIR_OP_VADDP_2D() -> i64   { 136 }
 pub fn MIR_OP_VQSUB_16B() -> i64  { 137 }
 pub fn MIR_OP_VCMLT0_16B() -> i64 { 138 }
 pub fn MIR_OP_VSHRN4_U64() -> i64 { 139 }
+pub fn MIR_OP_VCMGE_16B() -> i64  { 144 }
 
 // Stage 1/2 Supercompiler Algebraic Ops (gated off under --glitchless)
 pub fn MIR_OP_SUM_ARITH() -> i64 { 140 }
@@ -265,6 +268,7 @@ pub fn mir_blk_new(mut m: MirModule, fid: i64) -> i64 {
     m.blk_idom.push(-1)
     if m.fn_entry_blk[fid] == -1 {
         m.fn_entry_blk[fid] = bid
+        m.fn_blk_start[fid] = bid
     }
     m.fn_blk_count[fid] = m.fn_blk_count[fid] + 1
     bid
@@ -324,6 +328,45 @@ pub fn mir_append(mut m: MirModule, bid: i64, op: i64, ty: i64, a: i64, b: i64, 
     }
     m.blk_tail[bid] = id
     id
+}
+
+// Prepend a new instruction to the head of block `bid` (used for OP_PHI / entry constants).
+pub fn mir_prepend(mut m: MirModule, bid: i64, op: i64, ty: i64, a: i64, b: i64, c: i64) -> i64 {
+    let id = m.inst_op.len()
+    let head = m.blk_head[bid]
+    var fl: i64 = MIR_FL_NONE()
+    if mir_inst_is_pure(op) {
+        fl = MIR_FL_PURE() | MIR_FL_NO_TRAP()
+    }
+    m.inst_op.push(op)
+    m.inst_ty.push(ty)
+    m.inst_a.push(a)
+    m.inst_b.push(b)
+    m.inst_c.push(c)
+    m.inst_blk.push(bid)
+    m.inst_flags.push(fl)
+    m.inst_prev.push(-1)
+    m.inst_next.push(head)
+
+    if head == -1 {
+        m.blk_tail[bid] = id
+    } else {
+        m.inst_prev[head] = id
+    }
+    m.blk_head[bid] = id
+    id
+}
+
+// Unlink an instruction from its owning block.
+pub fn mir_unlink(mut m: MirModule, id: i64) {
+    let blk = m.inst_blk[id]
+    let p = m.inst_prev[id]
+    let nx = m.inst_next[id]
+    if p != -1 { m.inst_next[p] = nx } else { m.blk_head[blk] = nx }
+    if nx != -1 { m.inst_prev[nx] = p } else { m.blk_tail[blk] = p }
+    m.inst_prev[id] = -1
+    m.inst_next[id] = -1
+    m.inst_flags[id] = m.inst_flags[id] | MIR_FL_DEAD()
 }
 
 // Insert an existing detached instruction `id` right before the terminator of block `bid`
@@ -430,27 +473,27 @@ pub fn mir_phi2(mut m: MirModule, bid: i64, ty: i64, b0: i64, v0: i64, b1: i64, 
     mir_append(mut m, bid, MIR_OP_PHI(), ty, off, 0, 0)
 }
 
-// Emit a function call with argument list `args: Vec[i64]`.
-pub fn mir_call(mut m: MirModule, bid: i64, callee_fid: i64, args: Vec[i64], ret_ty: i64) -> i64 {
+// Emit a function call with argument list `cargs: Vec[i64]`.
+pub fn mir_call(mut m: MirModule, bid: i64, callee_fid: i64, cargs: Vec[i64], ret_ty: i64) -> i64 {
     let off = m.extra.len()
-    let n = args.len()
+    let n = cargs.len()
     m.extra.push(n)
     var i: i64 = 0
     while i < n {
-        m.extra.push(args[i])
+        m.extra.push(cargs[i])
         i += 1
     }
     mir_append(mut m, bid, MIR_OP_CALL(), ret_ty, callee_fid, off, 0)
 }
 
 // Emit a raw Linux AArch64 syscall (`OP_SYSCALL`).
-pub fn mir_syscall(mut m: MirModule, bid: i64, nr_val: i64, args: Vec[i64]) -> i64 {
+pub fn mir_syscall(mut m: MirModule, bid: i64, nr_val: i64, cargs: Vec[i64]) -> i64 {
     let off = m.extra.len()
-    let n = args.len()
+    let n = cargs.len()
     m.extra.push(n)
     var i: i64 = 0
     while i < n {
-        m.extra.push(args[i])
+        m.extra.push(cargs[i])
         i += 1
     }
     mir_append(mut m, bid, MIR_OP_SYSCALL(), MIR_TY_I64(), nr_val, off, 0)

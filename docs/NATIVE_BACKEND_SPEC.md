@@ -449,14 +449,14 @@ The compiler recognizes these compiler-built-in intrinsics (namespace `__tas_*` 
 
 #### Raw Linux Syscall & Low-Level Memory
 - `__tas_syscall0(nr) -> i64` ... `__tas_syscall6(nr, a0, a1, a2, a3, a4, a5) -> i64` -> `OP_SYSCALL`
-- `__tas_load_u8(ptr, off) -> i64` -> `ldrb` (zero-extended to `i64`)
-- `__tas_load_u16(ptr, off) -> i64` -> `ldrh`
-- `__tas_load_u32(ptr, off) -> i64` -> `ldr w`
-- `__tas_load_i64(ptr, off) -> i64` -> `ldr x`
-- `__tas_store_u8(ptr, off, val)` -> `strb`
-- `__tas_store_u16(ptr, off, val)` -> `strh`
-- `__tas_store_u32(ptr, off, val)` -> `str w`
-- `__tas_store_i64(ptr, off, val)` -> `str x`
+- `__tas_load_u8(ptr) -> i64` -> `ldrb` (zero-extended to `i64`; optional 2nd `off` arg also accepted)
+- `__tas_load_u16(ptr) -> i64` -> `ldrh`
+- `__tas_load_u32(ptr) -> i64` -> `ldr w`
+- `__tas_load_i64(ptr) -> i64` -> `ldr x`
+- `__tas_store_u8(ptr, val)` -> `strb` (optional `(ptr, off, val)` 3-arg form also accepted)
+- `__tas_store_u16(ptr, val)` -> `strh`
+- `__tas_store_u32(ptr, val)` -> `str w`
+- `__tas_store_i64(ptr, val)` -> `str x`
 - `__tas_ptr_add(ptr, bytes) -> i64` -> `add`
 - `__tas_addr_of(mut x) -> i64` -> address of live slot
 - `__tas_alloca(const_bytes: i64) -> i64` -> `OP_ALLOCA` (16-byte-aligned stack scratch in current frame, e.g. 128B `stat`, 128B SHA tail, 512B JSON stack, 32 KiB IPS4o)
@@ -491,19 +491,19 @@ The compiler recognizes these compiler-built-in intrinsics (namespace `__tas_*` 
 
 #### NEON 128-Bit SIMD Intrinsics (`v128`)
 - Load / Store:
-  - `__tas_vload(ptr, off) -> v128`, `__tas_vstore(ptr, off, v: v128)`
-  - `__tas_vld3_0/1/2` or tuple-free `__tas_vld3(ptr, mut out0: v128, mut out1: v128, mut out2: v128)` -> single `ld3 {v0.16b, v1.16b, v2.16b}, [ptr]`
-  - `__tas_vst4(ptr, v0: v128, v1: v128, v2: v128, v3: v128)` -> single `st4 {v0.16b..v3.16b}, [ptr]`
-  - `__tas_vld4(ptr, mut out0: v128, mut out1: v128, mut out2: v128, mut out3: v128)` -> single `ld4 {v0.16b..v3.16b}, [ptr]`
-  - `__tas_vst3(ptr, v0: v128, v1: v128, v2: v128)` -> single `st3 {v0.16b..v2.16b}, [ptr]`
+  - `__tas_vload(ptr) -> v128`, `__tas_vstore(ptr, v: v128)` (optional offset form also accepted)
+  - `__tas_vld3(ptr: i64, mut out0: v128, mut out1: v128, mut out2: v128)` -> `ld3 {v0.16b, v1.16b, v2.16b}, [ptr]`
+  - `__tas_vst4(ptr: i64, v0: v128, v1: v128, v2: v128, v3: v128)` -> `st4 {v0.16b..v3.16b}, [ptr]`
+  - `__tas_vld4(ptr: i64, mut out0: v128, mut out1: v128, mut out2: v128, mut out3: v128)` -> `ld4 {v0.16b..v3.16b}, [ptr]`
+  - `__tas_vst3(ptr: i64, v0: v128, v1: v128, v2: v128)` -> `st3 {v0.16b..v2.16b}, [ptr]`
 - Broadcast / Insert / Extract:
-  - `__tas_vdup_u8(b) -> v128`, `__tas_vdup_u32(w) -> v128`, `__tas_vdup_i64(x) -> v128`
+  - `__tas_vdup_16b(b) -> v128` (alias `__tas_vdup_u8`), `__tas_vdup_4s(w) -> v128` (alias `__tas_vdup_u32`), `__tas_vdup_2d(x) -> v128` (alias `__tas_vdup_i64`)
   - `__tas_vmake_2d(lo: i64, hi: i64) -> v128`, `__tas_vlane_i64(v: v128, lane: i64) -> i64`
 - ALU / Shift / Compare / Bitwise / Lookup:
   - `__tas_vadd_16b`, `__tas_vsub_16b`, `__tas_vqsub_16b` (`uqsub v.16b`), `__tas_vadd_4s`, `__tas_vadd_2d`, `__tas_vsub_2d`
   - `__tas_vand`, `__tas_vorr`, `__tas_veor`, `__tas_vbic`, `__tas_vbsl(mask, a, b)`
   - `__tas_vshl_16b(v, imm)`, `__tas_vushr_16b(v, imm)`, `__tas_vsli_16b(dst, src, imm)`, `__tas_vsri_16b(dst, src, imm)`
-  - `__tas_vcmeq_16b`, `__tas_vcmgt_16b`, `__tas_vcmhi_16b`, `__tas_vcmge_2d`, `__tas_vcmlt0_16b(v)` (`cmlt v.16b, v.16b, #0`)
+  - `__tas_vcmeq_16b`, `__tas_vcmgt_16b`, `__tas_vcmhi_16b`, `__tas_vcmge_16b`, `__tas_vcmge_2d`, `__tas_vcmlt0_16b(v)` (`cmlt v.16b, v.16b, #0`)
   - `__tas_vshrn4_u64(v: v128) -> i64` (`shrn v.8b, v.8h, #4; fmov x, d` — 16B->64b nibble mask)
   - `__tas_vtbl1(t0, idx)`, `__tas_vtbl2(t0, t1, idx)`, `__tas_vtbl4(t0, t1, t2, t3, idx)`
   - `__tas_vrev32_16b(v)`, `__tas_vext_16b(a, b, imm)`

@@ -698,6 +698,10 @@ pub fn a64_vcmhi_16b(vd: i64, vn: i64, vm: i64) -> i64 {
     0x6E203400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
 }
 
+pub fn a64_vcmge_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E203C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
 pub fn a64_vcmge_2d(vd: i64, vn: i64, vm: i64) -> i64 {
     0x4EE03C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
 }
@@ -712,6 +716,10 @@ pub fn a64_vshrn4_8b(vd: i64, vn: i64) -> i64 {
 
 pub fn a64_fmov_x_d(rd: i64, vn: i64) -> i64 {
     0x9E660000 | ((vn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_fmov_d_x(vd: i64, rn: i64) -> i64 {
+    0x9E670000 | ((rn & 31) << 5) | (vd & 31)
 }
 
 pub fn a64_vtbl1(vd: i64, vn: i64, vm: i64) -> i64 {
