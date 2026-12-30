@@ -19,7 +19,10 @@ use "mir.tas"
 //   loc_reg[v] >= 0  : assigned physical register (GPR 0..28 or SIMD 0..29)
 //   loc_reg[v] == -1 : spilled to stack slot at [x29 + loc_spill[v]] (or unallocated)
 pub struct RegAllocResult {
-    lo_id: i64,               // lowest inst_id in this function (arrays indexed by id - lo_id)
+    lo1: i64,                 // Segment 1 start (original lowered insts)
+    len1: i64,
+    lo2: i64,                 // Segment 2 start (opt-added insts)
+    len2: i64,
     loc_reg: Vec[i64],
     loc_spill: Vec[i64],      // byte offset from spill_base if spilled
     loc_alloca: Vec[i64],     // byte offset from alloca_base for OP_ALLOCA (NEVER overwritten by spill!)
@@ -32,20 +35,28 @@ pub struct RegAllocResult {
     frame_size: i64,          // final 16-byte-aligned stack frame size (0 for pure leaf)
 }
 
+pub fn ra_idx2(lo1: i64, len1: i64, lo2: i64, len2: i64, vid: i64) -> i64 {
+    let d1 = vid - lo1
+    if d1 >= 0 && d1 < len1 { return d1 }
+    let d2 = vid - lo2
+    if d2 >= 0 && d2 < len2 { return len1 + d2 }
+    -1
+}
+
 pub fn ra_reg(ra: RegAllocResult, vid: i64) -> i64 {
-    let idx = vid - ra.lo_id
+    let idx = ra_idx2(ra.lo1, ra.len1, ra.lo2, ra.len2, vid)
     if idx < 0 || idx >= ra.loc_reg.len() { return -1 }
     ra.loc_reg[idx]
 }
 
 pub fn ra_spill(ra: RegAllocResult, vid: i64) -> i64 {
-    let idx = vid - ra.lo_id
+    let idx = ra_idx2(ra.lo1, ra.len1, ra.lo2, ra.len2, vid)
     if idx < 0 || idx >= ra.loc_spill.len() { return -1 }
     ra.loc_spill[idx]
 }
 
 pub fn ra_alloca(ra: RegAllocResult, vid: i64) -> i64 {
-    let idx = vid - ra.lo_id
+    let idx = ra_idx2(ra.lo1, ra.len1, ra.lo2, ra.len2, vid)
     if idx < 0 || idx >= ra.loc_alloca.len() { return -1 }
     ra.loc_alloca[idx]
 }
@@ -184,8 +195,7 @@ pub fn ra_can_fold_imm_b(m: MirModule, op: i64, c: i64, bb: i64) -> bool {
     false
 }
 
-pub fn ra_record_use(mut iv_end: Vec[i64], mut iv_weight: Vec[i64], mut const_needs_reg: Vec[i64], lo_id: i64, vid: i64, pos: i64, w: i64) {
-    let idx = vid - lo_id
+pub fn ra_record_use(mut iv_end: Vec[i64], mut iv_weight: Vec[i64], mut const_needs_reg: Vec[i64], idx: i64, pos: i64, w: i64) {
     if idx < 0 || idx >= iv_end.len() {
         return
     }
@@ -205,25 +215,35 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
     let b0 = m.fn_blk_start[fid]
     let bn = m.fn_blk_count[fid]
 
-    // Find tight fn-local inst_id range [lo_id .. hi_id] to avoid O(n_fn * n_module_inst) allocations!
-    var lo_id: i64 = 9223372036854775807
-    var hi_id: i64 = -1
+    // 2-segment dense fn-local mapping: Seg 1 (< orig_inst_cnt) + Seg 2 (>= orig_inst_cnt)
+    var split = m.orig_inst_cnt
+    if split <= 0 { split = m.inst_op.len() }
+    let max_i: i64 = 9223372036854775807
+    var lo1 = max_i
+    var hi1: i64 = -1
+    var lo2 = max_i
+    var hi2: i64 = -1
     var rb = b0
     while rb < b0 + bn {
         var rid = m.blk_head[rb]
         while rid != -1 {
-            if rid < lo_id { lo_id = rid }
-            if rid > hi_id { hi_id = rid }
+            if rid < split {
+                if rid < lo1 { lo1 = rid }
+                if rid > hi1 { hi1 = rid }
+            } else {
+                if rid < lo2 { lo2 = rid }
+                if rid > hi2 { hi2 = rid }
+            }
             rid = m.inst_next[rid]
         }
         rb += 1
     }
-    var span: i64 = 1
-    if hi_id >= lo_id {
-        span = hi_id - lo_id + 1
-    } else {
-        lo_id = 0
-    }
+    var len1: i64 = 0
+    if hi1 >= lo1 { len1 = hi1 - lo1 + 1 } else { lo1 = 0 }
+    var len2: i64 = 0
+    if hi2 >= lo2 { len2 = hi2 - lo2 + 1 } else { lo2 = split }
+    var span = len1 + len2
+    if span <= 0 { span = 1 }
 
     var loc_reg = Vec.zeroed(span)
     var loc_spill = Vec.zeroed(span)
@@ -265,7 +285,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
 
         var id = m.blk_head[b]
         while id != -1 {
-            let li = id - lo_id
+            let li = ra_idx2(lo1, len1, lo2, len2, id)
             inst_pos[li] = pos
             let op = m.inst_op[id]
             let ty = m.inst_ty[id]
@@ -283,7 +303,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 alloca_bytes += sz
             }
 
-            if ty == MIR_TY_I64() || ty == MIR_TY_PTR() || ty == MIR_TY_V128() {
+            if op != MIR_OP_TAILCALL() && (ty == MIR_TY_I64() || ty == MIR_TY_PTR() || ty == MIR_TY_V128()) {
                 iv_start[li] = pos
                 iv_end[li] = pos
                 iv_weight[li] = w
@@ -301,51 +321,51 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
             if op == MIR_OP_PHI() {
                 // PHI incoming uses are recorded at the END of each predecessor block in Step 1b
             } else if op == MIR_OP_CSEL_GT() {
-                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
-                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, bb, pos, w)
-                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, m.extra[c], pos, w)
-                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, m.extra[c + 1], pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, a), pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, bb), pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, m.extra[c]), pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, m.extra[c + 1]), pos, w)
             } else if op == MIR_OP_VTBL2() || op == MIR_OP_VTBL4() {
                 var cnt: i64 = 2
                 if op == MIR_OP_VTBL4() { cnt = 4 }
                 var k: i64 = 0
                 while k < cnt {
-                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, m.extra[a + k], pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, m.extra[a + k]), pos, w)
                     k += 1
                 }
-                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, bb, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, bb), pos, w)
             } else if op == MIR_OP_VLD3_16B() || op == MIR_OP_VST3_16B() ||
                       op == MIR_OP_VLD4_16B() || op == MIR_OP_VST4_16B() {
-                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, a), pos, w)
                 var cnt: i64 = 3
                 if op == MIR_OP_VLD4_16B() || op == MIR_OP_VST4_16B() { cnt = 4 }
                 var k: i64 = 0
                 while k < cnt {
-                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, m.extra[bb + k], pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, m.extra[bb + k]), pos, w)
                     k += 1
                 }
             } else if op == MIR_OP_CALL() || op == MIR_OP_TAILCALL() || op == MIR_OP_SYSCALL() {
                 if op == MIR_OP_SYSCALL() {
-                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, a), pos, w)
                 }
                 let cnt = m.extra[bb]
                 var k: i64 = 0
                 while k < cnt {
                     let v = m.extra[bb + 1 + k]
-                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, v, pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, v), pos, w)
                     k += 1
                 }
             } else if op == MIR_OP_RET() {
                 if a >= 0 {
-                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
-                    let ai = a - lo_id
+                    let ai = ra_idx2(lo1, len1, lo2, len2, a)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ai, pos, w)
                     if ai >= 0 && ai < span && iv_hint[ai] == -1 { iv_hint[ai] = 0 } // hint x0 / v0
                 }
             } else if op != MIR_OP_CONST_I64() && op != MIR_OP_CONST_ADDR() &&
                       op != MIR_OP_PARAM() && op != MIR_OP_ALLOCA() &&
                       op != MIR_OP_RT_BSS() && op != MIR_OP_JMP() && op != MIR_OP_TRAP() &&
                       op != MIR_OP_YIELD() {
-                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, a), pos, w)
                 if op != MIR_OP_BR() && op != MIR_OP_BR_TBZ() && op != MIR_OP_BR_TBNZ() &&
                    op != MIR_OP_LOAD8_U() && op != MIR_OP_LOAD16_U() &&
                    op != MIR_OP_LOAD32_U() && op != MIR_OP_LOAD64() && op != MIR_OP_VLOAD128() &&
@@ -359,14 +379,14 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                    op != MIR_OP_VCMLT0_16B() && op != MIR_OP_VSHRN4_U64() && op != MIR_OP_VREV32_16B() &&
                    op != MIR_OP_VADDV_16B() && op != MIR_OP_VUMAXV_16B() && op != MIR_OP_VADDP_2D() {
                     if !ra_can_fold_imm_b(m, op, c, bb) {
-                        ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, bb, pos, w)
+                        ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, bb), pos, w)
                     }
                 }
                 if op == MIR_OP_SELECT() || op == MIR_OP_MADD() || op == MIR_OP_MSUB() ||
                    op == MIR_OP_STORE64_IDX() || op == MIR_OP_STORE8_IDX() ||
                    op == MIR_OP_CAS_I64() || op == MIR_OP_SHA256H() || op == MIR_OP_SHA256H2() ||
                    op == MIR_OP_SHA256SU1() || op == MIR_OP_VBSL() || op == MIR_OP_VINS_I64() {
-                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, c, pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, c), pos, w)
                 }
             }
 
@@ -393,9 +413,9 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 if pred_b >= b0 && pred_b < b0 + bn {
                     let pred_end = blk_end_pos[pred_b - b0]
                     let pw = ra_pow10(m.blk_loop_depth[pred_b])
-                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, pv, pred_end, pw)
+                    let pvi = ra_idx2(lo1, len1, lo2, len2, pv)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, pvi, pred_end, pw)
                     // Hint backedge incoming value to coalesce with PHI's register!
-                    let pvi = pv - lo_id
                     if pred_b >= pb_scan && pvi >= 0 && pvi < span && phi_coalesce[pvi] == -1 {
                         phi_coalesce[pvi] = pid
                     }
@@ -408,8 +428,6 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
     }
 
     // Step 2: Extend live intervals across loop backedges!
-    // Any value defined before a loop header and live inside/across the loop must
-    // stay live until the end of the loop's backedge block.
     var tail = b0
     while tail < b0 + bn {
         var s_idx: i64 = 0
@@ -422,7 +440,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 var vi: i64 = 0
                 while vi < fn_vals.len() {
                     let v = fn_vals[vi]
-                    let vl = v - lo_id
+                    let vl = ra_idx2(lo1, len1, lo2, len2, v)
                     if iv_start[vl] < loop_start && iv_end[vl] >= loop_start && iv_end[vl] < loop_end {
                         iv_end[vl] = loop_end
                     }
@@ -446,7 +464,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
     var vi: i64 = 0
     while vi < fn_vals.len() {
         let v = fn_vals[vi]
-        let vl = v - lo_id
+        let vl = ra_idx2(lo1, len1, lo2, len2, v)
         // Skip allocating any register/spill for constants that are 100% immediate-folded!
         if m.inst_op[v] == MIR_OP_CONST_I64() && const_needs_reg[vl] == 0 {
             vi += 1
@@ -461,7 +479,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
         var k: i64 = 0
         while k < active_gpr.len() {
             let av = active_gpr[k]
-            let avl = av - lo_id
+            let avl = ra_idx2(lo1, len1, lo2, len2, av)
             let exp_end = iv_end[avl]
             if exp_end < s || (reuse_dying && exp_end == s) {
                 let reg = loc_reg[avl]
@@ -479,7 +497,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
         k = 0
         while k < active_vec.len() {
             let av = active_vec[k]
-            let avl = av - lo_id
+            let avl = ra_idx2(lo1, len1, lo2, len2, av)
             let exp_end = iv_end[avl]
             if exp_end < s || (reuse_dying && exp_end == s) {
                 let reg = loc_reg[avl]
@@ -507,7 +525,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
 
         var eff_hint = iv_hint[vl]
         if eff_hint == -1 && phi_coalesce[vl] >= 0 {
-            let pi = phi_coalesce[vl] - lo_id
+            let pi = ra_idx2(lo1, len1, lo2, len2, phi_coalesce[vl])
             if pi >= 0 && pi < span && loc_reg[pi] >= 0 {
                 eff_hint = loc_reg[pi]
             }
@@ -529,7 +547,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 var ai: i64 = 0
                 while ai < active_gpr.len() {
                     let av = active_gpr[ai]
-                    let avl = av - lo_id
+                    let avl = ra_idx2(lo1, len1, lo2, len2, av)
                     let ar = loc_reg[avl]
                     if (crosses_call == 0 || (ar >= 19 && ar <= 28)) && iv_weight[avl] < min_w {
                         min_w = iv_weight[avl]
@@ -539,7 +557,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 }
                 if victim_idx >= 0 {
                     let victim = active_gpr[victim_idx]
-                    let victl = victim - lo_id
+                    let victl = ra_idx2(lo1, len1, lo2, len2, victim)
                     let vr = loc_reg[victl]
                     loc_reg[victl] = -1
                     loc_spill[victl] = spill_bytes
@@ -567,7 +585,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 var ai: i64 = 0
                 while ai < active_vec.len() {
                     let av = active_vec[ai]
-                    let avl = av - lo_id
+                    let avl = ra_idx2(lo1, len1, lo2, len2, av)
                     let ar = loc_reg[avl]
                     if (crosses_call == 0 || (ar >= 8 && ar <= 15)) && iv_weight[avl] < min_w {
                         min_w = iv_weight[avl]
@@ -577,7 +595,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 }
                 if victim_idx >= 0 {
                     let victim = active_vec[victim_idx]
-                    let victl = victim - lo_id
+                    let victl = ra_idx2(lo1, len1, lo2, len2, victim)
                     let vr = loc_reg[victl]
                     loc_reg[victl] = -1
                     spill_bytes = ra_align16(spill_bytes)
@@ -618,7 +636,10 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
     }
 
     RegAllocResult {
-        lo_id: lo_id,
+        lo1: lo1,
+        len1: len1,
+        lo2: lo2,
+        len2: len2,
         loc_reg: loc_reg,
         loc_spill: loc_spill,
         loc_alloca: loc_alloca,
