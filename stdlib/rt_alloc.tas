@@ -243,8 +243,8 @@ fn rt_large_cache_try_pop(bytes: i64) -> i64 {
 }
 
 fn rt_large_cache_push(p: i64, cap: i64, raw_base: i64, raw_bytes: i64, kind: i64) -> bool {
-    // Only cache buffers up to 128 MiB
-    if cap <= 32768 || cap > 134217728 { return false }
+    // Only cache buffers up to 32 MiB to keep peak RSS bounded while caching churn (8 MiB) & compiler buffers
+    if cap <= 32768 || cap > 33554432 { return false }
     let bss = __tas_rt_bss()
     let base = bss + 160
     var dst_slot: i64 = -1

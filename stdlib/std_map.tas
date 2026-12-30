@@ -5,9 +5,9 @@
 // Control byte states:
 //   0x80 = EMPTY, 0xFE = DELETED (tombstone), 0x00..0x7F = FULL (7-bit h2 tag)
 //
-// Loop-free first-group fast paths in insert/get_or/contains/remove handle ~95-99% of operations
-// straight-line with zero loop overhead and minimal register pressure, falling back to full
-// multi-group/collision probing only when needed.
+// Zero-stack-frame leaf functions for get_or/contains/remove (0 prologue, 0 callee-saves),
+// single-multiply Fibonacci/SplitMix hash (independent of LCG multiplier 2654435761),
+// single vload per probe, and eq ^ (15 << tz) nibble clearing.
 
 use "rt_alloc.tas"
 
@@ -85,12 +85,10 @@ fn map_rehash(mut m: RtHashMap, new_ng: i64) {
             let sp = old_slots + (i << 4)
             let k = __tas_load_i64(sp)
             let v = __tas_load_i64(sp + 8)
-            var h = k * 0x9E3779B97F4A7C15
-            h = h ^ ushr(h, 30)
-            h = h * 0xBF58476D1CE4E5B9
-            h = h ^ ushr(h, 27)
+            var h = k * 0xBF58476D1CE4E5B9
+            h = h ^ ushr(h, 32)
             let h2 = h & 0x7F
-            var g = ushr((ushr(h, 32) & 0xFFFFFFFF) * new_ng, 32)
+            var g = umulh(h, new_ng)
             while true {
                 let gv = __tas_vload(new_ctrl + (g << 4))
                 let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
@@ -118,24 +116,26 @@ fn map_rehash(mut m: RtHashMap, new_ng: i64) {
     m.growth_left = nm.growth_left
 }
 
-fn map_insert_slow(mut m: RtHashMap, k: i64, v: i64) {
-    if m.growth_left == 0 {
-        let cap = m.num_groups << 4
-        var ng: i64 = 2
-        if m.num_groups != 0 {
-            if (m.len << 1) < cap { ng = m.num_groups } else { ng = m.num_groups << 1 }
-        }
-        map_rehash(mut m, ng)
+fn map_rehash_auto(mut m: RtHashMap) {
+    let cap = m.num_groups << 4
+    var ng: i64 = 2
+    if m.num_groups != 0 {
+        if (m.len << 1) < cap { ng = m.num_groups } else { ng = m.num_groups << 1 }
     }
-    var h = k * 0x9E3779B97F4A7C15
-    h = h ^ ushr(h, 30)
-    h = h * 0xBF58476D1CE4E5B9
-    h = h ^ ushr(h, 27)
+    map_rehash(mut m, ng)
+}
+
+pub fn __tas_map_insert(mut m: RtHashMap, k: i64, v: i64) {
+    if m.growth_left == 0 {
+        map_rehash_auto(mut m)
+    }
+    var h = k * 0xBF58476D1CE4E5B9
+    h = h ^ ushr(h, 32)
     let h2 = h & 0x7F
     let ng = m.num_groups
     let ctrl = m.ctrl
     let slots = m.slots
-    var g = ushr((ushr(h, 32) & 0xFFFFFFFF) * ng, 32)
+    var g = umulh(h, ng)
     let vh2 = __tas_vdup_16b(h2)
     let v80 = __tas_vdup_16b(0x80)
     var first_avail: i64 = -1
@@ -151,66 +151,48 @@ fn map_insert_slow(mut m: RtHashMap, k: i64, v: i64) {
                 __tas_store_i64(sp + 8, v)
                 return
             }
-            eq = eq & ((15 << tz) ^ -1)
+            eq = eq ^ (15 << tz)
         }
         if first_avail < 0 {
             let av = __tas_vshrn4_u64(__tas_vcmlt0_16b(gv))
             if av != 0 {
                 first_avail = goff + ushr(ctz(av), 2)
+                if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 {
+                    if __tas_load_u8(ctrl + first_avail) == 0x80 { m.growth_left -= 1 }
+                    __tas_store_u8(ctrl + first_avail, h2)
+                    let sp = slots + (first_avail << 4)
+                    __tas_store_i64(sp, k)
+                    __tas_store_i64(sp + 8, v)
+                    m.len += 1
+                    return
+                }
             }
-        }
-        let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
-        if em != 0 {
-            var idx = first_avail
-            if idx < 0 { idx = goff + ushr(ctz(em), 2) }
-            if __tas_load_u8(ctrl + idx) == 0x80 { m.growth_left -= 1 }
-            __tas_store_u8(ctrl + idx, h2)
-            let sp = slots + (idx << 4)
-            __tas_store_i64(sp, k)
-            __tas_store_i64(sp + 8, v)
-            m.len += 1
-            return
-        }
-        g += 1
-        if g == ng { g = 0 }
-    }
-}
-
-pub fn __tas_map_insert(mut m: RtHashMap, k: i64, v: i64) {
-    let gl = m.growth_left
-    if gl > 0 {
-        var h = k * 0x9E3779B97F4A7C15
-        h = h ^ ushr(h, 30)
-        h = h * 0xBF58476D1CE4E5B9
-        h = h ^ ushr(h, 27)
-        let h2 = h & 0x7F
-        let goff = ushr((ushr(h, 32) & 0xFFFFFFFF) * m.num_groups, 32) << 4
-        let ctrl = m.ctrl
-        let gv = __tas_vload(ctrl + goff)
-        let eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(h2)))
-        if eq == 0 {
-            let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(0x80)))
-            if em != 0 {
-                let av = __tas_vshrn4_u64(__tas_vcmlt0_16b(gv))
-                let idx = goff + ushr(ctz(av), 2)
-                if __tas_load_u8(ctrl + idx) == 0x80 { m.growth_left = gl - 1 }
-                __tas_store_u8(ctrl + idx, h2)
-                let sp = m.slots + (idx << 4)
+        } else {
+            if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 {
+                if __tas_load_u8(ctrl + first_avail) == 0x80 { m.growth_left -= 1 }
+                __tas_store_u8(ctrl + first_avail, h2)
+                let sp = slots + (first_avail << 4)
                 __tas_store_i64(sp, k)
                 __tas_store_i64(sp + 8, v)
                 m.len += 1
                 return
             }
         }
+        g += 1
+        if g == ng { g = 0 }
     }
-    map_insert_slow(mut m, k, v)
 }
 
-fn map_get_or_slow(m: RtHashMap, k: i64, def: i64, h2: i64, g0: i64) -> i64 {
+// Pure leaf function (zero bl -> zero stack frame, zero callee-saves!)
+pub fn __tas_map_get_or(m: RtHashMap, k: i64, def: i64) -> i64 {
     let ng = m.num_groups
+    if ng == 0 { return def }
+    var h = k * 0xBF58476D1CE4E5B9
+    h = h ^ ushr(h, 32)
+    let h2 = h & 0x7F
     let ctrl = m.ctrl
     let slots = m.slots
-    var g = g0
+    var g = umulh(h, ng)
     let vh2 = __tas_vdup_16b(h2)
     let v80 = __tas_vdup_16b(0x80)
     while true {
@@ -224,7 +206,7 @@ fn map_get_or_slow(m: RtHashMap, k: i64, def: i64, h2: i64, g0: i64) -> i64 {
             if __tas_load_i64(sp) == k {
                 return __tas_load_i64(sp + 8)
             }
-            eq = eq & ((15 << tz) ^ -1)
+            eq = eq ^ (15 << tz)
         }
         if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 { return def }
         g += 1
@@ -233,47 +215,20 @@ fn map_get_or_slow(m: RtHashMap, k: i64, def: i64, h2: i64, g0: i64) -> i64 {
     def
 }
 
-pub fn __tas_map_get_or(m: RtHashMap, k: i64, def: i64) -> i64 {
-    let ng = m.num_groups
-    if ng == 0 { return def }
-    var h = k * 0x9E3779B97F4A7C15
-    h = h ^ ushr(h, 30)
-    h = h * 0xBF58476D1CE4E5B9
-    h = h ^ ushr(h, 27)
-    let h2 = h & 0x7F
-    let g = ushr((ushr(h, 32) & 0xFFFFFFFF) * ng, 32)
-    let goff = g << 4
-    let gv = __tas_vload(m.ctrl + goff)
-    let eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(h2)))
-    if eq != 0 {
-        let idx = goff + ushr(ctz(eq), 2)
-        let sp = m.slots + (idx << 4)
-        if __tas_load_i64(sp) == k {
-            return __tas_load_i64(sp + 8)
-        }
-        return map_get_or_slow(m, k, def, h2, g)
-    }
-    if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(0x80))) != 0 { return def }
-    var next_g = g + 1
-    if next_g == ng { next_g = 0 }
-    map_get_or_slow(m, k, def, h2, next_g)
-}
-
 pub fn __tas_map_get(m: RtHashMap, k: i64) -> i64 {
     __tas_map_get_or(m, k, 0)
 }
 
+// Pure leaf function (zero bl -> zero stack frame, zero callee-saves!)
 pub fn __tas_map_contains(m: RtHashMap, k: i64) -> bool {
     let ng = m.num_groups
     if ng == 0 { return false }
-    var h = k * 0x9E3779B97F4A7C15
-    h = h ^ ushr(h, 30)
-    h = h * 0xBF58476D1CE4E5B9
-    h = h ^ ushr(h, 27)
+    var h = k * 0xBF58476D1CE4E5B9
+    h = h ^ ushr(h, 32)
     let h2 = h & 0x7F
     let ctrl = m.ctrl
     let slots = m.slots
-    var g = ushr((ushr(h, 32) & 0xFFFFFFFF) * ng, 32)
+    var g = umulh(h, ng)
     let vh2 = __tas_vdup_16b(h2)
     let v80 = __tas_vdup_16b(0x80)
     while true {
@@ -286,7 +241,7 @@ pub fn __tas_map_contains(m: RtHashMap, k: i64) -> bool {
             if __tas_load_i64(slots + (idx << 4)) == k {
                 return true
             }
-            eq = eq & ((15 << tz) ^ -1)
+            eq = eq ^ (15 << tz)
         }
         if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 { return false }
         g += 1
@@ -299,11 +254,16 @@ pub fn __tas_map_has(m: RtHashMap, k: i64) -> bool {
     __tas_map_contains(m, k)
 }
 
-fn map_remove_slow(mut m: RtHashMap, k: i64, h2: i64, g0: i64) -> bool {
+// Pure leaf function (zero bl -> zero stack frame, zero callee-saves!)
+pub fn __tas_map_remove(mut m: RtHashMap, k: i64) -> bool {
     let ng = m.num_groups
+    if ng == 0 { return false }
+    var h = k * 0xBF58476D1CE4E5B9
+    h = h ^ ushr(h, 32)
+    let h2 = h & 0x7F
     let ctrl = m.ctrl
     let slots = m.slots
-    var g = g0
+    var g = umulh(h, ng)
     let vh2 = __tas_vdup_16b(h2)
     let v80 = __tas_vdup_16b(0x80)
     while true {
@@ -323,46 +283,13 @@ fn map_remove_slow(mut m: RtHashMap, k: i64, h2: i64, g0: i64) -> bool {
                 m.len -= 1
                 return true
             }
-            eq = eq & ((15 << tz) ^ -1)
+            eq = eq ^ (15 << tz)
         }
         if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 { return false }
         g += 1
         if g == ng { g = 0 }
     }
     false
-}
-
-pub fn __tas_map_remove(mut m: RtHashMap, k: i64) -> bool {
-    let ng = m.num_groups
-    if ng == 0 { return false }
-    var h = k * 0x9E3779B97F4A7C15
-    h = h ^ ushr(h, 30)
-    h = h * 0xBF58476D1CE4E5B9
-    h = h ^ ushr(h, 27)
-    let h2 = h & 0x7F
-    let g = ushr((ushr(h, 32) & 0xFFFFFFFF) * ng, 32)
-    let goff = g << 4
-    let ctrl = m.ctrl
-    let gv = __tas_vload(ctrl + goff)
-    let eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(h2)))
-    if eq != 0 {
-        let idx = goff + ushr(ctz(eq), 2)
-        if __tas_load_i64(m.slots + (idx << 4)) == k {
-            if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(0x80))) != 0 {
-                __tas_store_u8(ctrl + idx, 0x80)
-                m.growth_left += 1
-            } else {
-                __tas_store_u8(ctrl + idx, 0xFE)
-            }
-            m.len -= 1
-            return true
-        }
-        return map_remove_slow(mut m, k, h2, g)
-    }
-    if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(0x80))) != 0 { return false }
-    var next_g = g + 1
-    if next_g == ng { next_g = 0 }
-    map_remove_slow(mut m, k, h2, next_g)
 }
 
 pub fn __tas_map_len(m: RtHashMap) -> i64 {
