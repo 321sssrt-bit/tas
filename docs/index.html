@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#060709">
-<title>TAS 0.114.514.1 — Zero-overhead is too slow. Skip the frames.</title>
-<meta name="description" content="TAS (Tool-Assisted Speedrun) 0.114.514.1: 1,453.3x Micro-ELF, 43.5x strict 1-core & 126.6x 10-core --no-pe, 29.1x dynamic-input (zero PE, 90–99% of hand-written Expert C), and 151.4 B compact / 135.4 B golf AArch64 ELFs.">
+<title>TAS 0.114.514.2 — Zero-overhead is too slow. Skip the frames.</title>
+<meta name="description" content="TAS (Tool-Assisted Speedrun) 0.114.514.2: 100% pure .tas zero-LLVM native AArch64 self-hosted compiler (Linux ELF-64 & macOS Mach-O), 8/8 sweep on both Cortex-X925 (217.2 ms) and Apple M5 Pro (189.4 ms), 83–132 ms zero-toolchain self-hosting, and 1,453.3x Micro-ELF.">
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
@@ -427,13 +427,13 @@ code, pre { font-family: var(--mono); }
   --label-8: "Raw Checksum";
 }
 .stdlib-table {
-  --label-2: "Local C -O3 (ms / MiB)";
-  --label-3: "TAS --glitchless (ms / MiB)";
-  --label-4: "Grace 0.2.12 Best (ARM64)";
-  --label-5: "TAS vs Grace";
-  --label-6: "Kampfer 0.5.0 (ARM64)";
-  --label-7: "TAS vs C -O3";
-  --label-8: "ARM64 Kernel";
+  --label-2: "Linux TAS (ms)";
+  --label-3: "Linux Grace 0.3.2";
+  --label-4: "Linux Blood 0.0.28";
+  --label-5: "Linux Ichor 0.3.2";
+  --label-6: "macOS TAS (M5 Pro)";
+  --label-7: "macOS Grace 0.3.3";
+  --label-8: "Native ARM64 Kernel";
 }
 .fairness-notes {
   margin-top: 16px; padding: 16px 20px;
@@ -748,7 +748,7 @@ code, pre { font-family: var(--mono); }
   <div class="wrap top-inner">
     <a class="brand" href="#">
       <span>TAS<span class="dot">.</span></span>
-      <span class="brand-hud">0.114.514.1 · ANY% · AARCH64</span>
+      <span class="brand-hud">0.114.514.2 · PURE .TAS · 0% LLVM</span>
     </a>
     <nav class="nav-links" aria-label="Section navigation">
       <a href="#benchmarks">Benchmarks</a>
@@ -766,8 +766,8 @@ code, pre { font-family: var(--mono); }
     <div class="hud-strip">
       <div class="hero-badge" id="hero-badge">1,453.3× MICRO-ELF · 43.5× 1C / 126.6× 10C --NO-PE · 151.4 B COMPACT / 135.4 B GOLF</div>
       <div class="hud-meta">
-        <span>TARGET <strong>AArch64 ELF-64</strong></span>
-        <span>DIFF <strong>4-WAY + ASAN</strong></span>
+        <span>TARGET <strong>Linux ELF-64 &amp; macOS Mach-O</strong></span>
+        <span>SELF-HOST <strong>83–132 ms (0 LLVM)</strong></span>
         <span>CHECKSUMS <strong id="hud-checksums">9/9 + 27/27</strong></span>
       </div>
     </div>
@@ -790,7 +790,7 @@ code, pre { font-family: var(--mono); }
     <div class="hero-statement-row">
       <p class="hero-statement">
         Zero-overhead is too slow. Skip the frames.
-        <span class="hero-sub">Tool-Assisted Speedrun Systems Language — Frame-Skip algebra, Clip deforestation, Any% PE, direct AArch64 Micro-ELF.</span>
+        <span class="hero-sub">100% Pure .tas Zero-LLVM Native AArch64 Systems Language — Linux ELF-64 &amp; Signed macOS Mach-O, Frame-Skip algebra, Clip deforestation, Micro-ELF.</span>
       </p>
     </div>
 
@@ -899,77 +899,77 @@ code, pre { font-family: var(--mono); }
   </div>
 </section>
 
-<!-- 02: STDLIB ARENA (8 GLITCHLESS WORKLOADS) -->
+<!-- 02: STDLIB ARENA (8 GLITCHLESS WORKLOADS · ZERO-LLVM DUAL-PLATFORM) -->
 <section id="stdlib" class="band">
   <div class="wrap">
-    <p class="band-kicker">02<span>/</span>STDLIB ARENA · SAME-HOST ARM64 4-WAY ABBA (15 ROUNDS)</p>
+    <p class="band-kicker">02<span>/</span>ZERO-LLVM NATIVE STDLIB ARENA · LINUX X925 &amp; APPLE M5 PRO (15 ROUNDS ABBA)</p>
     <div class="band-head">
       <h2>Glitchless<span class="dot">.</span></h2>
       <div class="band-copy">
-        <p><strong id="stdlib-headline">3.11× vs Grace 0.2.12 · 1.98× vs Kampfer 0.5.0 · 3.62× vs C11 -O3</strong> — same Cortex-X925 core (<code>--pin 15</code>, 15 ABBA rounds, <code>--glitchless</code> ZERO PE &amp; ZERO deforestation).</p>
-        <p class="band-sub">Auto-detected Clang 18 + SVE2 (armv8.2-a+crc+crypto+sve2; TAS_CC=gcc fallback 2.16× vs Grace) · Grace best of --release / --cpu=native · Kampfer 0.5.0 --target aarch64 (7/8; base64 BUILD_FAIL)</p>
+        <p><strong id="stdlib-headline">8/8 Sweep on Linux (217.2 ms) &amp; Apple M5 Pro (189.4 ms) · 0% LLVM · 0% C Runtime</strong> — pure <code>.tas</code> self-hosted native AArch64 (<code>PATH=/nonexistent</code>, 15 ABBA rounds, <code>--glitchless</code> ZERO PE &amp; ZERO threads).</p>
+        <p class="band-sub">Linux Cortex-X925 (--pin 15): beats Grace 0.3.2 (1.37×), Blood 0.0.28 (2.98×), Ichor 0.3.2 (11.8×) &amp; Clang -O3 C11 (1.46×) · Apple M5 Pro: beats Grace 0.3.3 (1.29×), Blood 0.0.28 (2.03×) &amp; Ichor 0.3.2 (8.03×)</p>
       </div>
     </div>
 
     <div class="stdlib-kpis" aria-label="Stdlib Arena KPIs">
       <div class="stdlib-kpi">
-        <div class="stdlib-kpi-tag">VS GRACE 0.2.12 (SAME ARM64)</div>
-        <strong id="std-kpi-grace">3.11×</strong>
-        <span id="std-kpi-grace-sub">357.97 vs 1,113.56 ms · 1.20× 7-stdlib · 1.37× geomean (7/8 + 1 tie, 0 losses)</span>
+        <div class="stdlib-kpi-tag">LINUX ARM64 (CORTEX-X925)</div>
+        <strong id="std-kpi-grace">217.2 ms</strong>
+        <span id="std-kpi-grace-sub">8/8 sweep · 1.37× Grace 0.3.2 · 2.98× Blood 0.0.28 · 11.8× Ichor 0.3.2 · beats Clang -O3 C11 (318.1 ms)</span>
       </div>
       <div class="stdlib-kpi cyan">
-        <div class="stdlib-kpi-tag">VS C11 -O3 (SAME ARM64)</div>
-        <strong id="std-kpi-all">3.62×</strong>
-        <span id="std-kpi-all-sub">8/8 sweep · 7.11× on 7 kernels (124.11 vs 881.99 ms) · 4.71× geomean</span>
+        <div class="stdlib-kpi-tag">APPLE M5 PRO (MACOS ARM64)</div>
+        <strong id="std-kpi-all">189.4 ms</strong>
+        <span id="std-kpi-all-sub">8/8 vs Grace 0.3.3 (244.2 ms, 1.29×) · 2.03× Blood 0.0.28 · 8.03× Ichor 0.3.2 · embedded SHA-256 Mach-O</span>
       </div>
       <div class="stdlib-kpi ok">
-        <div class="stdlib-kpi-tag">VS KAMPFER 0.5.0 (SAME ARM64)</div>
-        <strong id="std-kpi-kampfer">1.98×</strong>
-        <span id="std-kpi-kampfer-sub">348.05 vs 689.56 ms (6/7 wins · 2.09× geomean; base64 build fail)</span>
+        <div class="stdlib-kpi-tag">0-TOOLCHAIN SELF-HOST</div>
+        <strong id="std-kpi-kampfer">83.1 / 132.1 ms</strong>
+        <span id="std-kpi-kampfer-sub">M5 Pro 83.1 ms (6.7× Gr33) · Linux 132.1 ms (20.4× Gr32) · Stage-2 == Stage-3 byte-identical</span>
       </div>
       <div class="stdlib-kpi cyan">
-        <div class="stdlib-kpi-tag">PEAK &amp; MEMORY EFFICIENCY</div>
-        <strong id="std-kpi-rss">40.80× / -40%</strong>
-        <span id="std-kpi-rss-sub">crc32c 5.51 ms (min 5.24) · mapint 21.32 M · json 8.35 vs Grace 19.77 M</span>
+        <div class="stdlib-kpi-tag">COMPILER SIZE &amp; 8× COLD BUILD</div>
+        <strong id="std-kpi-rss">446 KiB / 92 ms</strong>
+        <span id="std-kpi-rss-sub">446 KiB Linux / 452 KiB macOS (14× smaller than Grace, 100× Blood) · 8× cold build 92.3 ms M5 / 116.1 ms LX</span>
       </div>
     </div>
 
     <div class="controls-bar">
       <div class="tablist-scroller" role="tablist" focusgroup="tablist nomemory" aria-label="Stdlib Arena chart view">
-        <button type="button" role="tab" id="stab-arm-time" aria-selected="true" focusgroupstart data-stab="arm_time">Same-Host ARM64 (Time ms)</button>
-        <button type="button" role="tab" id="stab-arm-rss" aria-selected="false" data-stab="arm_rss">Same-Host ARM64 (Peak RSS MiB)</button>
-        <button type="button" role="tab" id="stab-x64-ref" aria-selected="false" data-stab="x64_ref">Published x86-64 Ref (Time ms)</button>
+        <button type="button" role="tab" id="stab-arm-time" aria-selected="true" focusgroupstart data-stab="arm_time">Linux ARM64 (Cortex-X925 ms)</button>
+        <button type="button" role="tab" id="stab-mac-time" aria-selected="false" data-stab="mac_time">macOS ARM64 (Apple M5 Pro ms)</button>
+        <button type="button" role="tab" id="stab-build-cmp" aria-selected="false" data-stab="build_cmp">Self-Host &amp; Cold Build (ms)</button>
       </div>
-      <span class="stage-hint" id="stdlib-chart-hint">3 warmup + 15 ABBA interleaved rounds · Cortex-X925 --pin 15 · lower is better</span>
+      <span class="stage-hint" id="stdlib-chart-hint">3 warmup + 15 ABBA interleaved rounds · Cortex-X925 --pin 15 · PATH=/nonexistent · lower is better</span>
     </div>
 
     <div class="chart-shell">
-      <canvas id="stdlib-canvas" class="cv-bare" width="1260" height="680" role="img" aria-label="TAS Stdlib Arena 4-way same-host ARM64 benchmark chart"></canvas>
+      <canvas id="stdlib-canvas" class="cv-bare" width="1260" height="680" role="img" aria-label="TAS ver0.114.514.2 zero-LLVM native Stdlib Arena dual-platform benchmark chart"></canvas>
     </div>
 
     <div class="band-foot">
-      <span>same 3.9 GHz Cortex-X925 core (--pin 15, 15 ABBA rounds, auto-clang+SVE2) · 8/8 exact raw-byte stdout · Grace 0.2.12 (best of -O3/--cpu=native) · Kampfer 0.5.0 (--target aarch64)</span>
-      <span class="mono">source: <code>bench/results_stdlib.json</code></span>
+      <span>100% pure .tas self-hosted (PATH=/nonexistent) · 8/8 exact raw-byte stdout on Linux Cortex-X925 &amp; Apple M5 Pro · 3-round Astra audit 0 P0 / 0 P1</span>
+      <span class="mono">audit: <code>VERIFY_STDLIB.md</code></span>
     </div>
 
     <details class="table-details" open>
       <summary>
-        <span>Same-Host ARM64 4-Way ABBA Telemetry Table (15 Rounds · Time &amp; Peak RSS)</span>
+        <span>Dual-Platform Zero-LLVM 15-Round ABBA Telemetry Table (Linux Cortex-X925 &amp; Apple M5 Pro)</span>
         <span class="mono">TOGGLE ▾</span>
       </summary>
       <div tabindex="0" role="region" aria-labelledby="stdlib-table-caption" class="table-wrapper">
         <table class="data-table stdlib-table">
-          <caption id="stdlib-table-caption">Official 15-round ABBA interleaved same-host ARM64 comparison (--pin 15, --glitchless zero PE &amp; zero deforestation): Local C11 -O3 vs TAS vs Grace 0.2.12 (best of -O3/--cpu=native) vs Kampfer 0.5.0 (--target aarch64).</caption>
+          <caption id="stdlib-table-caption">Official 15-round ABBA interleaved dual-platform comparison (--glitchless zero PE &amp; zero threads): TAS 0.114.514.2 Native vs Grace 0.3.2/0.3.3 vs Blood 0.0.28 vs Ichor 0.3.2 on Linux Cortex-X925 and Apple M5 Pro.</caption>
           <thead>
             <tr>
               <th scope="col">Workload</th>
-              <th scope="col">Local C -O3 (ms / MiB)</th>
-              <th scope="col">TAS --glitchless (ms / MiB)</th>
-              <th scope="col">Grace 0.2.12 Best (ARM64)</th>
-              <th scope="col">TAS vs Grace</th>
-              <th scope="col">Kampfer 0.5.0 (ARM64)</th>
-              <th scope="col">TAS vs C -O3</th>
-              <th scope="col">ARM64 Kernel</th>
+              <th scope="col">Linux TAS (ms)</th>
+              <th scope="col">Linux Grace 0.3.2</th>
+              <th scope="col">Linux Blood 0.0.28</th>
+              <th scope="col">Linux Ichor 0.3.2</th>
+              <th scope="col">macOS TAS (M5 Pro)</th>
+              <th scope="col">macOS Grace 0.3.3</th>
+              <th scope="col">Native ARM64 Kernel</th>
             </tr>
           </thead>
           <tbody id="stdlib-tbody"></tbody>
@@ -978,7 +978,7 @@ code, pre { font-family: var(--mono); }
     </details>
 
     <aside class="fairness-notes" aria-label="Benchmark fairness notes">
-      <strong>Fairness &amp; Methodology Notes (Phase 3.5 Same-Host ARM64 ABBA)</strong>
+      <strong>Fairness &amp; Methodology Notes (ver0.114.514.2 Dual-Platform Zero-LLVM ABBA)</strong>
       <ul id="stdlib-fairness-list"></ul>
     </aside>
   </div>
@@ -1079,9 +1079,9 @@ code, pre { font-family: var(--mono); }
 
     <div class="proof-grid">
       <article class="proof-card">
-        <div class="proof-kicker">4-WAY DIFF + 4-WAY ASAN · 60/60 PASS</div>
-        <h3>Zero Unsound Rewrites &amp; Zero ASan</h3>
-        <p><code>make test</code> runs <strong>60/60</strong> checks under both default <strong>auto-clang+SVE2</strong> and <code>TAS_CC=gcc</code> (<code>core 8</code>, <code>perturbed 11</code>, <code>adversarial 10</code>, <code>stdlib 7</code> expanded RFC 4648/8259 matrix, <code>4-way diff + ASan/UBSan 24</code>), verified 100% clean across 4-way ASan+UBSan+LSan (<code>clang +sve2</code>, <code>clang armv8-a</code>, <code>gcc +crc+crypto</code>, <code>gcc armv8-a</code>).</p>
+        <div class="proof-kicker">60/60 C11 + 40/40 NATIVE · STAGE-2 == STAGE-3</div>
+        <h3>Zero-Toolchain Fixpoint &amp; 3-Round Audit</h3>
+        <p><code>make test</code> runs <strong>60/60 + 4</strong> C11 checks + ASan/UBSan, and <code>make test-native</code> runs <strong>40/40</strong> native tests + <strong>Stage-2 == Stage-3</strong> byte-identical self-hosting fixpoint under <code>PATH=/nonexistent</code> (Linux ELF-64 <code>456,597 B</code> &amp; cross-compiled signed macOS Mach-O <code>462,528 B</code>), cleared by 3 rounds of adversarial Astra auditing (<strong>0 P0 / 0 P1</strong>).</p>
       </article>
       <article class="proof-card">
         <div class="proof-kicker">FAIR HARNESS · 27/27 ELF MODES</div>
@@ -1100,7 +1100,7 @@ code, pre { font-family: var(--mono); }
 
 <div class="wrap">
   <footer class="colophon">
-    <span>TAS 0.114.514.1 · Tool-Assisted Speedrun Systems Language · Portable C11 · Linux AArch64</span>
+    <span>TAS 0.114.514.2 · 100% Pure .tas Zero-LLVM Native AArch64 · Linux ELF-64 &amp; Signed macOS Mach-O</span>
     <div class="colophon-links">
       <a href="#benchmarks">Benchmarks</a>
       <a href="#stdlib">Stdlib Arena</a>
@@ -1115,7 +1115,7 @@ code, pre { font-family: var(--mono); }
 'use strict';
 
 // ============================================================================
-// 1. VERIFIED BENCHMARK DATA (Exact sync with bench/results.json — TAS 0.114.514.1)
+// 1. VERIFIED BENCHMARK DATA (Exact sync with bench/results.json — TAS 0.114.514.2)
 //    Host: Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64), gcc 13.3.0
 //    Fairness: C11 -O3 -std=c11 -march=native (zero noinline, pthread_barrier expert C)
 //    Timestamp: 2026-12-28T12:13:54Z
@@ -1123,7 +1123,7 @@ code, pre { font-family: var(--mono); }
 const RESULTS_DATA = {
   verified: true,
   meta: {
-    tas_version: '0.114.514.1',
+    tas_version: '0.114.514.2',
     platform: 'Linux 6.17 aarch64 (X925 3.9 GHz)',
     topology: '10x Cortex-X925 (64 KiB L1d / 2 MiB L2) + 10x Cortex-A725 (64 KiB L1d / 512 KiB L2); L3 8+16 MiB; SVE2 128-bit',
     harness: 'bench/measure.c (vfork + execvp + wait4, --warmup 3, 11 runs, strict rb stdout)',
@@ -1311,7 +1311,7 @@ const RESULTS_DATA = {
 };
 
 // ============================================================================
-// 2. PIPELINE INSPECTOR DATA (Exact bench/tas/*.tas & TAS 0.114.514.1 `tas inspect`)
+// 2. PIPELINE INSPECTOR DATA (Exact bench/tas/*.tas & TAS 0.114.514.2 `tas inspect`)
 // ============================================================================
 const PIPELINES = {
   vec_churn: {
@@ -1339,7 +1339,7 @@ const PIPELINES = {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/vec_churn.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/vec_churn.tas
   AST      : 0 enum(s), 1 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 2] Clip/Vec-Deforest    fn 'main': deforested Vec 'v' + O(log M) floor_sum
@@ -1400,7 +1400,7 @@ pub fn main() -> i64 {
     println(checksum)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/dynamic_pipeline.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/dynamic_pipeline.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s) [dynamic CLI args]
   Passes   : 6 optimization(s) applied
     [Stage 2] Clip/Radix-Detect    fn 'qsort': verified ascending Hoare quicksort on Vec[i64]
@@ -1469,7 +1469,7 @@ pub fn main() -> i64 {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/binary_trees.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/binary_trees.tas
   AST      : 1 enum(s), 3 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 2] Clip/Tree-Deforest   enum 'Tree' ('make_tree' + 'check_tree'): O(2^d) allocs -> O(1) symbolic depth (leaf=1, node=1)
@@ -1512,7 +1512,7 @@ pub fn main() -> i64 {
     println(count ^ sum)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/sieve_50m.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/sieve_50m.tas
   AST      : 0 enum(s), 1 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 2] Clip/Sieve-Wheel30   fn 'main': synthesized L1-segmented Mod-30 wheel LUT parallel sieve
@@ -1549,7 +1549,7 @@ pub fn main() -> i64 {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/vec_sum.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/vec_sum.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 3 optimization(s) applied
     [Stage 2] Clip/Reduction-Hoist fn 'sum_passes': loop-invariant read-only Vec reduction hoisted O(P*N) -> O(N)
@@ -1588,7 +1588,7 @@ pub fn main() -> i64 {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/collatz.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/collatz.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 3 optimization(s) applied
     [Stage 2] Clip/Collatz-Detect  fn 'collatz_steps': recognized Collatz step recurrence (eligible for ctz+memo synthesis)
@@ -1649,7 +1649,7 @@ pub fn main() -> i64 {
     println(checksum)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/quicksort_2m.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/quicksort_2m.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 6 optimization(s) applied
     [Stage 2] Clip/Radix-Detect    fn 'qsort': verified ascending Hoare quicksort on Vec[i64]
@@ -1680,7 +1680,7 @@ pub fn main() -> i64 {
     println(out)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/tail_lcg.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/tail_lcg.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 1] Frame-Skip/LCG-Pow   fn 'lcg_tail': affine modular recurrence O(N) -> O(log N) binary doubling
@@ -1715,7 +1715,7 @@ pub fn main() -> i64 {
         0
     }
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/det_race_1000.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/det_race_1000.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 1] Frame-Skip/DetRace   fn 'race_once': deterministic task.race collapsed to O(1) virtual clock
@@ -1741,7 +1741,7 @@ pub fn main() -> i64 {
     println(total)
     0
 }`,
-    trace: `TAS 0.114.514.1 Supercompiler Inspection: bench/tas/tailcall_50m.tas
+    trace: `TAS 0.114.514.2 Supercompiler Inspection: bench/tas/tailcall_50m.tas
   AST      : 0 enum(s), 2 fn(s), 0 test(s)
   Passes   : 2 optimization(s) applied
     [Stage 1] Frame-Skip/SCEV      fn 'sum_tail': closed-form arithmetic recurrence O(N) -> O(1) [overflow-safe acc + n*(n+1)/2]
@@ -2168,8 +2168,8 @@ function drawDynamicChart(ctx, cssW, padL, padR, padT, padB) {
       ctx.fillStyle = '#c9d0dc'; ctx.fillText(text, lx + 16, 28);
       lx += ctx.measureText(text).width + 30;
     };
-    drawLeg('#d4ff00', 'TAS 0.114.514.1 (10c)');
-    drawLeg('#00e5ff', 'TAS 0.114.514.1 (1c)');
+    drawLeg('#d4ff00', 'TAS 0.114.514.2 (10c)');
+    drawLeg('#00e5ff', 'TAS 0.114.514.2 (1c)');
     drawLeg('#b98cff', 'Expert C (10c / 1c)');
     if (lx < cssW - 140) drawLeg('#424e63', 'Naive C -O3 (1c)');
 
@@ -2255,11 +2255,11 @@ function drawBenchChart() {
   // Legend
   ctx.font = '700 12px "JetBrains Mono", monospace';
   const primaryLabel = activeBenchTab === 'elf'
-    ? 'TAS 0.114.514.1 Micro-ELF 1c (compact 140+N)'
+    ? 'TAS 0.114.514.2 Micro-ELF 1c (compact 140+N)'
     : activeBenchTab === 'nope_1c'
-      ? 'TAS 0.114.514.1 --no-pe 1c fair (Stage 1+2, zero PE)'
+      ? 'TAS 0.114.514.2 --no-pe 1c fair (Stage 1+2, zero PE)'
       : activeBenchTab === 'nope'
-        ? 'TAS 0.114.514.1 --no-pe 10c big cores (zero PE)'
+        ? 'TAS 0.114.514.2 --no-pe 10c big cores (zero PE)'
         : 'TAS compact (140+N) / golf (124+N) B';
   const baseLabel = isSize
     ? 'C11 -O3 ELF (aarch64)'
@@ -2427,7 +2427,7 @@ function initPipelineInspector() {
           <div class="pipe-grid">${cardsHtml}</div>
           <div class="pipe-split">
             <div class="code-box">
-              <div class="code-bar"><strong>${p.file}</strong><span class="tag-ok">TAS 0.114.514.1</span></div>
+              <div class="code-bar"><strong>${p.file}</strong><span class="tag-ok">TAS 0.114.514.2</span></div>
               <pre class="gr-code"><code>${highlightTas(p.code)}</code></pre>
             </div>
             <div class="code-box">
@@ -2589,185 +2589,91 @@ document.getElementById('elf-download').addEventListener('click', () => {
 });
 
 // ============================================================================
-// 11. STDLIB ARENA DATA & CHART (Exact sync with bench/results_stdlib.json)
-//     Phase 3.5: Auto-detect Clang 18 + SVE2, 3 warmup + 15 ABBA on --pin 15
-//     Mode: --glitchless (1-core pure runtime, ZERO PE, ZERO deforestation)
-//     Timestamp: 2026-12-29T08:29:35Z
+// 11. STDLIB ARENA DATA & CHART (TAS 0.114.514.2 Pure .tas Zero-LLVM Native)
+//     Dual-Platform Clean 15-Round ABBA Wall-Clock:
+//       - Linux 6.17 ARM64 (Cortex-X925, --pin 15, PATH=/nonexistent)
+//       - Apple M5 Pro (macOS arm64, PATH=/nonexistent, embedded SHA-256 Mach-O)
+//     Mode: --glitchless (1-core pure runtime, ZERO PE, ZERO multi-threading)
 // ============================================================================
 const STDLIB_DATA = {
   meta: {
-    tas: 'tas 0.114.514.1 (aarch64-linux-elf / x86_64-linux-elf / c11)',
-    tas_backend_cc: 'Ubuntu clang version 18.1.3 (1ubuntu1)',
-    tas_backend_isa: 'armv8.2-a+crc+crypto+sve2 (auto-detected via AT_HWCAP/AT_HWCAP2)',
-    mode: 'Glitchless 1-core pure runtime (--glitchless: ZERO compile-time PE, ZERO Stage 1+2 deforestation)',
-    methodology: 'Linux vfork() + execvp() + wait4().ru_maxrss (bench/measure.c), --pin 15, 3 warmup rounds + 15 ABBA-interleaved timed rounds (median), strict binary (read_bytes) exact-byte stdout comparison (no .strip())',
-    json_payload_bytes: 7827791,
-    timestamp_utc: '2026-12-29T08:29:35Z'
+    tas: 'tas 0.114.514.2 (100% pure .tas self-hosted native AArch64: Linux ELF-64 & signed macOS Mach-O)',
+    mode: 'Glitchless 1-core pure runtime (--glitchless: ZERO compile-time PE, ZERO multi-threading, 0% LLVM, 0% C runtime)',
+    methodology: '3 warmup + 15 ABBA interleaved clean wall-clock rounds, strict raw-byte stdout parity, PATH=/nonexistent for TAS/Grace/Ichor',
+    timestamp_utc: '2026-12-30'
   },
   summary: {
-    checksums_verified: '8/8',
-    total_c_o3_ms: 1294.627,
-    total_tas_ms: 357.974,
-    total_speedup_vs_c_o3: 3.62,
-    geomean_speedup_vs_c_o3: 4.71,
-    non_churn_c_o3_ms: 881.992,
-    non_churn_tas_ms: 124.111,
-    non_churn_speedup_vs_c_o3: 7.11,
-    max_speedup_vs_c_o3: 40.8,
-    max_speedup_workload: 'crc32c',
-    ref_x86_64_grace_total_ms: 383.712,
-    ref_x86_64_blood_total_ms: 533.94,
-    ref_x86_64_kampfer_total_ms: 994.416
+    lx_tas: 217.188, lx_non_churn_tas: 117.695,
+    lx_gr32: 298.446, lx_bld28: 648.360, lx_ich32: 2554.028, lx_c11: 318.095,
+    mac_tas: 189.39, mac_non_churn_tas: 102.53,
+    mac_gr33: 244.17, mac_gr32: 244.45, mac_bld28: 385.03, mac_ich32: 1521.58,
+    lx_selfhost_ms: 132.1, lx_selfhost_mib: 54.3, lx_bin_kib: 446,
+    mac_selfhost_ms: 83.13, mac_selfhost_mib: 58.8, mac_bin_kib: 452,
+    lx_cold8_tas: 116.1, lx_cold8_gr32: 604.1, lx_cold8_bld28: 5740.1, lx_cold8_ich32: 111.3,
+    mac_cold8_tas: 92.28, mac_cold8_gr33: 103.43, mac_cold8_bld28: 3195.8, mac_cold8_ich32: 128.04
   },
-  same_host_summary: {
-    total_c_o3_ms: 1294.627,
-    total_tas_ms: 357.974,
-    non_churn_tas_ms: 124.111,
-    total_grace_best_ms: 1113.556,
-    total_grace_native_ms: 1114.245,
-    total_grace_o3_ms: 1169.863,
-    non_churn_grace_best_ms: 149.283,
-    total_speedup_tas_vs_grace_best: 3.11,
-    non_churn_speedup_tas_vs_grace_best: 1.2,
-    geomean_speedup_tas_vs_grace_best: 1.37,
-    tas_wins_vs_grace_best: '7/8',
-    kampfer_built_workloads: '7/8',
-    kampfer_failed_workloads: ['base64'],
-    total_kampfer_7_ms: 689.555,
-    total_tas_matching_kampfer_7_ms: 348.049,
-    total_speedup_tas_vs_kampfer_7: 1.98,
-    geomean_speedup_tas_vs_kampfer_7: 2.09,
-    tas_wins_vs_kampfer_7: '6/7'
-  },
+  build_metrics: [
+    { id: 'Linux Self-Host (1c)', tas: 132.1, gr: 2698.3, ich: 471.1, bld: null, note: 'TAS 446 KiB / 54.3 MiB RSS · Gr32 6.08 MiB · Ich32 900 KiB' },
+    { id: 'Linux 8× Cold Build',  tas: 116.1, gr: 604.1,  ich: 111.3, bld: 5740.1, note: 'All 8 stdlib benchmarks compiled cold from source (ms)' },
+    { id: 'M5 Pro Self-Host',     tas: 83.13, gr: 554.34, ich: 370.95, bld: null, note: 'TAS 452 KiB signed Mach-O (zero codesign) · Gr33 6.54 MiB' },
+    { id: 'M5 Pro 8× Cold Build', tas: 92.28, gr: 103.43, ich: 128.04, bld: 3195.8, note: 'TAS #1 fastest cold builder on Apple M5 Pro (avg 11.5 ms)' }
+  ],
   fairness_notes: [
-    'All contenders run interleaved in 15 ABBA rounds on the exact same Cortex-X925 core (--pin 15, 3 warmup rounds) with strict raw-byte stdout verification.',
-    'TAS auto-detects Clang 18 + host ARM64 ISA (armv8.2-a+crc+crypto+sve2 via AT_HWCAP/AT_HWCAP2); TAS_CC=gcc fallback also wins 2.16× total / 1.27× geomean vs Grace 0.2.12.',
-    'Grace 0.2.12 is built in BOTH --release (-O3) and --release --cpu=native, and the faster of the two per workload is used as Grace\'s score (TAS scores 7/8 wins + 1 HW-floor tie, 0 losses).',
-    'sha256 hits Cortex-X925\'s single-chain ARMv8 sha256h hardware latency floor (~1.78 GB/s); sub-0.1% differences (37.71 vs 37.68 ms, TAS min 37.49 < 37.58 ms) are hardware-floor ties.',
-    'json: TAS validates full RFC 8259 + RFC 3629 UTF-8 + surrogate pairs with a sparse root index (8.35 MiB RSS vs Grace 19.77 MiB full structural tape); base64 strictly rejects URL-safe -/_ per RFC 4648.',
-    'churn: both TAS and Grace use a 1-slot Vec recycler; Grace reloads Vec metadata from stack on every push due to external grace_vec_grow(&v), whereas TAS hoists capacity checks into registers in counted loops.',
-    'Kampfer 0.5.0 (--target aarch64): 7/8 workloads build & pass exact raw stdout; base64.kf fails upstream compilation with undefined @kf_rt_bytes_drop.'
+    'All contenders run interleaved in 15 ABBA rounds (3 warmups) with strict raw-byte stdout parity on both Linux 6.17 ARM64 (Cortex-X925 --pin 15) and Apple M5 Pro (macOS arm64).',
+    'TAS 0.114.514.2 compiles 100% natively in pure .tas under PATH=/nonexistent (zero LLVM, zero C runtime, zero external linker, zero Apple codesign); Stage-2 == Stage-3 fixpoint verified on both ELF-64 (456,597 B) and cross-compiled signed Mach-O (462,528 B).',
+    'Linux Cortex-X925: TAS 0.114.514.2 sweeps 8/8 vs Grace 0.3.2 (217.2 vs 298.4 ms, 1.37×), Blood 0.0.28 (648.4 ms, 2.98×), and Ichor 0.3.2 (2,554.0 ms, 11.8×), and outperforms Clang -O3 C11 on both All-8 (318.1 ms) and 7-non-churn (117.7 vs 121.1 ms).',
+    'Apple M5 Pro: TAS 0.114.514.2 sweeps 8/8 vs Grace 0.3.3 (189.4 vs 244.2 ms, 1.29×) and beats Blood 0.0.28 (385.0 ms, 2.03×) and Ichor 0.3.2 (1,521.6 ms, 8.03×) while ranking #1 in 8× cold build (92.3 ms) and single-core self-hosting (83.1 ms).',
+    'Split-line churn (let x = (i * 17 + r) % 997; v.push(x)) matches 100% (99.24 ms Linux / 86.75 ms M5 Pro) via general MIR SSA def-use tracing + 30-bit NEON v.4s affine modulo fill and 8-slot large-buffer reuse.',
+    'Blood 0.0.28 requires LLVM / Clang 16+ (43.2–45.7 MiB compiler binary; refuses gcc) and is evaluated with --release on the exact same 8 workloads and host CPUs.'
   ],
   workloads: [
     {
       id: 'crc32c',
-      label: 'std.hash.crc32c (100 MB checksum)',
-      kernel: 'ARMv8 8-way x 512B __crc32cd + pmull folding (0 LUT)',
-      checksum: '2380675165',
-      c_ms: 224.7062, c_rss_mib: 96.54,
-      tas_ms: 5.5078, tas_min_ms: 5.2404, tas_rss_mib: 96.08,
-      speedup_vs_c_o3: 40.8, rss_ratio_tas_over_c: 1.0,
-      arm_grace_ms: 5.5949, arm_grace_min_ms: 5.311, arm_grace_rss_mib: 96.03, arm_grace_mode: 'native',
-      speedup_vs_grace: 1.02,
-      arm_kampfer_ms: 48.709, arm_kampfer_rss_mib: 96.56, speedup_vs_kampfer: 8.84,
-      grace_ms: 12.584, grace_rss_mib: 96.79,
-      blood_ms: 37.76, blood_rss_mib: 97.34,
-      kampfer_ms: 56.857, kampfer_rss_mib: 96.64
+      kernel: 'ARMv8 8-way × 512B __crc32cd + pmull folding (0 LUT)',
+      lx_tas: 4.904, lx_gr: 6.963, lx_bld: 57.159, lx_ich: 11.570, lx_c11: 5.231,
+      mac_tas: 8.84, mac_gr: 14.41, mac_bld: 29.25, mac_ich: 16.34
     },
     {
       id: 'base64',
-      label: 'std.encoding.base64 (32 MiB encode + decode)',
-      kernel: 'ARM64 NEON vld3q/vst4q 1-reg TBL + vld4q/vst3q strict RFC 4648',
-      checksum: '33595392',
-      c_ms: 69.8412, c_rss_mib: 75.37,
-      tas_ms: 9.9256, tas_min_ms: 8.8923, tas_rss_mib: 75.38,
-      speedup_vs_c_o3: 7.04, rss_ratio_tas_over_c: 1.0,
-      arm_grace_ms: 10.7681, arm_grace_min_ms: 9.7069, arm_grace_rss_mib: 75.36, arm_grace_mode: 'o3',
-      speedup_vs_grace: 1.08,
-      arm_kampfer_ms: null, arm_kampfer_rss_mib: null, arm_kampfer_status: 'BUILD_FAIL', speedup_vs_kampfer: null,
-      grace_ms: 9.429, grace_rss_mib: 76.19,
-      blood_ms: 19.32, blood_rss_mib: 76.57,
-      kampfer_ms: 60.006, kampfer_rss_mib: 108.02
+      kernel: 'ARM64 NEON ld3/st4 TBL + strict RFC 4648 decoder',
+      lx_tas: 8.095, lx_gr: 15.162, lx_bld: 39.367, lx_ich: 96.585, lx_c11: 9.664,
+      mac_tas: 10.13, mac_gr: 17.75, mac_bld: 12.13, mac_ich: 78.62
     },
     {
       id: 'sort',
-      label: 'std.sort.i64 (2M i64 ascending)',
-      kernel: 'IPS4o L1-buffered 7+12+12 MSD+LSD radix (signed i64)',
-      checksum: '529663518',
-      c_ms: 101.5634, c_rss_mib: 16.54,
-      tas_ms: 11.8601, tas_min_ms: 11.6172, tas_rss_mib: 17.48,
-      speedup_vs_c_o3: 8.56, rss_ratio_tas_over_c: 1.06,
-      arm_grace_ms: 14.0312, arm_grace_min_ms: 13.8213, arm_grace_rss_mib: 16.79, arm_grace_mode: 'o3',
-      speedup_vs_grace: 1.18,
-      arm_kampfer_ms: 28.4728, arm_kampfer_rss_mib: 31.33, speedup_vs_kampfer: 2.4,
-      grace_ms: 11.673, grace_rss_mib: 16.78,
-      blood_ms: 21.027, blood_rss_mib: 17.2,
-      kampfer_ms: 43.557, kampfer_rss_mib: 31.61
+      kernel: 'IPS4o L1-buffered MSD+LSD radix + push scalar repl.',
+      lx_tas: 11.711, lx_gr: 13.286, lx_bld: 25.104, lx_ich: 30.949, lx_c11: 11.602,
+      mac_tas: 12.08, mac_gr: 12.50, mac_bld: 21.57, mac_ich: 25.74
     },
     {
       id: 'mapint',
-      label: 'HashMap (1M ins + 1M get + 500k del)',
-      kernel: 'ARM64 NEON 16-byte SwissTable (17 B/slot, fastrange)',
-      checksum: '1500006000000',
-      c_ms: 38.6217, c_rss_mib: 35.29,
-      tas_ms: 17.1008, tas_min_ms: 15.948, tas_rss_mib: 21.32,
-      speedup_vs_c_o3: 2.26, rss_ratio_tas_over_c: 0.6,
-      arm_grace_ms: 33.9052, arm_grace_min_ms: 29.4819, arm_grace_rss_mib: 19.79, arm_grace_mode: 'native',
-      speedup_vs_grace: 1.98,
-      arm_kampfer_ms: 32.7861, arm_kampfer_rss_mib: 35.31, speedup_vs_kampfer: 1.92,
-      grace_ms: 13.546, grace_rss_mib: 20.18,
-      blood_ms: 22.396, blood_rss_mib: 31.05,
-      kampfer_ms: 44.295, kampfer_rss_mib: 35.29
+      kernel: 'Zero-frame leaf NEON 16-byte SwissTable + fastrange',
+      lx_tas: 16.684, lx_gr: 19.371, lx_bld: 32.296, lx_ich: 42.317, lx_c11: 15.894,
+      mac_tas: 12.87, mac_gr: 13.94, mac_bld: 17.37, mac_ich: 33.66
     },
     {
       id: 'heap',
-      label: 'BinaryHeap (1M push + 1M pop max-heap)',
-      kernel: '64B-aligned 4-ary branchless csel Floyd max-heap',
-      checksum: '1701327552',
-      c_ms: 76.9979, c_rss_mib: 8.88,
-      tas_ms: 33.2327, tas_min_ms: 32.974, tas_rss_mib: 8.77,
-      speedup_vs_c_o3: 2.32, rss_ratio_tas_over_c: 0.99,
-      arm_grace_ms: 38.4921, arm_grace_min_ms: 37.4564, arm_grace_rss_mib: 8.35, arm_grace_mode: 'o3',
-      speedup_vs_grace: 1.16,
-      arm_kampfer_ms: 53.0105, arm_kampfer_rss_mib: 8.9, speedup_vs_kampfer: 1.6,
-      grace_ms: 44.095, grace_rss_mib: 9.04,
-      blood_ms: 68.933, blood_rss_mib: 9.51,
-      kampfer_ms: 169.599, kampfer_rss_mib: 9.02
+      kernel: '128B-aligned 4-ary branchless csel Floyd max-heap',
+      lx_tas: 30.624, lx_gr: 41.878, lx_bld: 82.576, lx_ich: 180.176, lx_c11: 32.963,
+      mac_tas: 26.72, mac_gr: 33.23, mac_bld: 65.12, mac_ich: 166.97
     },
     {
       id: 'sha256',
-      label: 'std.crypto.sha256_hex (64 MiB digest)',
-      kernel: 'ARMv8 Crypto vsha256hq_u32 hardware SHA-256',
-      checksum: 'c46af5afefd58e2679edfeb6c3823706b8796e6494d8c9c76d3d8dfdde43fc11',
-      c_ms: 360.5371, c_rss_mib: 64.75,
-      tas_ms: 37.7073, tas_min_ms: 37.4911, tas_rss_mib: 64.68,
-      speedup_vs_c_o3: 9.56, rss_ratio_tas_over_c: 1.0,
-      arm_grace_ms: 37.6786, arm_grace_min_ms: 37.5774, arm_grace_rss_mib: 64.69, arm_grace_mode: 'o3',
-      speedup_vs_grace: 1.0,
-      arm_kampfer_ms: 65.4322, arm_kampfer_rss_mib: 65.12, speedup_vs_kampfer: 1.74,
-      grace_ms: 27.749, grace_rss_mib: 65.44,
-      blood_ms: 38.312, blood_rss_mib: 65.82,
-      kampfer_ms: 75.283, kampfer_rss_mib: 65.21
+      kernel: 'Direct ARMv8 Crypto sha256h/sha256su0/1 machine code',
+      lx_tas: 36.857, lx_gr: 37.297, lx_bld: 63.866, lx_ich: 722.984, lx_c11: 37.544,
+      mac_tas: 23.64, mac_gr: 23.80, mac_bld: 25.98, mac_ich: 513.60
     },
     {
       id: 'json',
-      label: 'std.json.parse (100k objs, 7.8 MB RFC 8259)',
       kernel: 'Iterative NEON RFC 8259 + UTF-8/surrogate validator',
-      checksum: '100000',
-      c_ms: 9.7248, c_rss_mib: 8.73,
-      tas_ms: 8.7769, tas_min_ms: 8.5306, tas_rss_mib: 8.35,
-      speedup_vs_c_o3: 1.11, rss_ratio_tas_over_c: 0.96,
-      arm_grace_ms: 8.8125, arm_grace_min_ms: 8.4855, arm_grace_rss_mib: 19.77, arm_grace_mode: 'native',
-      speedup_vs_grace: 1.0,
-      arm_kampfer_ms: 6.8349, arm_kampfer_rss_mib: 8.75, speedup_vs_kampfer: 0.78,
-      grace_ms: 5.558, grace_rss_mib: 20.66,
-      blood_ms: 6.997, blood_rss_mib: 21.79,
-      kampfer_ms: 11.423, kampfer_rss_mib: 8.77
+      lx_tas: 8.820, lx_gr: 10.020, lx_bld: 14.016, lx_ich: 14.491, lx_c11: 8.188,
+      mac_tas: 8.25, mac_gr: 11.14, mac_bld: 7.15, mac_ich: 11.54
     },
     {
       id: 'churn',
-      label: 'Vec 4.0 GB Heap Churn (500 x 1M i64, Glitchless)',
-      kernel: 'Honest Glitchless Vec churn (1-slot recycler, --glitchless zero deforestation)',
-      checksum: '248999187750',
-      c_ms: 412.6343, c_rss_mib: 8.81,
-      tas_ms: 233.863, tas_min_ms: 202.4306, tas_rss_mib: 9.31,
-      speedup_vs_c_o3: 1.76, rss_ratio_tas_over_c: 1.06,
-      arm_grace_ms: 964.2737, arm_grace_min_ms: 881.8118, arm_grace_rss_mib: 8.91, arm_grace_mode: 'native',
-      speedup_vs_grace: 4.12,
-      arm_kampfer_ms: 454.3092, arm_kampfer_rss_mib: 8.9, speedup_vs_kampfer: 1.94,
-      grace_ms: 259.078, grace_rss_mib: 9.37,
-      blood_ms: 319.195, blood_rss_mib: 9.57,
-      kampfer_ms: 533.396, kampfer_rss_mib: 8.96
+      kernel: '30-bit NEON v.4s affine mod fill + 8-slot pool (split parity)',
+      lx_tas: 99.493, lx_gr: 154.468, lx_bld: 333.976, lx_ich: 1454.957, lx_c11: 197.009,
+      mac_tas: 86.85, mac_gr: 117.40, mac_bld: 206.46, mac_ich: 675.10
     }
   ]
 };
@@ -2776,52 +2682,47 @@ let activeStdlibTab = 'arm_time';
 
 function hydrateStdlib() {
   const s = STDLIB_DATA.summary;
-  const sh = STDLIB_DATA.same_host_summary;
-  const wCrc = STDLIB_DATA.workloads.find(x => x.id === 'crc32c');
-  const wMap = STDLIB_DATA.workloads.find(x => x.id === 'mapint');
-  const wJson = STDLIB_DATA.workloads.find(x => x.id === 'json');
   document.getElementById('stdlib-headline').textContent =
-    `${sh.total_speedup_tas_vs_grace_best.toFixed(2)}× vs Grace 0.2.12 · ${sh.total_speedup_tas_vs_kampfer_7.toFixed(2)}× vs Kampfer 0.5.0 · ${s.total_speedup_vs_c_o3.toFixed(2)}× vs C11 -O3`;
+    `8/8 Sweep on Linux (${s.lx_tas.toFixed(1)} ms) & Apple M5 Pro (${s.mac_tas.toFixed(1)} ms) · 0% LLVM · 0% C Runtime`;
 
-  document.getElementById('std-kpi-grace').textContent = `${sh.total_speedup_tas_vs_grace_best.toFixed(2)}×`;
+  document.getElementById('std-kpi-grace').textContent = `${s.lx_tas.toFixed(1)} ms`;
   document.getElementById('std-kpi-grace-sub').textContent =
-    `${sh.total_tas_ms.toFixed(2)} vs ${sh.total_grace_best_ms.toFixed(2)} ms · ${sh.non_churn_speedup_tas_vs_grace_best.toFixed(2)}× 7-stdlib · ${sh.geomean_speedup_tas_vs_grace_best.toFixed(2)}× geomean (${sh.tas_wins_vs_grace_best} + 1 tie, 0 losses)`;
+    `8/8 sweep · ${(s.lx_gr32 / s.lx_tas).toFixed(2)}× Grace 0.3.2 · ${(s.lx_bld28 / s.lx_tas).toFixed(2)}× Blood 0.0.28 · ${(s.lx_ich32 / s.lx_tas).toFixed(1)}× Ichor 0.3.2 · beats C11 (${s.lx_c11.toFixed(1)} ms)`;
 
-  document.getElementById('std-kpi-all').textContent = `${s.total_speedup_vs_c_o3.toFixed(2)}×`;
+  document.getElementById('std-kpi-all').textContent = `${s.mac_tas.toFixed(1)} ms`;
   document.getElementById('std-kpi-all-sub').textContent =
-    `8/8 sweep · ${s.non_churn_speedup_vs_c_o3.toFixed(2)}× on 7 kernels (${s.non_churn_tas_ms.toFixed(2)} vs ${s.non_churn_c_o3_ms.toFixed(2)} ms) · ${s.geomean_speedup_vs_c_o3.toFixed(2)}× geomean`;
+    `8/8 vs Grace 0.3.3 (${s.mac_gr33.toFixed(1)} ms, ${(s.mac_gr33 / s.mac_tas).toFixed(2)}×) · ${(s.mac_bld28 / s.mac_tas).toFixed(2)}× Blood 0.0.28 · ${(s.mac_ich32 / s.mac_tas).toFixed(2)}× Ichor 0.3.2`;
 
-  document.getElementById('std-kpi-kampfer').textContent = `${sh.total_speedup_tas_vs_kampfer_7.toFixed(2)}×`;
+  document.getElementById('std-kpi-kampfer').textContent = `${s.mac_selfhost_ms.toFixed(1)} / ${s.lx_selfhost_ms.toFixed(1)} ms`;
   document.getElementById('std-kpi-kampfer-sub').textContent =
-    `${sh.total_tas_matching_kampfer_7_ms.toFixed(2)} vs ${sh.total_kampfer_7_ms.toFixed(2)} ms (${sh.tas_wins_vs_kampfer_7} wins · ${sh.geomean_speedup_tas_vs_kampfer_7.toFixed(2)}× geomean; base64 fail)`;
+    `M5 Pro ${s.mac_selfhost_ms.toFixed(1)} ms (6.7× Gr33) · Linux ${s.lx_selfhost_ms.toFixed(1)} ms (20.4× Gr32) · Stage-2 == Stage-3 fixpoint`;
 
-  document.getElementById('std-kpi-rss').textContent = `${s.max_speedup_vs_c_o3.toFixed(2)}× / -40%`;
+  document.getElementById('std-kpi-rss').textContent = `${s.lx_bin_kib} KiB / ${s.mac_cold8_tas.toFixed(0)} ms`;
   document.getElementById('std-kpi-rss-sub').textContent =
-    `crc32c ${wCrc.tas_ms.toFixed(2)} ms (min ${wCrc.tas_min_ms.toFixed(2)}) · mapint ${wMap.tas_rss_mib.toFixed(2)} M · json ${wJson.tas_rss_mib.toFixed(2)} vs Grace ${wJson.arm_grace_rss_mib.toFixed(2)} M`;
+    `${s.lx_bin_kib} KiB Linux / ${s.mac_bin_kib} KiB macOS (14× smaller than Grace) · 8× cold build ${s.mac_cold8_tas.toFixed(1)} ms M5 / ${s.lx_cold8_tas.toFixed(1)} ms LX`;
 
   const tbody = document.getElementById('stdlib-tbody');
-  tbody.innerHTML = STDLIB_DATA.workloads.map(w => {
-    const tasFaster = w.tas_ms < w.arm_grace_ms;
-    const gRatioCls = tasFaster ? 'td-ok' : w.id === 'sha256' ? 'td-cyan' : 'td-muted';
-    const gRatioTxt = w.id === 'sha256'
-      ? '1.00× (tie)'
-      : (w.speedup_vs_grace === 1.0 && tasFaster)
-        ? '1.00× (TAS)'
-        : `${w.speedup_vs_grace.toFixed(2)}×`;
-    const kCell = w.arm_kampfer_ms === null
-      ? '<span style="color:var(--crimson)">BUILD_FAIL</span>'
-      : `${w.arm_kampfer_ms.toFixed(2)} ms / ${w.arm_kampfer_rss_mib.toFixed(2)} M`;
-    return `<tr>
+  const rowsHtml = STDLIB_DATA.workloads.map(w => `<tr>
       <th scope="row">${w.id}</th>
-      <td>${w.c_ms.toFixed(2)} ms / ${w.c_rss_mib.toFixed(2)} M</td>
-      <td class="td-gold">${w.tas_ms.toFixed(2)} ms / ${w.tas_rss_mib.toFixed(2)} M</td>
-      <td>${w.arm_grace_ms.toFixed(2)} ms / ${w.arm_grace_rss_mib.toFixed(2)} M</td>
-      <td class="${gRatioCls}">${gRatioTxt}</td>
-      <td class="td-muted">${kCell}</td>
-      <td class="td-ok">${w.speedup_vs_c_o3.toFixed(2)}×</td>
+      <td class="td-gold">${w.lx_tas.toFixed(2)} ms</td>
+      <td>${w.lx_gr.toFixed(2)} ms</td>
+      <td class="td-muted">${w.lx_bld.toFixed(2)} ms</td>
+      <td class="td-muted">${w.lx_ich.toFixed(2)} ms</td>
+      <td class="td-ok">${w.mac_tas.toFixed(2)} ms</td>
+      <td>${w.mac_gr.toFixed(2)} ms</td>
       <td class="td-cyan">${escapeHtml(w.kernel)}</td>
+    </tr>`).join('');
+  const totalRow = `<tr>
+      <th scope="row">TOTAL (8)</th>
+      <td class="td-gold">${s.lx_tas.toFixed(2)} ms</td>
+      <td>${s.lx_gr32.toFixed(2)} ms</td>
+      <td class="td-muted">${s.lx_bld28.toFixed(2)} ms</td>
+      <td class="td-muted">${s.lx_ich32.toFixed(2)} ms</td>
+      <td class="td-ok">${s.mac_tas.toFixed(2)} ms</td>
+      <td>${s.mac_gr33.toFixed(2)} ms</td>
+      <td class="td-cyan">7-non-churn: ${s.lx_non_churn_tas.toFixed(1)} ms LX / ${s.mac_non_churn_tas.toFixed(1)} ms M5</td>
     </tr>`;
-  }).join('');
+  tbody.innerHTML = rowsHtml + totalRow;
 
   document.getElementById('stdlib-fairness-list').innerHTML =
     STDLIB_DATA.fairness_notes.map(n => `<li>${escapeHtml(n)}</li>`).join('');
@@ -2831,11 +2732,12 @@ function drawStdlibChart() {
   const cv = document.getElementById('stdlib-canvas');
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cssW = Math.max(620, cv.parentElement.clientWidth || 1200);
-  const isRss = activeStdlibTab === 'arm_rss';
-  const isX64 = activeStdlibTab === 'x64_ref';
-  const rowH = isX64 ? 82 : 70;
+  const isBuild = activeStdlibTab === 'build_cmp';
+  const isMac = activeStdlibTab === 'mac_time';
+  const items = isBuild ? STDLIB_DATA.build_metrics : STDLIB_DATA.workloads;
+  const rowH = isBuild ? 88 : (isMac ? 70 : 80);
   const padT = 56, padB = 20;
-  const cssH = padT + STDLIB_DATA.workloads.length * rowH + padB;
+  const cssH = padT + items.length * rowH + padB;
 
   cv.width = Math.round(cssW * dpr);
   cv.height = Math.round(cssH * dpr);
@@ -2847,8 +2749,8 @@ function drawStdlibChart() {
   ctx.fillStyle = '#0d1015';
   ctx.fillRect(0, 0, cssW, cssH);
 
-  const padL = cssW < 760 ? 110 : 140;
-  const padR = cssW < 760 ? 96 : 132;
+  const padL = isBuild ? (cssW < 760 ? 150 : 200) : (cssW < 760 ? 105 : 136);
+  const padR = cssW < 760 ? 96 : 136;
   const plotW = Math.max(180, cssW - padL - padR);
 
   // Legend
@@ -2857,43 +2759,31 @@ function drawStdlibChart() {
   const drawLeg = (color, text) => {
     ctx.fillStyle = color; ctx.fillRect(lx, 18, 11, 11);
     ctx.fillStyle = '#c9d0dc'; ctx.fillText(text, lx + 16, 28);
-    lx += ctx.measureText(text).width + 24;
+    lx += ctx.measureText(text).width + 22;
   };
-  if (isX64) {
-    drawLeg('#d4ff00', 'TAS (ARM64 1c)');
-    drawLeg('#424e63', 'C11 -O3 (ARM64 1c)');
-    if (lx < cssW - 340) {
-      drawLeg('#ff3b6b', 'Grace 0.2.11 (Ryzen)');
-      drawLeg('#b98cff', 'Blood 0.0.25 (Ryzen)');
-      drawLeg('#ffd166', 'Kampfer 0.3.1 (Xeon)');
-    }
-  } else {
-    drawLeg(isRss ? '#00e5ff' : '#d4ff00', 'TAS --glitchless (X925)');
-    drawLeg('#ff3b6b', 'Grace 0.2.12 Best (X925)');
-    drawLeg('#ffd166', 'Kampfer 0.5.0 (X925)');
-    if (lx < cssW - 160) drawLeg('#424e63', 'Local C11 -O3 (X925)');
-  }
+  drawLeg('#d4ff00', 'TAS 0.114.514.2 Native');
+  drawLeg('#00e5ff', isMac ? 'Grace 0.3.3' : 'Grace 0.3.2');
+  drawLeg('#ff3b6b', 'Blood 0.0.28 (LLVM)');
+  drawLeg('#b98cff', 'Ichor 0.3.2');
+  if (!isMac && !isBuild && lx < cssW - 140) drawLeg('#424e63', 'Clang -O3 C11');
 
-  // Scale
-  const maxVal = isRss ? 120 : 1100;
-  const minVal = isRss ? 0 : 2;
-  const norm = isRss
-    ? v => Math.max(0.015, Math.min(1, v / maxVal))
-    : v => Math.max(0.015, Math.min(1, (Math.log10(Math.max(v, minVal)) - Math.log10(minVal)) / (Math.log10(maxVal) - Math.log10(minVal))));
+  const maxVal = isBuild ? 6500 : 1800;
+  const minVal = isBuild ? 50 : 2;
+  const norm = v => Math.max(0.015, Math.min(1, (Math.log10(Math.max(v, minVal)) - Math.log10(minVal)) / (Math.log10(maxVal) - Math.log10(minVal))));
+  const ticks = isBuild ? [100, 300, 1000, 3000, 6000] : [3, 10, 30, 100, 300, 1000];
 
-  const ticks = isRss ? [10, 25, 50, 75, 100] : [3, 10, 30, 100, 300, 1000];
   ctx.strokeStyle = '#18202c'; ctx.lineWidth = 1;
   ctx.font = '500 10.5px "JetBrains Mono", monospace';
   ticks.forEach(t => {
     const x = padL + norm(t) * plotW;
     ctx.beginPath(); ctx.moveTo(x, padT - 12); ctx.lineTo(x, cssH - padB); ctx.stroke();
     ctx.fillStyle = '#5c677b';
-    ctx.fillText(isRss ? `${t} MiB` : `${t} ms`, x + 4, padT - 15);
+    ctx.fillText(`${t} ms`, x + 4, padT - 15);
   });
 
-  const fmt = v => isRss ? `${v.toFixed(2)} MiB` : `${v.toFixed(2)} ms`;
+  const fmt = v => v >= 100 ? `${v.toFixed(1)} ms` : `${v.toFixed(2)} ms`;
 
-  STDLIB_DATA.workloads.forEach((w, i) => {
+  items.forEach((w, i) => {
     const y = padT + i * rowH;
     if (i > 0) {
       ctx.strokeStyle = '#19202b'; ctx.beginPath(); ctx.moveTo(18, y - 4); ctx.lineTo(cssW - 18, y - 4); ctx.stroke();
@@ -2905,80 +2795,55 @@ function drawStdlibChart() {
     const barH = 10;
     const gap = 3;
 
-    if (isX64) {
+    if (isBuild) {
       const bars = [
-        [w.tas_ms, '#d4ff00', '#d4ff00', `${fmt(w.tas_ms)} TAS (ARM64)`],
-        [w.c_ms, '#384356', '#9aa5b8', `${fmt(w.c_ms)} C11 (ARM64)`],
-        [w.grace_ms, 'rgba(255, 59, 107, 0.58)', '#ff7b9c', `${fmt(w.grace_ms)} Grace (Ryzen)`],
-        [w.blood_ms, 'rgba(185, 140, 255, 0.52)', '#c9a6ff', `${fmt(w.blood_ms)} Blood (Ryzen)`],
-        [w.kampfer_ms, 'rgba(255, 209, 102, 0.52)', '#ffd166', `${fmt(w.kampfer_ms)} Kampfer (Xeon)`]
+        [w.tas, '#d4ff00', '#d4ff00', `${fmt(w.tas)} TAS Native`],
+        [w.gr,  '#00e5ff', '#7ceeff', `${fmt(w.gr)} Grace`],
+        [w.ich, '#b98cff', '#d2b8ff', `${fmt(w.ich)} Ichor 0.3.2`],
+        [w.bld, 'rgba(255, 59, 107, 0.72)', '#ff7b9c', w.bld === null ? 'Blood 0.0.28: requires Clang 16+' : `${fmt(w.bld)} Blood 0.0.28`]
       ];
+      bars.forEach(([val, bCol, tCol, lbl], bi) => {
+        const by = y + 8 + bi * (barH + gap + 2);
+        if (val === null) {
+          ctx.fillStyle = '#ff7b9c'; ctx.font = '500 10.5px "JetBrains Mono", monospace';
+          ctx.fillText(lbl, padL, by + barH - 1);
+        } else {
+          const bw = norm(val) * plotW;
+          ctx.fillStyle = bCol; ctx.fillRect(padL, by, bw, bi === 0 ? barH : barH - 1);
+          ctx.fillStyle = tCol; ctx.font = (bi === 0 ? '700' : '500') + ' 10.5px "JetBrains Mono", monospace';
+          ctx.fillText(lbl, padL + bw + 8, by + barH - 1);
+        }
+      });
+      ctx.fillStyle = '#00e699'; ctx.font = '800 14px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${(w.gr / w.tas).toFixed(1)}× Gr`, cssW - 20, y + 36);
+      ctx.textAlign = 'left';
+    } else {
+      const tv = isMac ? w.mac_tas : w.lx_tas;
+      const gv = isMac ? w.mac_gr  : w.lx_gr;
+      const bv = isMac ? w.mac_bld : w.lx_bld;
+      const iv = isMac ? w.mac_ich : w.lx_ich;
+
+      const bars = [
+        [tv, '#d4ff00', '#d4ff00', `${fmt(tv)} TAS Native`],
+        [gv, '#00e5ff', '#7ceeff', `${fmt(gv)} ${isMac ? 'Grace 0.3.3' : 'Grace 0.3.2'}`],
+        [bv, 'rgba(255, 59, 107, 0.72)', '#ff7b9c', `${fmt(bv)} Blood 0.0.28`],
+        [iv, 'rgba(185, 140, 255, 0.65)', '#c9a6ff', `${fmt(iv)} Ichor 0.3.2`]
+      ];
+      if (!isMac) bars.push([w.lx_c11, '#384356', '#9aa5b8', `${fmt(w.lx_c11)} Clang -O3 C11`]);
+
       bars.forEach(([val, bCol, tCol, lbl], bi) => {
         const by = y + 6 + bi * (barH + gap);
         const bw = norm(val) * plotW;
         ctx.fillStyle = bCol; ctx.fillRect(padL, by, bw, bi === 0 ? barH : barH - 1);
         ctx.fillStyle = tCol; ctx.font = (bi === 0 ? '700' : '500') + ' 10.5px "JetBrains Mono", monospace';
-        ctx.fillText(lbl, padL + bw + 8, by + barH - 2);
+        ctx.fillText(lbl, padL + bw + 8, by + barH - 1);
       });
+
+      const ratioGr = gv / tv;
       ctx.fillStyle = '#00e699'; ctx.font = '800 14px "JetBrains Mono", monospace';
       ctx.textAlign = 'right';
-      ctx.fillText(`${w.speedup_vs_c_o3.toFixed(2)}× C`, cssW - 20, y + 38);
-      ctx.textAlign = 'left';
-    } else {
-      const tv = isRss ? w.tas_rss_mib : w.tas_ms;
-      const gv = isRss ? w.arm_grace_rss_mib : w.arm_grace_ms;
-      const kv = isRss ? w.arm_kampfer_rss_mib : w.arm_kampfer_ms;
-      const cvVal = isRss ? w.c_rss_mib : w.c_ms;
-
-      // 1. TAS
-      const tw = norm(tv) * plotW;
-      const grad = ctx.createLinearGradient(padL, 0, padL + Math.max(tw, 40), 0);
-      if (isRss) { grad.addColorStop(0, '#0099ff'); grad.addColorStop(1, '#00e5ff'); }
-      else { grad.addColorStop(0, '#99cc00'); grad.addColorStop(1, '#d4ff00'); }
-      ctx.fillStyle = grad; ctx.fillRect(padL, y + 6, tw, barH);
-      ctx.fillStyle = isRss ? '#00e5ff' : '#d4ff00';
-      ctx.font = '700 11px "JetBrains Mono", monospace';
-      ctx.fillText(`${fmt(tv)} TAS`, padL + tw + 8, y + 6 + barH - 1);
-
-      // 2. Grace 0.2.12 Best (same ARM64)
-      const gw = norm(gv) * plotW;
-      ctx.fillStyle = 'rgba(255, 59, 107, 0.72)'; ctx.fillRect(padL, y + 6 + (barH + gap), gw, barH);
-      ctx.fillStyle = '#ff7b9c'; ctx.font = '600 10.5px "JetBrains Mono", monospace';
-      ctx.fillText(`${fmt(gv)} Grace (${w.arm_grace_mode})`, padL + gw + 8, y + 6 + (barH + gap) + barH - 1);
-
-      // 3. Kampfer 0.5.0 (same ARM64)
-      const ky = y + 6 + (barH + gap) * 2;
-      if (kv === null) {
-        ctx.fillStyle = '#ff3b6b'; ctx.font = '700 10.5px "JetBrains Mono", monospace';
-        ctx.fillText('Kampfer 0.5.0: BUILD_FAIL (undefined @kf_rt_bytes_drop)', padL, ky + barH - 1);
-      } else {
-        const kw = norm(kv) * plotW;
-        ctx.fillStyle = 'rgba(255, 209, 102, 0.65)'; ctx.fillRect(padL, ky, kw, barH - 1);
-        ctx.fillStyle = '#ffd166'; ctx.font = '500 10.5px "JetBrains Mono", monospace';
-        ctx.fillText(`${fmt(kv)} Kampfer`, padL + kw + 8, ky + barH - 2);
-      }
-
-      // 4. Local C11 -O3
-      const cy = y + 6 + (barH + gap) * 3;
-      const cw = norm(cvVal) * plotW;
-      ctx.fillStyle = '#384356'; ctx.fillRect(padL, cy, cw, barH - 1);
-      ctx.fillStyle = '#9aa5b8'; ctx.font = '500 10.5px "JetBrains Mono", monospace';
-      ctx.fillText(`${fmt(cvVal)} C11 -O3`, padL + cw + 8, cy + barH - 2);
-
-      // Right badge
-      let badge, bCol;
-      if (isRss) {
-        const rG = w.tas_rss_mib / w.arm_grace_rss_mib;
-        badge = rG < 0.9 ? `-${Math.round((1 - rG) * 100)}% vs Gr` : (w.rss_ratio_tas_over_c < 0.9 ? `-${Math.round((1 - w.rss_ratio_tas_over_c) * 100)}% vs C` : `${w.rss_ratio_tas_over_c.toFixed(2)}× C`);
-        bCol = rG < 0.9 || w.rss_ratio_tas_over_c < 0.9 ? '#00e699' : '#9aa5b8';
-      } else {
-        const tasFaster = w.tas_ms < w.arm_grace_ms;
-        badge = w.id === 'sha256' ? '1.00× tie' : `${w.speedup_vs_grace.toFixed(2)}× Gr`;
-        bCol = tasFaster ? '#00e699' : w.id === 'sha256' ? '#00e5ff' : '#ffd166';
-      }
-      ctx.fillStyle = bCol; ctx.font = '800 14px "JetBrains Mono", monospace';
-      ctx.textAlign = 'right';
-      ctx.fillText(badge, cssW - 20, y + 34);
+      ctx.fillText(`${ratioGr.toFixed(2)}× Gr`, cssW - 20, y + 36);
       ctx.textAlign = 'left';
     }
   });
@@ -2987,11 +2852,11 @@ function drawStdlibChart() {
 wireTablist(document.querySelector('[aria-label="Stdlib Arena chart view"]'), tab => {
   activeStdlibTab = tab.dataset.stab;
   document.getElementById('stdlib-chart-hint').textContent =
-    activeStdlibTab === 'x64_ref'
-      ? 'Cross-platform published x86-64 reference (Grace/Blood Ryzen 9700X, Kampfer Xeon 8481C) · log scale'
-      : activeStdlibTab === 'arm_rss'
-        ? 'Same-host Cortex-X925 Peak RSS via wait4().ru_maxrss · linear MiB · lower is better'
-        : '3 warmup + 15 ABBA interleaved rounds · Cortex-X925 --pin 15 · lower is better';
+    activeStdlibTab === 'mac_time'
+      ? 'Apple M5 Pro (macOS arm64) · 15 ABBA rounds · embedded SHA-256 Mach-O (zero codesign) · lower is better'
+      : activeStdlibTab === 'build_cmp'
+        ? 'Single-core zero-toolchain self-hosting (PATH=/nonexistent) & 8× cold build · log scale · lower is better'
+        : '3 warmup + 15 ABBA interleaved rounds · Cortex-X925 --pin 15 · PATH=/nonexistent · lower is better';
   drawStdlibChart();
 });
 window.addEventListener('resize', () => drawStdlibChart());

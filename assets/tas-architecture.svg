@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 884" width="880" height="884" role="img" aria-label="TAS ver0.114.514.1 Pipeline and CLI Reference Film Sheet">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 884" width="880" height="884" role="img" aria-label="TAS ver0.114.514.2 Pure .tas Zero-LLVM Native Pipeline and CLI Reference">
   <defs>
     <linearGradient id="lb-paper" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#f6efe2"/>
@@ -90,74 +90,79 @@
   <rect x="16" y="800" width="22" height="28" rx="5" fill="none" stroke="#363635" stroke-width="1"/>
   <rect x="842" y="800" width="22" height="28" rx="5" fill="none" stroke="#363635" stroke-width="1"/>
   <text x="66" y="25" class="mono" fill="#d8b062" font-size="11" font-weight="600" letter-spacing="1.2">05A</text>
-  <text x="814" y="25" text-anchor="end" class="mono" fill="#d8b062" fill-opacity="0.82" font-size="10.5" letter-spacing="0.8">4-STAGE SOUND SUPERCOMPILER PIPELINE</text>
+  <text x="814" y="25" text-anchor="end" class="mono" fill="#d8b062" fill-opacity="0.82" font-size="10.5" letter-spacing="0.8">100% PURE .TAS ZERO-LLVM NATIVE PIPELINE</text>
   <rect x="64" y="36" width="752" height="424" rx="3" fill="url(#lb-paper)"/>
   <rect x="64" y="36" width="752" height="424" rx="3" fill="url(#lb-glow)"/>
   <g stroke="#191613" stroke-opacity="0.14" stroke-width="0.8"><line x1="82" y1="36" x2="82" y2="40"/><line x1="82" y1="456" x2="82" y2="460"/><line x1="104" y1="36" x2="104" y2="40"/><line x1="104" y1="456" x2="104" y2="460"/><line x1="126" y1="36" x2="126" y2="40"/><line x1="126" y1="456" x2="126" y2="460"/><line x1="148" y1="36" x2="148" y2="40"/><line x1="148" y1="456" x2="148" y2="460"/><line x1="170" y1="36" x2="170" y2="40"/><line x1="170" y1="456" x2="170" y2="460"/><line x1="192" y1="36" x2="192" y2="40"/><line x1="192" y1="456" x2="192" y2="460"/><line x1="214" y1="36" x2="214" y2="40"/><line x1="214" y1="456" x2="214" y2="460"/><line x1="236" y1="36" x2="236" y2="40"/><line x1="236" y1="456" x2="236" y2="460"/><line x1="258" y1="36" x2="258" y2="40"/><line x1="258" y1="456" x2="258" y2="460"/><line x1="280" y1="36" x2="280" y2="40"/><line x1="280" y1="456" x2="280" y2="460"/><line x1="302" y1="36" x2="302" y2="40"/><line x1="302" y1="456" x2="302" y2="460"/><line x1="324" y1="36" x2="324" y2="40"/><line x1="324" y1="456" x2="324" y2="460"/><line x1="346" y1="36" x2="346" y2="40"/><line x1="346" y1="456" x2="346" y2="460"/><line x1="368" y1="36" x2="368" y2="40"/><line x1="368" y1="456" x2="368" y2="460"/><line x1="390" y1="36" x2="390" y2="40"/><line x1="390" y1="456" x2="390" y2="460"/><line x1="412" y1="36" x2="412" y2="40"/><line x1="412" y1="456" x2="412" y2="460"/><line x1="434" y1="36" x2="434" y2="40"/><line x1="434" y1="456" x2="434" y2="460"/><line x1="456" y1="36" x2="456" y2="40"/><line x1="456" y1="456" x2="456" y2="460"/><line x1="478" y1="36" x2="478" y2="40"/><line x1="478" y1="456" x2="478" y2="460"/><line x1="500" y1="36" x2="500" y2="40"/><line x1="500" y1="456" x2="500" y2="460"/><line x1="522" y1="36" x2="522" y2="40"/><line x1="522" y1="456" x2="522" y2="460"/><line x1="544" y1="36" x2="544" y2="40"/><line x1="544" y1="456" x2="544" y2="460"/><line x1="566" y1="36" x2="566" y2="40"/><line x1="566" y1="456" x2="566" y2="460"/><line x1="588" y1="36" x2="588" y2="40"/><line x1="588" y1="456" x2="588" y2="460"/><line x1="610" y1="36" x2="610" y2="40"/><line x1="610" y1="456" x2="610" y2="460"/><line x1="632" y1="36" x2="632" y2="40"/><line x1="632" y1="456" x2="632" y2="460"/><line x1="654" y1="36" x2="654" y2="40"/><line x1="654" y1="456" x2="654" y2="460"/><line x1="676" y1="36" x2="676" y2="40"/><line x1="676" y1="456" x2="676" y2="460"/><line x1="698" y1="36" x2="698" y2="40"/><line x1="698" y1="456" x2="698" y2="460"/><line x1="720" y1="36" x2="720" y2="40"/><line x1="720" y1="456" x2="720" y2="460"/><line x1="742" y1="36" x2="742" y2="40"/><line x1="742" y1="456" x2="742" y2="460"/><line x1="764" y1="36" x2="764" y2="40"/><line x1="764" y1="456" x2="764" y2="460"/><line x1="786" y1="36" x2="786" y2="40"/><line x1="786" y1="456" x2="786" y2="460"/></g>
-  <text x="66" y="478" class="mono" fill="#d8b062" fill-opacity="0.72" font-size="10" letter-spacing="0.8">PRECONDITION-OR-REJECT · 4-WAY DIFF: UNOPT == STAGE12 == C11 == ELF</text>
-  <text x="814" y="478" text-anchor="end" class="mono" fill="#d8b062" fill-opacity="0.88" font-size="10.5" letter-spacing="0.8">ZERO EXTERNAL DEPS</text>
-  <text x="92" y="78" class="serif" fill="#191613" font-size="22" font-weight="700">Tool-Assisted Speedrun Compilation Pipeline</text>
-  <text x="92" y="98" class="mono" fill="#655c52" font-size="11">source.tas  →  Lexer &amp; Parser  →  Stage 1–4 Supercompiler  →  Micro-ELF or Native C11</text>
+  <text x="66" y="478" class="mono" fill="#d8b062" fill-opacity="0.72" font-size="10" letter-spacing="0.8">PATH=/NONEXISTENT · STAGE-2 == STAGE-3 BYTE-IDENTICAL · 3-ROUND ASTRA AUDIT 0 P0</text>
+  <text x="814" y="478" text-anchor="end" class="mono" fill="#d8b062" fill-opacity="0.88" font-size="10.5" letter-spacing="0.8">0% LLVM · 0% C RT</text>
+  <text x="92" y="78" class="serif" fill="#191613" font-size="22" font-weight="700">Pure .tas Self-Hosted AArch64 Pipeline</text>
+  <text x="92" y="98" class="mono" fill="#655c52" font-size="10.6">source.tas  →  compiler/*.tas  →  SSA MIR + Opts  →  AArch64 ELF-64 / Signed Mach-O</text>
+
   <rect x="92" y="118" width="696" height="68" rx="4" fill="#fbf7ee" stroke="#ded3c0" stroke-width="1"/>
   <rect x="92" y="118" width="5" height="68" rx="2" fill="#265973"/>
-  <rect x="108" y="129" width="66" height="19" rx="3" fill="#265973" fill-opacity="0.13"/>
-  <text x="141" y="142" text-anchor="middle" class="mono" fill="#265973" font-size="10" font-weight="700">STAGE 01</text>
-  <text x="186" y="143" class="serif" fill="#191613" font-size="15.5" font-weight="700">Frame-Skip · Algebraic Synthesis</text>
-  <text x="110" y="162" class="mono" fill="#191613" font-size="10.5">Overflow-safe wrapping closed-form recurrences  O(N) → O(1)</text>
-  <text x="110" y="178" class="mono" fill="#655c52" font-size="10">Affine modular binary doubling O(log N) · Deterministic task.race / Clock collapse</text>
+  <rect x="108" y="129" width="70" height="19" rx="3" fill="#265973" fill-opacity="0.13"/>
+  <text x="143" y="142" text-anchor="middle" class="mono" fill="#265973" font-size="10" font-weight="700">FRONTEND</text>
+  <text x="190" y="143" class="serif" fill="#191613" font-size="15.5" font-weight="700">Pure .tas Lexer, SOA AST &amp; Supercompiler</text>
+  <text x="110" y="162" class="mono" fill="#191613" font-size="10.3">Deterministic multi-file use loader · Stage 1–3 sound algebraic &amp; PE passes</text>
+  <text x="110" y="178" class="mono" fill="#655c52" font-size="9.8">Bypassed cleanly under --glitchless · Deep value-copy &amp; wrapping i64 semantics</text>
   <line x1="136" y1="187" x2="136" y2="197" stroke="#9a8f80" stroke-width="1.5"/>
   <polygon points="132,195 140,195 136,200" fill="#9a8f80"/>
+
   <rect x="92" y="200" width="696" height="68" rx="4" fill="#fbf7ee" stroke="#ded3c0" stroke-width="1"/>
   <rect x="92" y="200" width="5" height="68" rx="2" fill="#b56928"/>
-  <rect x="108" y="211" width="66" height="19" rx="3" fill="#b56928" fill-opacity="0.13"/>
-  <text x="141" y="224" text-anchor="middle" class="mono" fill="#b56928" font-size="10" font-weight="700">STAGE 02</text>
-  <text x="186" y="225" class="serif" fill="#191613" font-size="15.5" font-weight="700">Clip · Deforestation &amp; Parallel Synthesis</text>
-  <text x="110" y="244" class="mono" fill="#191613" font-size="10.5">Binary-tree deforestation · Vec churn fusion + O(log M) floor_sum</text>
-  <text x="110" y="260" class="mono" fill="#655c52" font-size="10">Mod-30 LUT sieve · Odd-only Collatz · Fused u32 LCG + MSD/LSD radix + monoid hash</text>
+  <rect x="108" y="211" width="70" height="19" rx="3" fill="#b56928" fill-opacity="0.13"/>
+  <text x="143" y="224" text-anchor="middle" class="mono" fill="#b56928" font-size="10" font-weight="700">SSA MIR</text>
+  <text x="190" y="225" class="serif" fill="#191613" font-size="15.5" font-weight="700">Zero-GC SSA Optimizer &amp; SIMD Lowering</text>
+  <text x="110" y="244" class="mono" fill="#191613" font-size="10.3">2-seg dense mem2reg · Strict-whitelist LICM/CSE · Hacker's Delight magic div/mod</text>
+  <text x="110" y="260" class="mono" fill="#655c52" font-size="9.8">Vec.push scalar replacement · 30b v.4s NEON fill · 4× loop unroll · If-conversion</text>
   <line x1="136" y1="269" x2="136" y2="279" stroke="#9a8f80" stroke-width="1.5"/>
   <polygon points="132,277 140,277 136,282" fill="#9a8f80"/>
+
   <rect x="92" y="282" width="696" height="68" rx="4" fill="#fbf7ee" stroke="#ded3c0" stroke-width="1"/>
   <rect x="92" y="282" width="5" height="68" rx="2" fill="#5a6650"/>
-  <rect x="108" y="293" width="66" height="19" rx="3" fill="#5a6650" fill-opacity="0.13"/>
-  <text x="141" y="306" text-anchor="middle" class="mono" fill="#5a6650" font-size="10" font-weight="700">STAGE 03</text>
-  <text x="186" y="307" class="serif" fill="#191613" font-size="15.5" font-weight="700">Any% Glitch · Sound Partial Evaluation</text>
-  <text x="110" y="326" class="mono" fill="#191613" font-size="10.5">Evaluates pure closed main() at compile time into residual stdout + exit code</text>
-  <text x="110" y="342" class="mono" fill="#655c52" font-size="10">Automatically bypassed on runtime args.* inputs or --no-pe (zero guesswork)</text>
+  <rect x="108" y="293" width="70" height="19" rx="3" fill="#5a6650" fill-opacity="0.13"/>
+  <text x="143" y="306" text-anchor="middle" class="mono" fill="#5a6650" font-size="10" font-weight="700">AARCH64</text>
+  <text x="190" y="307" class="serif" fill="#191613" font-size="15.5" font-weight="700">Loop-Weighted Regalloc &amp; Hardware Codegen</text>
+  <text x="110" y="326" class="mono" fill="#191613" font-size="10.3">Zero-frame leaves · O(1)-stack become tailcalls · NZCV reuse · LDP/STP pair fusion</text>
+  <text x="110" y="342" class="mono" fill="#655c52" font-size="9.8">Direct crc32cx, pmull, sha256h/su0, NEON ld3/st4/tbl/umin/uxtl &amp; raw syscalls</text>
   <line x1="136" y1="351" x2="136" y2="361" stroke="#9a8f80" stroke-width="1.5"/>
   <polygon points="132,359 140,359 136,364" fill="#9a8f80"/>
+
   <rect x="92" y="364" width="696" height="68" rx="4" fill="#fbf7ee" stroke="#ded3c0" stroke-width="1"/>
   <rect x="92" y="364" width="5" height="68" rx="2" fill="#a93426"/>
-  <rect x="108" y="375" width="66" height="19" rx="3" fill="#a93426" fill-opacity="0.13"/>
-  <text x="141" y="388" text-anchor="middle" class="mono" fill="#a93426" font-size="10" font-weight="700">STAGE 04</text>
-  <text x="186" y="389" class="serif" fill="#191613" font-size="15.5" font-weight="700">3-Mode Micro-ELF &amp; C11 Emission</text>
-  <text x="110" y="408" class="mono" fill="#191613" font-size="10.5">Zero-libc AArch64 ELF-64: compact 140+N · clean gABI (/dev/full rc=1) · golf 124+N</text>
-  <text x="110" y="424" class="mono" fill="#655c52" font-size="10">Cross x86-64 ELF (134+N / 120+N) or Stage 1+2 native C11 (-O3 -march=native)</text>
+  <rect x="108" y="375" width="70" height="19" rx="3" fill="#a93426" fill-opacity="0.13"/>
+  <text x="143" y="388" text-anchor="middle" class="mono" fill="#a93426" font-size="10" font-weight="700">LINKING</text>
+  <text x="190" y="389" class="serif" fill="#191613" font-size="15.5" font-weight="700">Direct Zero-Libc ELF-64 &amp; Signed Mach-O</text>
+  <text x="110" y="408" class="mono" fill="#191613" font-size="10.3">Linux: static W^X ELF-64 + 140+N Micro-ELF · Zero libc / zero ld / 446 KiB compiler</text>
+  <text x="110" y="424" class="mono" fill="#655c52" font-size="9.8">macOS: 16KB PIE Mach-O + embedded SHA-256 ad-hoc LC_CODE_SIGNATURE (zero codesign)</text>
+
   <text x="66" y="501" class="mono" fill="#d8b062" font-size="11" font-weight="600" letter-spacing="1.2">06A</text>
-  <text x="814" y="501" text-anchor="end" class="mono" fill="#d8b062" fill-opacity="0.82" font-size="10.5" letter-spacing="0.8">CLI REFERENCE · PORTABLE C11 BINARY</text>
+  <text x="814" y="501" text-anchor="end" class="mono" fill="#d8b062" fill-opacity="0.82" font-size="10.5" letter-spacing="0.8">CLI REFERENCE · DUAL-PLATFORM SELF-HOSTING</text>
   <rect x="64" y="512" width="752" height="328" rx="3" fill="url(#lb-paper)"/>
   <rect x="64" y="512" width="752" height="328" rx="3" fill="url(#lb-glow)"/>
   <g stroke="#191613" stroke-opacity="0.14" stroke-width="0.8"><line x1="82" y1="512" x2="82" y2="516"/><line x1="82" y1="836" x2="82" y2="840"/><line x1="104" y1="512" x2="104" y2="516"/><line x1="104" y1="836" x2="104" y2="840"/><line x1="126" y1="512" x2="126" y2="516"/><line x1="126" y1="836" x2="126" y2="840"/><line x1="148" y1="512" x2="148" y2="516"/><line x1="148" y1="836" x2="148" y2="840"/><line x1="170" y1="512" x2="170" y2="516"/><line x1="170" y1="836" x2="170" y2="840"/><line x1="192" y1="512" x2="192" y2="516"/><line x1="192" y1="836" x2="192" y2="840"/><line x1="214" y1="512" x2="214" y2="516"/><line x1="214" y1="836" x2="214" y2="840"/><line x1="236" y1="512" x2="236" y2="516"/><line x1="236" y1="836" x2="236" y2="840"/><line x1="258" y1="512" x2="258" y2="516"/><line x1="258" y1="836" x2="258" y2="840"/><line x1="280" y1="512" x2="280" y2="516"/><line x1="280" y1="836" x2="280" y2="840"/><line x1="302" y1="512" x2="302" y2="516"/><line x1="302" y1="836" x2="302" y2="840"/><line x1="324" y1="512" x2="324" y2="516"/><line x1="324" y1="836" x2="324" y2="840"/><line x1="346" y1="512" x2="346" y2="516"/><line x1="346" y1="836" x2="346" y2="840"/><line x1="368" y1="512" x2="368" y2="516"/><line x1="368" y1="836" x2="368" y2="840"/><line x1="390" y1="512" x2="390" y2="516"/><line x1="390" y1="836" x2="390" y2="840"/><line x1="412" y1="512" x2="412" y2="516"/><line x1="412" y1="836" x2="412" y2="840"/><line x1="434" y1="512" x2="434" y2="516"/><line x1="434" y1="836" x2="434" y2="840"/><line x1="456" y1="512" x2="456" y2="516"/><line x1="456" y1="836" x2="456" y2="840"/><line x1="478" y1="512" x2="478" y2="516"/><line x1="478" y1="836" x2="478" y2="840"/><line x1="500" y1="512" x2="500" y2="516"/><line x1="500" y1="836" x2="500" y2="840"/><line x1="522" y1="512" x2="522" y2="516"/><line x1="522" y1="836" x2="522" y2="840"/><line x1="544" y1="512" x2="544" y2="516"/><line x1="544" y1="836" x2="544" y2="840"/><line x1="566" y1="512" x2="566" y2="516"/><line x1="566" y1="836" x2="566" y2="840"/><line x1="588" y1="512" x2="588" y2="516"/><line x1="588" y1="836" x2="588" y2="840"/><line x1="610" y1="512" x2="610" y2="516"/><line x1="610" y1="836" x2="610" y2="840"/><line x1="632" y1="512" x2="632" y2="516"/><line x1="632" y1="836" x2="632" y2="840"/><line x1="654" y1="512" x2="654" y2="516"/><line x1="654" y1="836" x2="654" y2="840"/><line x1="676" y1="512" x2="676" y2="516"/><line x1="676" y1="836" x2="676" y2="840"/><line x1="698" y1="512" x2="698" y2="516"/><line x1="698" y1="836" x2="698" y2="840"/><line x1="720" y1="512" x2="720" y2="516"/><line x1="720" y1="836" x2="720" y2="840"/><line x1="742" y1="512" x2="742" y2="516"/><line x1="742" y1="836" x2="742" y2="840"/><line x1="764" y1="512" x2="764" y2="516"/><line x1="764" y1="836" x2="764" y2="840"/><line x1="786" y1="512" x2="786" y2="516"/><line x1="786" y1="836" x2="786" y2="840"/></g>
-  <text x="66" y="858" class="mono" fill="#d8b062" fill-opacity="0.72" font-size="10" letter-spacing="0.8">BUILD WITH GCC + MAKE · ZERO RUNTIME DEPENDENCIES</text>
-  <text x="814" y="858" text-anchor="end" class="mono" fill="#d8b062" fill-opacity="0.88" font-size="10.5" letter-spacing="0.8">TAS VER0.114.514.1</text>
+  <text x="66" y="858" class="mono" fill="#d8b062" fill-opacity="0.72" font-size="10" letter-spacing="0.8">BOOTSTRAP FROM C11 SEED · THEN ZERO EXTERNAL TOOLS FOREVER</text>
+  <text x="814" y="858" text-anchor="end" class="mono" fill="#d8b062" fill-opacity="0.88" font-size="10.5" letter-spacing="0.8">TAS VER0.114.514.2</text>
   <text x="92" y="554" class="serif" fill="#191613" font-size="22" font-weight="700">Command-Line Interface</text>
   <line x1="92" y1="568" x2="788" y2="568" stroke="#ded3c0" stroke-width="1"/>
-  <text x="92" y="596" class="mono" fill="#a93426" font-size="11.5" font-weight="700">tas build &lt;file.tas&gt;</text>
-  <text x="268" y="596" class="mono" fill="#655c52" font-size="9.2">[-o out] [--emit-c c] [--no-pe] [--target arm64|x64|c] [--elf-mode compact|clean|golf]</text>
-  <text x="92" y="614" class="mono" fill="#191613" font-size="10.5">Compile .tas to a native Micro-ELF, C11 executable, or C11 source</text>
+  <text x="92" y="596" class="mono" fill="#a93426" font-size="11.2" font-weight="700">make selfhost / test-native</text>
+  <text x="304" y="596" class="mono" fill="#655c52" font-size="9.2">Stage-0 → Stage-1 → Stage-2 == Stage-3 (PATH=/nonexistent)</text>
+  <text x="92" y="614" class="mono" fill="#191613" font-size="10.3">Bootstrap pure .tas compiler, verify byte-identical fixpoint &amp; 40/40 native tests</text>
   <line x1="92" y1="625" x2="788" y2="625" stroke="#ded3c0" stroke-opacity="0.7" stroke-width="1"/>
-  <text x="92" y="644" class="mono" fill="#a93426" font-size="11.5" font-weight="700">tas run &lt;file.tas&gt;</text>
-  <text x="268" y="644" class="mono" fill="#655c52" font-size="9.2">[--no-pe] [--unopt] [--target ...] [--elf-mode ...] [-- &lt;args...&gt;]</text>
-  <text x="92" y="662" class="mono" fill="#191613" font-size="10.5">Compile and execute (or run unoptimized reference AST oracle with --unopt)</text>
+  <text x="92" y="644" class="mono" fill="#a93426" font-size="11.2" font-weight="700">tas-stage2 build &lt;file.tas&gt;</text>
+  <text x="304" y="644" class="mono" fill="#655c52" font-size="9.2">[--glitchless|--no-pe] [--target linux-arm64|macos-arm64] [-o out]</text>
+  <text x="92" y="662" class="mono" fill="#191613" font-size="10.3">Compile directly to zero-libc Linux ELF-64 or signed macOS Mach-O (~11–15 ms)</text>
   <line x1="92" y1="673" x2="788" y2="673" stroke="#ded3c0" stroke-opacity="0.7" stroke-width="1"/>
-  <text x="92" y="692" class="mono" fill="#a93426" font-size="11.5" font-weight="700">tas inspect &lt;file.tas&gt;</text>
-  <text x="268" y="692" class="mono" fill="#655c52" font-size="9.2">[--no-pe] [--elf-mode compact|clean|golf]</text>
-  <text x="92" y="710" class="mono" fill="#191613" font-size="10.5">Print AST summary, Stage 1–4 trace, residual stdout &amp; exact ELF sizes</text>
+  <text x="92" y="692" class="mono" fill="#a93426" font-size="11.2" font-weight="700">tas-stage2 test &lt;file.tas&gt;</text>
+  <text x="304" y="692" class="mono" fill="#655c52" font-size="9.2">[-o out.testbin]</text>
+  <text x="92" y="710" class="mono" fill="#191613" font-size="10.3">Compile all built-in test &quot;name&quot; blocks into a standalone native test runner</text>
   <line x1="92" y1="721" x2="788" y2="721" stroke="#ded3c0" stroke-opacity="0.7" stroke-width="1"/>
-  <text x="92" y="740" class="mono" fill="#a93426" font-size="11.5" font-weight="700">tas diff &lt;file.tas&gt;</text>
-  <text x="268" y="740" class="mono" fill="#655c52" font-size="9.2">[--elf-mode compact|clean|golf]</text>
-  <text x="92" y="758" class="mono" fill="#191613" font-size="10.5">4-way differential verification (unopt == stage12 == c11 == elf) on raw stdout &amp; rc</text>
+  <text x="92" y="740" class="mono" fill="#a93426" font-size="11.2" font-weight="700">tas diff &lt;file.tas&gt;</text>
+  <text x="304" y="740" class="mono" fill="#655c52" font-size="9.2">[--elf-mode compact|clean|golf]</text>
+  <text x="92" y="758" class="mono" fill="#191613" font-size="10.3">4-way differential equivalence (unopt == stage12 == c11 == elf) on raw stdout &amp; rc</text>
   <line x1="92" y1="769" x2="788" y2="769" stroke="#ded3c0" stroke-opacity="0.7" stroke-width="1"/>
-  <text x="92" y="788" class="mono" fill="#a93426" font-size="11.5" font-weight="700">tas test &lt;file.tas&gt;</text>
-  <text x="268" y="788" class="mono" fill="#655c52" font-size="9.2">[-v]</text>
-  <text x="92" y="806" class="mono" fill="#191613" font-size="10.5">Discover and execute all built-in test &quot;name&quot; { assert ... } blocks</text>
+  <text x="92" y="788" class="mono" fill="#a93426" font-size="11.2" font-weight="700">tas inspect &lt;file.tas&gt;</text>
+  <text x="304" y="788" class="mono" fill="#655c52" font-size="9.2">[--no-pe] [--glitchless] [--elf-mode compact|clean|golf]</text>
+  <text x="92" y="806" class="mono" fill="#191613" font-size="10.3">Print AST summary, Stage 1–4 trace, residual stdout &amp; exact ELF/Mach-O sizes</text>
 </svg>
