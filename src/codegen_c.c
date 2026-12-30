@@ -165,6 +165,64 @@ static const char *TAS_C_BASE_PREAMBLE =
     "    }\n"
     "    return (int64_t)v;\n"
     "}\n"
+    "static inline const char *tas_args_str(int64_t idx) {\n"
+    "    if (idx < 0 || idx >= (int64_t)_tas_argc - 1) {\n"
+    "        fprintf(stderr, \"args.str(%\" PRId64 \") out of range (argc=%d)\\n\", idx, _tas_argc);\n"
+    "        exit(1);\n"
+    "    }\n"
+    "    return _tas_argv[idx + 1];\n"
+    "}\n"
+    "\n"
+    "/* Unsigned & bitwise 64-bit primitives */\n"
+    "static inline int64_t tas_ushr(int64_t a, int64_t n) {\n"
+    "    return (int64_t)((uint64_t)a >> ((uint64_t)n & 63ULL));\n"
+    "}\n"
+    "static inline bool tas_ult(int64_t a, int64_t b) { return (uint64_t)a < (uint64_t)b; }\n"
+    "static inline bool tas_ule(int64_t a, int64_t b) { return (uint64_t)a <= (uint64_t)b; }\n"
+    "static inline bool tas_ugt(int64_t a, int64_t b) { return (uint64_t)a > (uint64_t)b; }\n"
+    "static inline bool tas_uge(int64_t a, int64_t b) { return (uint64_t)a >= (uint64_t)b; }\n"
+    "static inline int64_t tas_udiv(int64_t a, int64_t b) {\n"
+    "    if (b == 0) { fprintf(stderr, \"unsigned division by zero\\n\"); exit(1); }\n"
+    "    return (int64_t)((uint64_t)a / (uint64_t)b);\n"
+    "}\n"
+    "static inline int64_t tas_umod(int64_t a, int64_t b) {\n"
+    "    if (b == 0) { fprintf(stderr, \"unsigned modulo by zero\\n\"); exit(1); }\n"
+    "    return (int64_t)((uint64_t)a % (uint64_t)b);\n"
+    "}\n"
+    "static inline int64_t tas_umulh(int64_t a, int64_t b) {\n"
+    "    return (int64_t)(((unsigned __int128)(uint64_t)a * (unsigned __int128)(uint64_t)b) >> 64);\n"
+    "}\n"
+    "static inline int64_t tas_clz(int64_t x) {\n"
+    "    uint64_t u = (uint64_t)x;\n"
+    "    return u == 0ULL ? 64LL : (int64_t)__builtin_clzll(u);\n"
+    "}\n"
+    "static inline int64_t tas_ctz(int64_t x) {\n"
+    "    uint64_t u = (uint64_t)x;\n"
+    "    return u == 0ULL ? 64LL : (int64_t)__builtin_ctzll(u);\n"
+    "}\n"
+    "\n"
+    "/* Slab allocator for immutable dynamic strings (cleaned up at exit; zero ASan leaks) */\n"
+    "typedef struct _TasStrSlab { struct _TasStrSlab *next; size_t used, cap; char buf[]; } _TasStrSlab;\n"
+    "static _TasStrSlab *_tas_str_slabs = NULL;\n"
+    "static bool _tas_str_slabs_atexit = false;\n"
+    "static void _tas_str_slabs_free(void) {\n"
+    "    _TasStrSlab *s = _tas_str_slabs;\n"
+    "    while (s) { _TasStrSlab *nx = s->next; free(s); s = nx; }\n"
+    "    _tas_str_slabs = NULL;\n"
+    "}\n"
+    "static char *_tas_alloc_str(size_t n) {\n"
+    "    if (n == 0) n = 1;\n"
+    "    if (!_tas_str_slabs || _tas_str_slabs->used + n > _tas_str_slabs->cap) {\n"
+    "        size_t cap = n > 65536u ? n : 65536u;\n"
+    "        _TasStrSlab *s = (_TasStrSlab *)malloc(sizeof(_TasStrSlab) + cap);\n"
+    "        if (!s) abort();\n"
+    "        s->next = _tas_str_slabs; s->used = 0; s->cap = cap; _tas_str_slabs = s;\n"
+    "        if (!_tas_str_slabs_atexit) { _tas_str_slabs_atexit = true; atexit(_tas_str_slabs_free); }\n"
+    "    }\n"
+    "    char *p = _tas_str_slabs->buf + _tas_str_slabs->used;\n"
+    "    _tas_str_slabs->used += n;\n"
+    "    return p;\n"
+    "}\n"
     "\n"
     "/* Safe wrapping i64 div/mod (no C signed overflow UB) */\n"
     "static inline int64_t tas_div_i64(int64_t a, int64_t b) {\n"
@@ -179,12 +237,74 @@ static const char *TAS_C_BASE_PREAMBLE =
     "}\n"
     "\n"
     "typedef struct { int64_t *data; size_t len; size_t cap; } TasVecI64;\n"
+    "typedef struct { const char **data; size_t len; size_t cap; } TasVecStr;\n"
     "typedef struct { uint8_t *data; size_t len; size_t cap; } TasVecU8;\n"
     "\n"
     "static inline bool tas_str_eq(const char *a, const char *b) {\n"
+    "    if (!a) a = \"\";\n"
+    "    if (!b) b = \"\";\n"
     "    if (a == b) return true;\n"
-    "    if (!a || !b) return false;\n"
     "    return strcmp(a, b) == 0;\n"
+    "}\n"
+    "static inline int64_t tas_str_len(const char *s) {\n"
+    "    return s ? (int64_t)strlen(s) : 0LL;\n"
+    "}\n"
+    "static inline int64_t tas_str_byte_at(const char *s, int64_t idx) {\n"
+    "    if (!s) s = \"\";\n"
+    "    size_t len = strlen(s);\n"
+    "    if (idx < 0 || (size_t)idx >= len) {\n"
+    "        fprintf(stderr, \"str.byte_at(%\" PRId64 \") out of bounds (len=%zu)\\n\", idx, len);\n"
+    "        exit(1);\n"
+    "    }\n"
+    "    return (int64_t)(uint8_t)s[idx];\n"
+    "}\n"
+    "static inline const char *tas_str_slice(const char *s, int64_t lo, int64_t hi) {\n"
+    "    if (!s) s = \"\";\n"
+    "    int64_t len = (int64_t)strlen(s);\n"
+    "    if (lo < 0) lo = 0; else if (lo > len) lo = len;\n"
+    "    if (hi < 0) hi = 0; else if (hi > len) hi = len;\n"
+    "    if (hi <= lo) return \"\";\n"
+    "    size_t n = (size_t)(hi - lo);\n"
+    "    char *out = _tas_alloc_str(n + 1u);\n"
+    "    memcpy(out, s + lo, n);\n"
+    "    out[n] = '\\0';\n"
+    "    return out;\n"
+    "}\n"
+    "static inline const char *tas_str_concat(const char *a, const char *b) {\n"
+    "    if (!a) a = \"\";\n"
+    "    if (!b) b = \"\";\n"
+    "    size_t la = strlen(a), lb = strlen(b);\n"
+    "    char *out = _tas_alloc_str(la + lb + 1u);\n"
+    "    if (la) memcpy(out, a, la);\n"
+    "    if (lb) memcpy(out + la, b, lb);\n"
+    "    out[la + lb] = '\\0';\n"
+    "    return out;\n"
+    "}\n"
+    "static inline const char *tas_str_from_bytes(TasVecU8 b) {\n"
+    "    char *out = _tas_alloc_str(b.len + 1u);\n"
+    "    if (b.len > 0 && b.data) memcpy(out, b.data, b.len);\n"
+    "    out[b.len] = '\\0';\n"
+    "    return out;\n"
+    "}\n"
+    "static inline const char *tas_str_from_i64(int64_t x) {\n"
+    "    char tmp[32];\n"
+    "    int n = snprintf(tmp, sizeof(tmp), \"%\" PRId64, x);\n"
+    "    if (n < 0) n = 0;\n"
+    "    char *out = _tas_alloc_str((size_t)n + 1u);\n"
+    "    memcpy(out, tmp, (size_t)n + 1u);\n"
+    "    return out;\n"
+    "}\n"
+    "static inline bool tas_str_starts_with(const char *s, const char *p) {\n"
+    "    if (!s) s = \"\";\n"
+    "    if (!p) p = \"\";\n"
+    "    size_t ls = strlen(s), lp = strlen(p);\n"
+    "    return lp <= ls && (lp == 0 || memcmp(s, p, lp) == 0);\n"
+    "}\n"
+    "static inline bool tas_str_ends_with(const char *s, const char *p) {\n"
+    "    if (!s) s = \"\";\n"
+    "    if (!p) p = \"\";\n"
+    "    size_t ls = strlen(s), lp = strlen(p);\n"
+    "    return lp <= ls && (lp == 0 || memcmp(s + (ls - lp), p, lp) == 0);\n"
     "}\n"
     "\n"
     "static int64_t *_tas_vec_rec_ptr = NULL;\n"
@@ -273,6 +393,11 @@ static const char *TAS_C_BASE_PREAMBLE =
     "    if (__builtin_expect(v->len == v->cap, 0)) tas_vec_i64_grow(v, v->cap ? v->cap + 1u : 16u);\n"
     "    v->data[v->len++] = x;\n"
     "}\n"
+    "static inline int64_t tas_vec_i64_pop(TasVecI64 *v) {\n"
+    "    if (v->len == 0) { fprintf(stderr, \"Vec.pop() on empty Vec\\n\"); exit(1); }\n"
+    "    return v->data[--v->len];\n"
+    "}\n"
+    "static inline void tas_vec_i64_clear(TasVecI64 *v) { v->len = 0; }\n"
     "static inline void tas_vec_i64_free(TasVecI64 *v) {\n"
     "    if (v->data) {\n"
     "        if (!_tas_vec_rec_ptr && v->cap >= 4096u && v->cap <= 4194304u) {\n"
@@ -283,6 +408,44 @@ static const char *TAS_C_BASE_PREAMBLE =
     "        }\n"
     "    }\n"
     "    v->data = NULL; v->len = 0; v->cap = 0;\n"
+    "}\n"
+    "\n"
+    "static inline TasVecStr tas_vec_str_new(size_t cap) {\n"
+    "    TasVecStr v = { NULL, 0, 0 };\n"
+    "    if ((int64_t)cap > 0) {\n"
+    "        if (cap > SIZE_MAX / sizeof(const char *)) abort();\n"
+    "        v.data = (const char **)malloc(cap * sizeof(const char *));\n"
+    "        if (!v.data) abort();\n"
+    "        v.cap = cap;\n"
+    "    }\n"
+    "    return v;\n"
+    "}\n"
+    "static inline TasVecStr tas_vec_str_clone(TasVecStr src) {\n"
+    "    TasVecStr v = { NULL, src.len, src.len };\n"
+    "    if (src.len > 0) {\n"
+    "        v.data = (const char **)malloc(src.len * sizeof(const char *));\n"
+    "        if (!v.data) abort();\n"
+    "        memcpy(v.data, src.data, src.len * sizeof(const char *));\n"
+    "    }\n"
+    "    return v;\n"
+    "}\n"
+    "static __attribute__((noinline)) void tas_vec_str_grow(TasVecStr *v) {\n"
+    "    size_t nc = v->cap ? v->cap * 2u : 16u;\n"
+    "    const char **nd = (const char **)realloc(v->data, nc * sizeof(const char *));\n"
+    "    if (!nd) abort();\n"
+    "    v->data = nd; v->cap = nc;\n"
+    "}\n"
+    "static inline void tas_vec_str_push(TasVecStr *v, const char *s) {\n"
+    "    if (__builtin_expect(v->len == v->cap, 0)) tas_vec_str_grow(v);\n"
+    "    v->data[v->len++] = s ? s : \"\";\n"
+    "}\n"
+    "static inline const char *tas_vec_str_pop(TasVecStr *v) {\n"
+    "    if (v->len == 0) { fprintf(stderr, \"StrVec.pop() on empty StrVec\\n\"); exit(1); }\n"
+    "    return v->data[--v->len];\n"
+    "}\n"
+    "static inline void tas_vec_str_clear(TasVecStr *v) { v->len = 0; }\n"
+    "static inline void tas_vec_str_free(TasVecStr *v) {\n"
+    "    free(v->data); v->data = NULL; v->len = 0; v->cap = 0;\n"
     "}\n"
     "\n"
     "static inline TasVecU8 tas_vec_u8_new(size_t cap) {\n"
@@ -307,16 +470,72 @@ static const char *TAS_C_BASE_PREAMBLE =
     "    if (val != 0) memset(p, val, n);\n"
     "    return (TasVecU8){ p, n, n };\n"
     "}\n"
-    "static __attribute__((noinline)) void tas_vec_u8_grow(TasVecU8 *v) {\n"
-    "    if (v->cap >= SIZE_MAX / 2u) abort();\n"
-    "    size_t nc = v->cap ? v->cap * 2u : 16u;\n"
+    "static __attribute__((noinline)) void tas_vec_u8_grow_to(TasVecU8 *v, size_t need) {\n"
+    "    size_t nc = v->cap ? v->cap : 16u;\n"
+    "    while (nc < need) {\n"
+    "        if (nc >= SIZE_MAX / 2u) { nc = need; break; }\n"
+    "        nc *= 2u;\n"
+    "    }\n"
     "    uint8_t *nd = (uint8_t *)realloc(v->data, nc);\n"
     "    if (!nd) abort();\n"
     "    v->data = nd; v->cap = nc;\n"
     "}\n"
+    "static inline void tas_vec_u8_reserve(TasVecU8 *v, size_t need) {\n"
+    "    if (__builtin_expect(need > v->cap, 0)) tas_vec_u8_grow_to(v, need);\n"
+    "}\n"
     "static inline void tas_vec_u8_push(TasVecU8 *v, int64_t x) {\n"
-    "    if (__builtin_expect(v->len == v->cap, 0)) tas_vec_u8_grow(v);\n"
+    "    if (__builtin_expect(v->len == v->cap, 0)) tas_vec_u8_grow_to(v, v->len + 1u);\n"
     "    v->data[v->len++] = (uint8_t)(x & 255);\n"
+    "}\n"
+    "static inline void tas_vec_u8_push_u32_le(TasVecU8 *v, int64_t x) {\n"
+    "    tas_vec_u8_reserve(v, v->len + 4u);\n"
+    "    uint32_t u = (uint32_t)(uint64_t)x;\n"
+    "    v->data[v->len++] = (uint8_t)u;\n"
+    "    v->data[v->len++] = (uint8_t)(u >> 8);\n"
+    "    v->data[v->len++] = (uint8_t)(u >> 16);\n"
+    "    v->data[v->len++] = (uint8_t)(u >> 24);\n"
+    "}\n"
+    "static inline void tas_vec_u8_push_u64_le(TasVecU8 *v, int64_t x) {\n"
+    "    tas_vec_u8_reserve(v, v->len + 8u);\n"
+    "    uint64_t u = (uint64_t)x;\n"
+    "    for (int k = 0; k < 8; k++) v->data[v->len++] = (uint8_t)(u >> (k * 8));\n"
+    "}\n"
+    "static inline void tas_vec_u8_push_bytes(TasVecU8 *v, TasVecU8 other) {\n"
+    "    if (other.len == 0 || !other.data) return;\n"
+    "    size_t n = other.len;\n"
+    "    bool alias = (other.data == v->data);\n"
+    "    tas_vec_u8_reserve(v, v->len + n);\n"
+    "    if (alias) memcpy(v->data + v->len, v->data, n);\n"
+    "    else memcpy(v->data + v->len, other.data, n);\n"
+    "    v->len += n;\n"
+    "}\n"
+    "static inline void tas_vec_u8_push_str(TasVecU8 *v, const char *s) {\n"
+    "    if (!s || !s[0]) return;\n"
+    "    size_t n = strlen(s);\n"
+    "    tas_vec_u8_reserve(v, v->len + n);\n"
+    "    memcpy(v->data + v->len, s, n);\n"
+    "    v->len += n;\n"
+    "}\n"
+    "static inline void tas_vec_u8_set_u32_le(TasVecU8 *v, int64_t off, int64_t x) {\n"
+    "    if (off < 0 || (size_t)off + 4u > v->len) {\n"
+    "        fprintf(stderr, \"Bytes.set_u32_le(%\" PRId64 \") out of bounds (len=%zu)\\n\", off, v->len);\n"
+    "        exit(1);\n"
+    "    }\n"
+    "    uint32_t u = (uint32_t)(uint64_t)x;\n"
+    "    size_t o = (size_t)off;\n"
+    "    v->data[o + 0] = (uint8_t)u;\n"
+    "    v->data[o + 1] = (uint8_t)(u >> 8);\n"
+    "    v->data[o + 2] = (uint8_t)(u >> 16);\n"
+    "    v->data[o + 3] = (uint8_t)(u >> 24);\n"
+    "}\n"
+    "static inline void tas_vec_u8_set_u64_le(TasVecU8 *v, int64_t off, int64_t x) {\n"
+    "    if (off < 0 || (size_t)off + 8u > v->len) {\n"
+    "        fprintf(stderr, \"Bytes.set_u64_le(%\" PRId64 \") out of bounds (len=%zu)\\n\", off, v->len);\n"
+    "        exit(1);\n"
+    "    }\n"
+    "    uint64_t u = (uint64_t)x;\n"
+    "    size_t o = (size_t)off;\n"
+    "    for (int k = 0; k < 8; k++) v->data[o + (size_t)k] = (uint8_t)(u >> (k * 8));\n"
     "}\n"
     "static inline void tas_vec_u8_free(TasVecU8 *v) {\n"
     "    free(v->data); v->data = NULL; v->len = 0; v->cap = 0;\n"
@@ -1789,6 +2008,124 @@ static const char *TAS_C_STD_IO_PREAMBLE =
     "    memset(buf + ulen, 0, 32u);\n"
     "    return (TasVecU8){ buf, ulen, ulen + 32u };\n"
     "#endif\n"
+    "}\n"
+    "static __attribute__((unused)) bool tas_io_file_exists(const char *path) {\n"
+    "    if (!path || !path[0]) return false;\n"
+    "#if defined(__linux__)\n"
+    "    return access(path, R_OK) == 0;\n"
+    "#else\n"
+    "    FILE *f = fopen(path, \"rb\");\n"
+    "    if (!f) return false;\n"
+    "    fclose(f);\n"
+    "    return true;\n"
+    "#endif\n"
+    "}\n"
+    "static __attribute__((unused)) const char *tas_io_read_file_str(const char *path) {\n"
+    "    TasVecU8 b = tas_io_read_file(path);\n"
+    "    char *out = _tas_alloc_str(b.len + 1u);\n"
+    "    if (b.len > 0 && b.data) memcpy(out, b.data, b.len);\n"
+    "    out[b.len] = '\\0';\n"
+    "    tas_vec_u8_free(&b);\n"
+    "    return out;\n"
+    "}\n"
+    "static __attribute__((unused)) bool tas_io_write_bytes(const char *path, TasVecU8 b) {\n"
+    "    if (!path || !path[0]) return false;\n"
+    "    FILE *f = fopen(path, \"wb\");\n"
+    "    if (!f) return false;\n"
+    "    size_t w = (b.len > 0 && b.data) ? fwrite(b.data, 1, b.len, f) : 0u;\n"
+    "    int rc = fclose(f);\n"
+    "    return (w == b.len) && (rc == 0);\n"
+    "}\n"
+    "static __attribute__((unused)) bool tas_io_write_exec(const char *path, TasVecU8 b) {\n"
+    "    if (!tas_io_write_bytes(path, b)) return false;\n"
+    "#if defined(__linux__)\n"
+    "    return chmod(path, 0755) == 0;\n"
+    "#else\n"
+    "    return true;\n"
+    "#endif\n"
+    "}\n";
+
+static const char *TAS_C_STD_STRMAP_PREAMBLE =
+    "\n/* ---- StrMap (str -> i64 open-addressing hash map) ---- */\n"
+    "typedef struct { const char *key; int64_t val; uint8_t state; } TasStrMapSlot;\n"
+    "typedef struct { TasStrMapSlot *slots; size_t cap; size_t len; } TasStrMap;\n"
+    "static inline size_t _tas_strmap_hash(const char *s) {\n"
+    "    uint64_t h = 14695981039346656037ULL;\n"
+    "    if (s) { for (const unsigned char *p = (const unsigned char *)s; *p; p++) { h ^= (uint64_t)*p; h *= 1099511628211ULL; } }\n"
+    "    return (size_t)h;\n"
+    "}\n"
+    "static void _tas_strmap_rehash(TasStrMap *m, size_t new_cap) {\n"
+    "    size_t cap = 16u;\n"
+    "    while (cap < new_cap) cap *= 2u;\n"
+    "    TasStrMapSlot *ns = (TasStrMapSlot *)calloc(cap, sizeof(TasStrMapSlot));\n"
+    "    if (!ns) abort();\n"
+    "    size_t mask = cap - 1u;\n"
+    "    for (size_t i = 0; i < m->cap; i++) {\n"
+    "        if (m->slots[i].state == 1u) {\n"
+    "            size_t idx = _tas_strmap_hash(m->slots[i].key) & mask;\n"
+    "            while (ns[idx].state == 1u) idx = (idx + 1u) & mask;\n"
+    "            ns[idx] = m->slots[i];\n"
+    "        }\n"
+    "    }\n"
+    "    free(m->slots);\n"
+    "    m->slots = ns; m->cap = cap;\n"
+    "}\n"
+    "static inline TasStrMap tas_strmap_new(void) { return (TasStrMap){ NULL, 0, 0 }; }\n"
+    "static inline TasStrMap tas_strmap_with_capacity(int64_t cap) {\n"
+    "    TasStrMap m = { NULL, 0, 0 };\n"
+    "    if (cap > 0) _tas_strmap_rehash(&m, (size_t)cap * 2u);\n"
+    "    return m;\n"
+    "}\n"
+    "static inline TasStrMap tas_strmap_clone(TasStrMap src) {\n"
+    "    TasStrMap dst = { NULL, src.cap, src.len };\n"
+    "    if (src.cap > 0 && src.slots) {\n"
+    "        dst.slots = (TasStrMapSlot *)malloc(src.cap * sizeof(TasStrMapSlot));\n"
+    "        if (!dst.slots) abort();\n"
+    "        memcpy(dst.slots, src.slots, src.cap * sizeof(TasStrMapSlot));\n"
+    "    }\n"
+    "    return dst;\n"
+    "}\n"
+    "static inline void tas_strmap_free(TasStrMap *m) {\n"
+    "    free(m->slots); m->slots = NULL; m->cap = 0; m->len = 0;\n"
+    "}\n"
+    "static inline void tas_strmap_insert(TasStrMap *m, const char *k, int64_t v) {\n"
+    "    if (!k) k = \"\";\n"
+    "    if (m->cap == 0 || (m->len + 1u) * 10u >= m->cap * 7u) {\n"
+    "        _tas_strmap_rehash(m, m->cap ? m->cap * 2u : 16u);\n"
+    "    }\n"
+    "    size_t mask = m->cap - 1u;\n"
+    "    size_t idx = _tas_strmap_hash(k) & mask;\n"
+    "    for (;;) {\n"
+    "        if (m->slots[idx].state == 0u) {\n"
+    "            m->slots[idx].key = k; m->slots[idx].val = v; m->slots[idx].state = 1u;\n"
+    "            m->len++;\n"
+    "            return;\n"
+    "        }\n"
+    "        if (strcmp(m->slots[idx].key, k) == 0) { m->slots[idx].val = v; return; }\n"
+    "        idx = (idx + 1u) & mask;\n"
+    "    }\n"
+    "}\n"
+    "static inline bool tas_strmap_has(const TasStrMap *m, const char *k) {\n"
+    "    if (!k) k = \"\";\n"
+    "    if (m->cap == 0) return false;\n"
+    "    size_t mask = m->cap - 1u;\n"
+    "    size_t idx = _tas_strmap_hash(k) & mask;\n"
+    "    for (;;) {\n"
+    "        if (m->slots[idx].state == 0u) return false;\n"
+    "        if (strcmp(m->slots[idx].key, k) == 0) return true;\n"
+    "        idx = (idx + 1u) & mask;\n"
+    "    }\n"
+    "}\n"
+    "static inline int64_t tas_strmap_get_or(const TasStrMap *m, const char *k, int64_t def) {\n"
+    "    if (!k) k = \"\";\n"
+    "    if (m->cap == 0) return def;\n"
+    "    size_t mask = m->cap - 1u;\n"
+    "    size_t idx = _tas_strmap_hash(k) & mask;\n"
+    "    for (;;) {\n"
+    "        if (m->slots[idx].state == 0u) return def;\n"
+    "        if (strcmp(m->slots[idx].key, k) == 0) return m->slots[idx].val;\n"
+    "        idx = (idx + 1u) & mask;\n"
+    "    }\n"
     "}\n";
 
 static const char *TAS_C_STD_CRC32C_PREAMBLE =
@@ -1883,25 +2220,6 @@ static const char *TAS_C_STD_SHA256_PREAMBLE =
     "    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,\n"
     "    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u\n"
     "};\n"
-    "typedef struct _TasStrSlab { struct _TasStrSlab *next; size_t used; char buf[4096]; } _TasStrSlab;\n"
-    "static _TasStrSlab *_tas_str_slabs = NULL;\n"
-    "static bool _tas_str_slabs_atexit = false;\n"
-    "static void _tas_str_slabs_free(void) {\n"
-    "    _TasStrSlab *s = _tas_str_slabs;\n"
-    "    while (s) { _TasStrSlab *nx = s->next; free(s); s = nx; }\n"
-    "    _tas_str_slabs = NULL;\n"
-    "}\n"
-    "static char *_tas_alloc_str(size_t n) {\n"
-    "    if (!_tas_str_slabs || _tas_str_slabs->used + n > sizeof(_tas_str_slabs->buf)) {\n"
-    "        _TasStrSlab *s = (_TasStrSlab *)malloc(sizeof(_TasStrSlab));\n"
-    "        if (!s) abort();\n"
-    "        s->next = _tas_str_slabs; s->used = 0; _tas_str_slabs = s;\n"
-    "        if (!_tas_str_slabs_atexit) { _tas_str_slabs_atexit = true; atexit(_tas_str_slabs_free); }\n"
-    "    }\n"
-    "    char *p = _tas_str_slabs->buf + _tas_str_slabs->used;\n"
-    "    _tas_str_slabs->used += n;\n"
-    "    return p;\n"
-    "}\n"
     "#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)\n"
     "static void _tas_sha256_blocks(uint32_t state[8], const uint8_t *data, size_t nblocks) {\n"
     "    if (nblocks == 0) return;\n"
@@ -3076,8 +3394,8 @@ static const char *TAS_C_STD_JSON_PREAMBLE =
  * Part 2: Direct TAS AST -> C11 Lowering (`tas_emit_ast_c_and_compile`)
  * ============================================================================ */
 
-#define MAX_CG_VARS   512
-#define MAX_CG_SCOPES 64
+#define MAX_CG_VARS   4096
+#define MAX_CG_SCOPES 128
 
 typedef struct CgVar {
     const char *name;
@@ -3104,6 +3422,8 @@ typedef struct CgCtx {
     int               scope_depth;
     CgScopeCleanup    cleanups[MAX_CG_SCOPES];
     size_t            cleanup_count;
+    int               loop_depths[MAX_CG_SCOPES];
+    size_t            loop_depth_count;
     int               tmp_id;
 } CgCtx;
 
@@ -3161,12 +3481,14 @@ typedef struct TasStdlibFlags {
     bool base64;
     bool sort;
     bool hashmap;
+    bool strmap;
     bool heap;
     bool json;
 } TasStdlibFlags;
 
 static void scan_type_stdlib(TasType t, TasStdlibFlags *f) {
     if (t.kind == TAS_TY_HASHMAP) f->hashmap = true;
+    else if (t.kind == TAS_TY_STRMAP) f->strmap = true;
     else if (t.kind == TAS_TY_BINARY_HEAP) f->heap = true;
     else if (t.kind == TAS_TY_JSON_DOC) f->json = true;
 }
@@ -3205,6 +3527,7 @@ static void scan_expr_stdlib(const TasExpr *e, TasStdlibFlags *f) {
             else if (is_std_mod_expr(r, "json")) f->json = true;
             else if (r && r->kind == TAS_EXPR_VAR) {
                 if (strcmp(r->u.var_name, "HashMap") == 0) f->hashmap = true;
+                else if (strcmp(r->u.var_name, "StrMap") == 0) f->strmap = true;
                 else if (strcmp(r->u.var_name, "BinaryHeap") == 0) f->heap = true;
             }
             scan_expr_stdlib(r, f);
@@ -3218,6 +3541,10 @@ static void scan_expr_stdlib(const TasExpr *e, TasStdlibFlags *f) {
         case TAS_EXPR_INDEX:
             scan_expr_stdlib(e->u.index.base, f);
             scan_expr_stdlib(e->u.index.index, f);
+            break;
+        case TAS_EXPR_STRUCT_LIT:
+            for (size_t i = 0; i < e->u.struct_lit.init_count; i++)
+                scan_expr_stdlib(e->u.struct_lit.inits[i].value, f);
             break;
         case TAS_EXPR_MATCH:
             scan_expr_stdlib(e->u.match_expr.scrutinee, f);
@@ -3251,7 +3578,12 @@ static void scan_stmt_stdlib(const TasStmt *s, TasStdlibFlags *f) {
         case TAS_STMT_ASSIGN:
             scan_expr_stdlib(s->u.assign_s.value, f);
             break;
+        case TAS_STMT_FIELD_ASSIGN:
+            scan_expr_stdlib(s->u.field_assign_s.target, f);
+            scan_expr_stdlib(s->u.field_assign_s.value, f);
+            break;
         case TAS_STMT_INDEX_ASSIGN:
+            scan_expr_stdlib(s->u.index_assign_s.base_expr, f);
             scan_expr_stdlib(s->u.index_assign_s.index, f);
             scan_expr_stdlib(s->u.index_assign_s.value, f);
             break;
@@ -3309,6 +3641,10 @@ static TasStdlibFlags prog_scan_stdlib(const TasProgram *prog) {
     memset(&f, 0, sizeof(f));
     if (!prog) return f;
     if (prog->uses_io) f.io = true;
+    for (size_t i = 0; i < prog->struct_count; i++) {
+        for (size_t fi = 0; fi < prog->structs[i].field_count; fi++)
+            scan_type_stdlib(prog->structs[i].fields[fi].type, &f);
+    }
     for (size_t i = 0; i < prog->enum_count; i++) {
         for (size_t vi = 0; vi < prog->enums[i].variant_count; vi++) {
             for (size_t fi = 0; fi < prog->enums[i].variants[vi].field_count; fi++)
@@ -3349,6 +3685,10 @@ static bool expr_mentions_var(const TasExpr *e, const char *name) {
             return expr_mentions_var(e->u.field.receiver, name);
         case TAS_EXPR_INDEX:
             return expr_mentions_var(e->u.index.base, name) || expr_mentions_var(e->u.index.index, name);
+        case TAS_EXPR_STRUCT_LIT:
+            for (size_t i = 0; i < e->u.struct_lit.init_count; i++)
+                if (expr_mentions_var(e->u.struct_lit.inits[i].value, name)) return true;
+            return false;
         case TAS_EXPR_MATCH:
             if (expr_mentions_var(e->u.match_expr.scrutinee, name)) return true;
             for (size_t i = 0; i < e->u.match_expr.arm_count; i++)
@@ -3390,10 +3730,17 @@ static bool stmt_mentions_var(const TasStmt *s, const char *name) {
         case TAS_STMT_ASSIGN:
             return (s->u.assign_s.name && strcmp(s->u.assign_s.name, name) == 0) ||
                    expr_mentions_var(s->u.assign_s.value, name);
+        case TAS_STMT_FIELD_ASSIGN:
+            return expr_mentions_var(s->u.field_assign_s.target, name) ||
+                   expr_mentions_var(s->u.field_assign_s.value, name);
         case TAS_STMT_INDEX_ASSIGN:
             return (s->u.index_assign_s.base_name && strcmp(s->u.index_assign_s.base_name, name) == 0) ||
+                   expr_mentions_var(s->u.index_assign_s.base_expr, name) ||
                    expr_mentions_var(s->u.index_assign_s.index, name) ||
                    expr_mentions_var(s->u.index_assign_s.value, name);
+        case TAS_STMT_BREAK:
+        case TAS_STMT_CONTINUE:
+            return false;
         case TAS_STMT_IF:
             return expr_mentions_var(s->u.if_s.cond, name) ||
                    block_mentions_var(&s->u.if_s.then_b, name) ||
@@ -3474,16 +3821,52 @@ static bool block_mentions_var(const TasBlock *b, const char *name) {
     return expr_mentions_var(b->tail_expr, name);
 }
 
+static const TasStruct *find_struct_local(const TasProgram *prog, const char *name) {
+    if (!prog || !name) return NULL;
+    for (size_t i = 0; i < prog->struct_count; i++) {
+        if (strcmp(prog->structs[i].name, name) == 0) return &prog->structs[i];
+    }
+    return NULL;
+}
+
 static bool is_owned_heap_kind(TasTypeKind k) {
-    return k == TAS_TY_VEC_I64 || k == TAS_TY_BYTES ||
-           k == TAS_TY_HASHMAP || k == TAS_TY_BINARY_HEAP || k == TAS_TY_JSON_DOC;
+    return k == TAS_TY_VEC_I64 || k == TAS_TY_VEC_STR || k == TAS_TY_BYTES ||
+           k == TAS_TY_HASHMAP || k == TAS_TY_STRMAP ||
+           k == TAS_TY_BINARY_HEAP || k == TAS_TY_JSON_DOC;
+}
+
+static bool struct_has_owned_fields_rec(const TasProgram *prog, const TasStruct *st, int depth) {
+    if (!st || depth > 32) return false;
+    for (size_t i = 0; i < st->field_count; i++) {
+        TasType ft = st->fields[i].type;
+        if (is_owned_heap_kind(ft.kind)) return true;
+        if (ft.kind == TAS_TY_STRUCT) {
+            const TasStruct *sub = find_struct_local(prog, ft.enum_name);
+            if (struct_has_owned_fields_rec(prog, sub, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
+static bool is_owned_heap_type(const TasProgram *prog, TasType t) {
+    if (is_owned_heap_kind(t.kind)) return true;
+    if (t.kind == TAS_TY_STRUCT) {
+        return struct_has_owned_fields_rec(prog, find_struct_local(prog, t.enum_name), 0);
+    }
+    return false;
+}
+
+static bool is_aggregate_c_type(TasType t) {
+    return is_owned_heap_kind(t.kind) || t.kind == TAS_TY_STRUCT;
 }
 
 static const char *owned_free_fn_name(TasTypeKind k) {
     switch (k) {
         case TAS_TY_VEC_I64:     return "tas_vec_i64_free";
+        case TAS_TY_VEC_STR:     return "tas_vec_str_free";
         case TAS_TY_BYTES:       return "tas_vec_u8_free";
         case TAS_TY_HASHMAP:     return "tas_hashmap_free";
+        case TAS_TY_STRMAP:      return "tas_strmap_free";
         case TAS_TY_BINARY_HEAP: return "tas_heap_free";
         case TAS_TY_JSON_DOC:    return "tas_json_free";
         default:                 return NULL;
@@ -3493,12 +3876,32 @@ static const char *owned_free_fn_name(TasTypeKind k) {
 static const char *owned_clone_fn_name(TasTypeKind k) {
     switch (k) {
         case TAS_TY_VEC_I64:     return "tas_vec_i64_clone";
+        case TAS_TY_VEC_STR:     return "tas_vec_str_clone";
         case TAS_TY_BYTES:       return "tas_vec_u8_clone";
         case TAS_TY_HASHMAP:     return "tas_hashmap_clone";
+        case TAS_TY_STRMAP:      return "tas_strmap_clone";
         case TAS_TY_BINARY_HEAP: return "tas_heap_clone";
         case TAS_TY_JSON_DOC:    return "tas_json_clone";
         default:                 return NULL;
     }
+}
+
+static void emit_owned_free_fn_name(StrBuf *sb, TasType t) {
+    if (t.kind == TAS_TY_STRUCT) {
+        sb_printf(sb, "tas_struct_free_%s", t.enum_name ? t.enum_name : "Anon");
+        return;
+    }
+    const char *fn = owned_free_fn_name(t.kind);
+    sb_puts(sb, fn ? fn : "(void)");
+}
+
+static void emit_owned_clone_fn_name(StrBuf *sb, TasType t) {
+    if (t.kind == TAS_TY_STRUCT) {
+        sb_printf(sb, "tas_struct_clone_%s", t.enum_name ? t.enum_name : "Anon");
+        return;
+    }
+    const char *fn = owned_clone_fn_name(t.kind);
+    sb_puts(sb, fn ? fn : "");
 }
 
 static bool is_deforested_enum(const TasProgram *prog, const char *ename) {
@@ -3560,17 +3963,27 @@ static void emit_ast_type(const TasProgram *prog, StrBuf *sb, TasType t, bool as
         case TAS_TY_VEC_I64:
             sb_puts(sb, as_mut_param ? "TasVecI64 *" : "TasVecI64");
             break;
+        case TAS_TY_VEC_STR:
+            sb_puts(sb, as_mut_param ? "TasVecStr *" : "TasVecStr");
+            break;
         case TAS_TY_BYTES:
             sb_puts(sb, as_mut_param ? "TasVecU8 *" : "TasVecU8");
             break;
         case TAS_TY_HASHMAP:
             sb_puts(sb, as_mut_param ? "TasHashMap *" : "TasHashMap");
             break;
+        case TAS_TY_STRMAP:
+            sb_puts(sb, as_mut_param ? "TasStrMap *" : "TasStrMap");
+            break;
         case TAS_TY_BINARY_HEAP:
             sb_puts(sb, as_mut_param ? "TasBinaryHeap *" : "TasBinaryHeap");
             break;
         case TAS_TY_JSON_DOC:
             sb_puts(sb, as_mut_param ? "TasJsonDoc *" : "TasJsonDoc");
+            break;
+        case TAS_TY_STRUCT:
+            sb_printf(sb, "TasStruct_%s%s", t.enum_name ? t.enum_name : "Anon",
+                      as_mut_param ? " *" : "");
             break;
         case TAS_TY_ENUM:
             if (is_deforested_enum(prog, t.enum_name)) {
@@ -3614,12 +4027,25 @@ static void cg_emit_scope_frees(CgCtx *ctx, int min_depth, const char *skip_var,
         if (v->scope_depth < min_depth) break;
         if (!v->owned_heap) continue;
         if (skip_var && strcmp(v->name, skip_var) == 0) continue;
-        const char *ffn = owned_free_fn_name(v->type.kind);
-        if (!ffn) continue;
+        if (!is_owned_heap_type(ctx->prog, v->type)) continue;
         sb_indent(ctx->sb, indent);
-        sb_printf(ctx->sb, "%s(&", ffn);
+        emit_owned_free_fn_name(ctx->sb, v->type);
+        sb_puts(ctx->sb, "(&");
         emit_var_ident(ctx->sb, v->name);
         sb_puts(ctx->sb, ");\n");
+    }
+}
+
+static void cg_emit_cleanups_above(CgCtx *ctx, int min_depth, int indent) {
+    for (size_t i = ctx->cleanup_count; i > 0; i--) {
+        CgScopeCleanup c = ctx->cleanups[i - 1];
+        if (c.scope_depth < min_depth) break;
+        sb_indent(ctx->sb, indent);
+        if (c.is_arena) {
+            sb_printf(ctx->sb, "tas_rt_arena_pop(&_arena_%d);\n", c.id);
+        } else {
+            sb_printf(ctx->sb, "_tas_clock = _prev_clk_%d;\n", c.id);
+        }
     }
 }
 
@@ -3647,29 +4073,45 @@ static void cg_emit_escape_clone_if_needed(CgCtx *ctx, const char *var_expr, Tas
 
 static void emit_ast_expr(CgCtx *ctx, const TasExpr *e);
 
+static void cg_emit_cloned_expr(CgCtx *ctx, const TasExpr *e, TasType ty) {
+    StrBuf *sb = ctx->sb;
+    emit_owned_clone_fn_name(sb, ty);
+    sb_putc(sb, '(');
+    if (e->kind == TAS_EXPR_VAR) {
+        CgVar *srcv = cg_lookup(ctx, e->u.var_name);
+        if (srcv && srcv->is_mut_param && is_owned_heap_kind(srcv->type.kind)) {
+            sb_putc(sb, '*');
+        }
+    }
+    emit_ast_expr(ctx, e);
+    sb_putc(sb, ')');
+}
+
 static void cg_emit_return_value_assign(CgCtx *ctx, const char *dst_var, const TasExpr *val,
                                         TasType ty, int min_move_depth, int indent) {
     StrBuf *sb = ctx->sb;
-    if (is_owned_heap_kind(ty.kind) && val && val->kind == TAS_EXPR_VAR) {
-        CgVar *srcv = cg_lookup(ctx, val->u.var_name);
-        if (srcv && srcv->owned_heap && !srcv->is_mut_param && srcv->scope_depth >= min_move_depth) {
-            /* Transfer ownership: move and zero out source so scope-free is a safe no-op */
-            sb_indent(sb, indent);
-            sb_printf(sb, "%s = ", dst_var);
-            emit_var_ident(sb, val->u.var_name);
-            sb_puts(sb, "; memset(&");
-            emit_var_ident(sb, val->u.var_name);
-            sb_puts(sb, ", 0, sizeof(");
-            emit_var_ident(sb, val->u.var_name);
-            sb_puts(sb, "));\n");
-            return;
+    if (is_owned_heap_type(ctx->prog, ty) && val &&
+        (val->kind == TAS_EXPR_VAR || val->kind == TAS_EXPR_FIELD)) {
+        if (val->kind == TAS_EXPR_VAR) {
+            CgVar *srcv = cg_lookup(ctx, val->u.var_name);
+            if (srcv && srcv->owned_heap && !srcv->is_mut_param && srcv->scope_depth >= min_move_depth) {
+                /* Transfer ownership: move and zero out source so scope-free is a safe no-op */
+                sb_indent(sb, indent);
+                sb_printf(sb, "%s = ", dst_var);
+                emit_var_ident(sb, val->u.var_name);
+                sb_puts(sb, "; memset(&");
+                emit_var_ident(sb, val->u.var_name);
+                sb_puts(sb, ", 0, sizeof(");
+                emit_var_ident(sb, val->u.var_name);
+                sb_puts(sb, "));\n");
+                return;
+            }
         }
-        /* Non-owned param or outer variable: deep-clone so caller/callee own independent buffers */
+        /* Non-owned param, field, or outer variable: deep-clone so caller/callee own independent buffers */
         sb_indent(sb, indent);
-        sb_printf(sb, "%s = %s(", dst_var, owned_clone_fn_name(ty.kind));
-        if (srcv && srcv->is_mut_param) sb_putc(sb, '*');
-        emit_var_ident(sb, val->u.var_name);
-        sb_puts(sb, ");\n");
+        sb_printf(sb, "%s = ", dst_var);
+        cg_emit_cloned_expr(ctx, val, ty);
+        sb_puts(sb, ";\n");
         return;
     }
     sb_indent(sb, indent);
@@ -3723,8 +4165,17 @@ static TasType infer_expr_type(CgCtx *ctx, const TasExpr *e) {
         case TAS_EXPR_UNOP:
             return (TasType){ e->u.unop.op == TAS_UNOP_NOT ? TAS_TY_BOOL : TAS_TY_I64, NULL };
         case TAS_EXPR_CALL: {
-            if (strcmp(e->u.call.callee, "println") == 0) return (TasType){ TAS_TY_VOID, NULL };
-            const TasFn *fn = find_fn_local(ctx->prog, e->u.call.callee);
+            const char *c = e->u.call.callee;
+            if (strcmp(c, "println") == 0) return (TasType){ TAS_TY_VOID, NULL };
+            if (strcmp(c, "ult") == 0 || strcmp(c, "ule") == 0 ||
+                strcmp(c, "ugt") == 0 || strcmp(c, "uge") == 0) {
+                return (TasType){ TAS_TY_BOOL, NULL };
+            }
+            if (strcmp(c, "ushr") == 0 || strcmp(c, "udiv") == 0 || strcmp(c, "umod") == 0 ||
+                strcmp(c, "umulh") == 0 || strcmp(c, "clz") == 0 || strcmp(c, "ctz") == 0) {
+                return (TasType){ TAS_TY_I64, NULL };
+            }
+            const TasFn *fn = find_fn_local(ctx->prog, c);
             if (fn && fn->ret_type.kind != TAS_TY_UNKNOWN) return fn->ret_type;
             return (TasType){ TAS_TY_I64, NULL };
         }
@@ -3733,6 +4184,10 @@ static TasType infer_expr_type(CgCtx *ctx, const TasExpr *e) {
             const char *meth = e->u.method_call.method;
             if (is_std_mod_expr(recv, "io")) {
                 if (strcmp(meth, "read_file") == 0) return (TasType){ TAS_TY_BYTES, NULL };
+                if (strcmp(meth, "read_file_str") == 0) return (TasType){ TAS_TY_STR, NULL };
+                if (strcmp(meth, "file_exists") == 0 || strcmp(meth, "write_bytes") == 0 ||
+                    strcmp(meth, "write_exec") == 0) return (TasType){ TAS_TY_BOOL, NULL };
+                if (strcmp(meth, "eprintln") == 0) return (TasType){ TAS_TY_VOID, NULL };
             } else if (is_std_mod_expr(recv, "hash")) {
                 return (TasType){ TAS_TY_I64, NULL };
             } else if (is_std_mod_expr(recv, "crypto")) {
@@ -3746,19 +4201,40 @@ static TasType infer_expr_type(CgCtx *ctx, const TasExpr *e) {
             }
             if (recv && recv->kind == TAS_EXPR_VAR) {
                 const char *rname = recv->u.var_name;
+                if (strcmp(rname, "str") == 0) {
+                    if (strcmp(meth, "eq") == 0 || strcmp(meth, "starts_with") == 0 ||
+                        strcmp(meth, "ends_with") == 0) return (TasType){ TAS_TY_BOOL, NULL };
+                    return (TasType){ TAS_TY_STR, NULL };
+                }
                 if (strcmp(rname, "Vec") == 0) return (TasType){ TAS_TY_VEC_I64, NULL };
+                if (strcmp(rname, "StrVec") == 0) return (TasType){ TAS_TY_VEC_STR, NULL };
                 if (strcmp(rname, "Bytes") == 0) return (TasType){ TAS_TY_BYTES, NULL };
                 if (strcmp(rname, "HashMap") == 0) return (TasType){ TAS_TY_HASHMAP, NULL };
+                if (strcmp(rname, "StrMap") == 0) return (TasType){ TAS_TY_STRMAP, NULL };
                 if (strcmp(rname, "BinaryHeap") == 0) return (TasType){ TAS_TY_BINARY_HEAP, NULL };
                 if (strcmp(rname, "Clock") == 0) return (TasType){ TAS_TY_I64, NULL };
-                if (strcmp(rname, "args") == 0) return (TasType){ TAS_TY_I64, NULL };
+                if (strcmp(rname, "args") == 0) {
+                    if (strcmp(meth, "str") == 0) return (TasType){ TAS_TY_STR, NULL };
+                    return (TasType){ TAS_TY_I64, NULL };
+                }
                 if (strcmp(rname, "task") == 0) return (TasType){ TAS_TY_VOID, NULL };
                 if (find_enum_local(ctx->prog, rname)) return (TasType){ TAS_TY_ENUM, rname };
             }
-            if (strcmp(meth, "len") == 0) return (TasType){ TAS_TY_I64, NULL };
-            if (strcmp(meth, "push") == 0 || strcmp(meth, "insert") == 0) return (TasType){ TAS_TY_VOID, NULL };
-            if (strcmp(meth, "contains") == 0 || strcmp(meth, "remove") == 0 ||
-                strcmp(meth, "is_valid") == 0) return (TasType){ TAS_TY_BOOL, NULL };
+            TasType rt = infer_expr_type(ctx, recv);
+            if (rt.kind == TAS_TY_VEC_STR && strcmp(meth, "pop") == 0) {
+                return (TasType){ TAS_TY_STR, NULL };
+            }
+            if (strcmp(meth, "len") == 0 || strcmp(meth, "byte_at") == 0) return (TasType){ TAS_TY_I64, NULL };
+            if (strcmp(meth, "push") == 0 || strcmp(meth, "clear") == 0 || strcmp(meth, "insert") == 0 ||
+                strcmp(meth, "push_u32_le") == 0 || strcmp(meth, "push_u64_le") == 0 ||
+                strcmp(meth, "push_bytes") == 0 || strcmp(meth, "push_str") == 0 ||
+                strcmp(meth, "set_u32_le") == 0 || strcmp(meth, "set_u64_le") == 0) {
+                return (TasType){ TAS_TY_VOID, NULL };
+            }
+            if (strcmp(meth, "contains") == 0 || strcmp(meth, "has") == 0 ||
+                strcmp(meth, "remove") == 0 || strcmp(meth, "is_valid") == 0) {
+                return (TasType){ TAS_TY_BOOL, NULL };
+            }
             return (TasType){ TAS_TY_I64, NULL };
         }
         case TAS_EXPR_FIELD: {
@@ -3766,10 +4242,21 @@ static TasType infer_expr_type(CgCtx *ctx, const TasExpr *e) {
                 const char *rname = e->u.field.receiver->u.var_name;
                 if (find_enum_local(ctx->prog, rname)) return (TasType){ TAS_TY_ENUM, rname };
             }
+            TasType rt = infer_expr_type(ctx, e->u.field.receiver);
+            if (rt.kind == TAS_TY_STRUCT) {
+                const TasStruct *st = find_struct_local(ctx->prog, rt.enum_name);
+                const TasStructField *f = tas_find_struct_field(st, e->u.field.field, NULL);
+                if (f) return f->type;
+            }
             return (TasType){ TAS_TY_I64, NULL };
         }
-        case TAS_EXPR_INDEX:
+        case TAS_EXPR_STRUCT_LIT:
+            return (TasType){ TAS_TY_STRUCT, e->u.struct_lit.struct_name };
+        case TAS_EXPR_INDEX: {
+            TasType bt = infer_expr_type(ctx, e->u.index.base);
+            if (bt.kind == TAS_TY_VEC_STR) return (TasType){ TAS_TY_STR, NULL };
             return (TasType){ TAS_TY_I64, NULL };
+        }
         case TAS_EXPR_MATCH:
             if (e->u.match_expr.arm_count > 0 && e->u.match_expr.arms[0].body.tail_expr) {
                 return infer_expr_type(ctx, e->u.match_expr.arms[0].body.tail_expr);
@@ -4000,7 +4487,8 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
             break;
         }
         case TAS_EXPR_CALL: {
-            if (strcmp(e->u.call.callee, "println") == 0) {
+            const char *c = e->u.call.callee;
+            if (strcmp(c, "println") == 0) {
                 if (e->u.call.arg_count == 0) {
                     sb_puts(sb, "putchar('\\n')");
                 } else {
@@ -4022,8 +4510,24 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                 }
                 break;
             }
-            const TasFn *callee_fn = find_fn_local(ctx->prog, e->u.call.callee);
-            sb_printf(sb, "tas_fn_%s(", e->u.call.callee);
+            if ((strcmp(c, "clz") == 0 || strcmp(c, "ctz") == 0) && e->u.call.arg_count == 1) {
+                sb_printf(sb, "tas_%s(", c);
+                emit_ast_expr(ctx, e->u.call.args[0].expr);
+                sb_putc(sb, ')');
+                break;
+            }
+            if ((strcmp(c, "ushr") == 0 || strcmp(c, "ult") == 0 || strcmp(c, "ule") == 0 ||
+                 strcmp(c, "ugt") == 0  || strcmp(c, "uge") == 0 || strcmp(c, "udiv") == 0 ||
+                 strcmp(c, "umod") == 0 || strcmp(c, "umulh") == 0) && e->u.call.arg_count == 2) {
+                sb_printf(sb, "tas_%s(", c);
+                emit_ast_expr(ctx, e->u.call.args[0].expr);
+                sb_puts(sb, ", ");
+                emit_ast_expr(ctx, e->u.call.args[1].expr);
+                sb_putc(sb, ')');
+                break;
+            }
+            const TasFn *callee_fn = find_fn_local(ctx->prog, c);
+            sb_printf(sb, "tas_fn_%s(", c);
             for (size_t i = 0; i < e->u.call.arg_count; i++) {
                 if (i > 0) sb_puts(sb, ", ");
                 bool param_is_mut = e->u.call.args[i].is_mut ||
@@ -4037,6 +4541,19 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                         sb_putc(sb, '&');
                         emit_var_ident(sb, ae->u.var_name);
                     }
+                } else if (param_is_mut && ae->kind == TAS_EXPR_FIELD) {
+                    sb_puts(sb, "&(");
+                    emit_ast_expr(ctx, ae);
+                    sb_putc(sb, ')');
+                } else if (!param_is_mut && ae->kind == TAS_EXPR_VAR) {
+                    CgVar *v = cg_lookup(ctx, ae->u.var_name);
+                    if (v && v->is_mut_param && is_owned_heap_kind(v->type.kind)) {
+                        sb_puts(sb, "(*");
+                        emit_var_ident(sb, ae->u.var_name);
+                        sb_putc(sb, ')');
+                    } else {
+                        emit_ast_expr(ctx, ae);
+                    }
                 } else {
                     emit_ast_expr(ctx, ae);
                 }
@@ -4047,11 +4564,69 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
         case TAS_EXPR_METHOD_CALL: {
             const TasExpr *recv = e->u.method_call.receiver;
             const char *meth = e->u.method_call.method;
-            if (is_std_mod_expr(recv, "io") && strcmp(meth, "read_file") == 0 && e->u.method_call.arg_count > 0) {
-                sb_puts(sb, "tas_io_read_file(");
-                emit_ast_expr(ctx, e->u.method_call.args[0].expr);
-                sb_putc(sb, ')');
-                break;
+            if (is_std_mod_expr(recv, "io")) {
+                if (strcmp(meth, "read_file") == 0 && e->u.method_call.arg_count > 0) {
+                    sb_puts(sb, "tas_io_read_file(");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                    sb_putc(sb, ')');
+                    break;
+                }
+                if (strcmp(meth, "read_file_str") == 0 && e->u.method_call.arg_count > 0) {
+                    sb_puts(sb, "tas_io_read_file_str(");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                    sb_putc(sb, ')');
+                    break;
+                }
+                if (strcmp(meth, "file_exists") == 0 && e->u.method_call.arg_count > 0) {
+                    sb_puts(sb, "tas_io_file_exists(");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                    sb_putc(sb, ')');
+                    break;
+                }
+                if ((strcmp(meth, "write_bytes") == 0 || strcmp(meth, "write_exec") == 0) &&
+                    e->u.method_call.arg_count >= 2) {
+                    const char *cfn = strcmp(meth, "write_exec") == 0 ? "tas_io_write_exec" : "tas_io_write_bytes";
+                    const TasExpr *arg_b = e->u.method_call.args[1].expr;
+                    if (arg_b->kind == TAS_EXPR_VAR || arg_b->kind == TAS_EXPR_FIELD) {
+                        bool is_mp = false;
+                        if (arg_b->kind == TAS_EXPR_VAR) {
+                            CgVar *v = cg_lookup(ctx, arg_b->u.var_name);
+                            if (v && v->is_mut_param) is_mp = true;
+                        }
+                        sb_printf(sb, "%s(", cfn);
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_puts(sb, ", ");
+                        if (is_mp) sb_putc(sb, '*');
+                        emit_ast_expr(ctx, arg_b);
+                        sb_putc(sb, ')');
+                    } else {
+                        int id = ctx->tmp_id++;
+                        sb_printf(sb, "({ TasVecU8 _tb_%d = ", id);
+                        emit_ast_expr(ctx, arg_b);
+                        sb_printf(sb, "; bool _tr_%d = %s(", id, cfn);
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_printf(sb, ", _tb_%d); tas_vec_u8_free(&_tb_%d); _tr_%d; })", id, id, id);
+                    }
+                    break;
+                }
+                if (strcmp(meth, "eprintln") == 0 && e->u.method_call.arg_count > 0) {
+                    const TasExpr *arg0 = e->u.method_call.args[0].expr;
+                    TasType at = infer_expr_type(ctx, arg0);
+                    if (at.kind == TAS_TY_STR) {
+                        sb_puts(sb, "fprintf(stderr, \"%s\\n\", ");
+                        emit_ast_expr(ctx, arg0);
+                        sb_putc(sb, ')');
+                    } else if (at.kind == TAS_TY_BOOL) {
+                        sb_puts(sb, "fprintf(stderr, \"%s\\n\", (");
+                        emit_ast_expr(ctx, arg0);
+                        sb_puts(sb, ") ? \"true\" : \"false\")");
+                    } else {
+                        sb_puts(sb, "fprintf(stderr, \"%\" PRId64 \"\\n\", (int64_t)(");
+                        emit_ast_expr(ctx, arg0);
+                        sb_puts(sb, "))");
+                    }
+                    break;
+                }
             }
             if (is_std_mod_expr(recv, "hash") && strcmp(meth, "crc32c") == 0 && e->u.method_call.arg_count > 0) {
                 emit_bytes_arg_call(ctx, "tas_crc32c", "int64_t", e->u.method_call.args[0].expr);
@@ -4098,13 +4673,59 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
             }
             if (recv && recv->kind == TAS_EXPR_VAR) {
                 const char *rname = recv->u.var_name;
+                if (strcmp(rname, "str") == 0) {
+                    if (strcmp(meth, "slice") == 0 && e->u.method_call.arg_count >= 3) {
+                        sb_puts(sb, "tas_str_slice(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                        emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_puts(sb, ", ");
+                        emit_ast_expr(ctx, e->u.method_call.args[2].expr); sb_putc(sb, ')');
+                    } else if (strcmp(meth, "eq") == 0 && e->u.method_call.arg_count >= 2) {
+                        sb_puts(sb, "tas_str_eq(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                        emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                    } else if (strcmp(meth, "concat") == 0 && e->u.method_call.arg_count >= 2) {
+                        sb_puts(sb, "tas_str_concat(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                        emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                    } else if (strcmp(meth, "from_bytes") == 0 && e->u.method_call.arg_count >= 1) {
+                        emit_bytes_arg_call(ctx, "tas_str_from_bytes", "const char *", e->u.method_call.args[0].expr);
+                    } else if (strcmp(meth, "from_i64") == 0 && e->u.method_call.arg_count >= 1) {
+                        sb_puts(sb, "tas_str_from_i64(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                    } else if (strcmp(meth, "starts_with") == 0 && e->u.method_call.arg_count >= 2) {
+                        sb_puts(sb, "tas_str_starts_with(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                        emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                    } else if (strcmp(meth, "ends_with") == 0 && e->u.method_call.arg_count >= 2) {
+                        sb_puts(sb, "tas_str_ends_with(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                        emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                    } else {
+                        sb_puts(sb, "\"\"");
+                    }
+                    break;
+                }
                 if (strcmp(rname, "Vec") == 0) {
                     if (strcmp(meth, "with_capacity") == 0 && e->u.method_call.arg_count > 0) {
                         sb_puts(sb, "tas_vec_i64_new((size_t)(");
                         emit_ast_expr(ctx, e->u.method_call.args[0].expr);
                         sb_puts(sb, "))");
+                    } else if (strcmp(meth, "zeroed") == 0 && e->u.method_call.arg_count > 0) {
+                        sb_puts(sb, "tas_vec_i64_with_val((size_t)(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_puts(sb, "), 0LL)");
                     } else {
                         sb_puts(sb, "tas_vec_i64_new(0)");
+                    }
+                    break;
+                }
+                if (strcmp(rname, "StrVec") == 0) {
+                    if (strcmp(meth, "with_capacity") == 0 && e->u.method_call.arg_count > 0) {
+                        sb_puts(sb, "tas_vec_str_new((size_t)(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_puts(sb, "))");
+                    } else {
+                        sb_puts(sb, "tas_vec_str_new(0)");
                     }
                     break;
                 }
@@ -4132,6 +4753,16 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                     }
                     break;
                 }
+                if (strcmp(rname, "StrMap") == 0) {
+                    if (strcmp(meth, "with_capacity") == 0 && e->u.method_call.arg_count > 0) {
+                        sb_puts(sb, "tas_strmap_with_capacity(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_putc(sb, ')');
+                    } else {
+                        sb_puts(sb, "tas_strmap_new()");
+                    }
+                    break;
+                }
                 if (strcmp(rname, "BinaryHeap") == 0) {
                     if (strcmp(meth, "with_capacity") == 0 && e->u.method_call.arg_count > 0) {
                         sb_puts(sb, "tas_heap_with_capacity(");
@@ -4147,6 +4778,10 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                         sb_puts(sb, "tas_args_count()");
                     } else if (strcmp(meth, "i64") == 0 && e->u.method_call.arg_count > 0) {
                         sb_puts(sb, "tas_args_i64(");
+                        emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                        sb_putc(sb, ')');
+                    } else if (strcmp(meth, "str") == 0 && e->u.method_call.arg_count > 0) {
+                        sb_puts(sb, "tas_args_str(");
                         emit_ast_expr(ctx, e->u.method_call.args[0].expr);
                         sb_putc(sb, ')');
                     } else {
@@ -4197,7 +4832,16 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                 if (v && v->is_mut_param) is_ptr = true;
             }
 
-            if (rt.kind == TAS_TY_HASHMAP) {
+            if (rt.kind == TAS_TY_STR) {
+                if (strcmp(meth, "len") == 0) {
+                    sb_puts(sb, "tas_str_len("); emit_ast_expr(ctx, recv); sb_putc(sb, ')');
+                } else if (strcmp(meth, "byte_at") == 0 && e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_str_byte_at("); emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else {
+                    sb_puts(sb, "0");
+                }
+            } else if (rt.kind == TAS_TY_HASHMAP) {
                 if (strcmp(meth, "insert") == 0 && e->u.method_call.arg_count >= 2) {
                     sb_puts(sb, "tas_hashmap_insert(");
                     if (!is_ptr) sb_putc(sb, '&');
@@ -4215,13 +4859,44 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                     emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
                     emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
                     emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
-                } else if (strcmp(meth, "contains") == 0 && e->u.method_call.arg_count >= 1) {
+                } else if ((strcmp(meth, "contains") == 0 || strcmp(meth, "has") == 0) &&
+                           e->u.method_call.arg_count >= 1) {
                     sb_puts(sb, "tas_hashmap_contains(");
                     if (!is_ptr) sb_putc(sb, '&');
                     emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
                     emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
                 } else if (strcmp(meth, "remove") == 0 && e->u.method_call.arg_count >= 1) {
                     sb_puts(sb, "tas_hashmap_remove(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "len") == 0) {
+                    sb_puts(sb, "(int64_t)(("); emit_ast_expr(ctx, recv);
+                    sb_puts(sb, is_ptr ? ")->len)" : ").len)");
+                } else {
+                    sb_puts(sb, "0");
+                }
+            } else if (rt.kind == TAS_TY_STRMAP) {
+                if (strcmp(meth, "insert") == 0 && e->u.method_call.arg_count >= 2) {
+                    sb_puts(sb, "tas_strmap_insert(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "get") == 0 && e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_strmap_get_or(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", 0LL)");
+                } else if (strcmp(meth, "get_or") == 0 && e->u.method_call.arg_count >= 2) {
+                    sb_puts(sb, "tas_strmap_get_or(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                } else if ((strcmp(meth, "has") == 0 || strcmp(meth, "contains") == 0) &&
+                           e->u.method_call.arg_count >= 1) {
+                    sb_puts(sb, "tas_strmap_has(");
                     if (!is_ptr) sb_putc(sb, '&');
                     emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
                     emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
@@ -4299,16 +4974,107 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                 } else {
                     sb_puts(sb, "0");
                 }
+            } else if (rt.kind == TAS_TY_VEC_STR) {
+                if (strcmp(meth, "push") == 0 && e->u.method_call.arg_count > 0) {
+                    sb_puts(sb, "tas_vec_str_push(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "pop") == 0) {
+                    sb_puts(sb, "tas_vec_str_pop(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_putc(sb, ')');
+                } else if (strcmp(meth, "clear") == 0) {
+                    sb_puts(sb, "tas_vec_str_clear(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_putc(sb, ')');
+                } else if (strcmp(meth, "len") == 0) {
+                    sb_puts(sb, "(int64_t)(("); emit_ast_expr(ctx, recv);
+                    sb_puts(sb, is_ptr ? ")->len)" : ").len)");
+                } else {
+                    sb_puts(sb, "0");
+                }
+            } else if (rt.kind == TAS_TY_BYTES) {
+                if (strcmp(meth, "len") == 0) {
+                    sb_puts(sb, "(int64_t)(("); emit_ast_expr(ctx, recv);
+                    sb_puts(sb, is_ptr ? ")->len)" : ").len)");
+                } else if (strcmp(meth, "push") == 0 && e->u.method_call.arg_count > 0) {
+                    sb_puts(sb, "tas_vec_u8_push(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "push_u32_le") == 0 && e->u.method_call.arg_count > 0) {
+                    sb_puts(sb, "tas_vec_u8_push_u32_le(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "push_u64_le") == 0 && e->u.method_call.arg_count > 0) {
+                    sb_puts(sb, "tas_vec_u8_push_u64_le(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "push_bytes") == 0 && e->u.method_call.arg_count > 0) {
+                    const TasExpr *ob = e->u.method_call.args[0].expr;
+                    if (ob->kind == TAS_EXPR_VAR || ob->kind == TAS_EXPR_FIELD) {
+                        bool ob_mp = false;
+                        if (ob->kind == TAS_EXPR_VAR) {
+                            CgVar *ov = cg_lookup(ctx, ob->u.var_name);
+                            if (ov && ov->is_mut_param) ob_mp = true;
+                        }
+                        sb_puts(sb, "tas_vec_u8_push_bytes(");
+                        if (!is_ptr) sb_putc(sb, '&');
+                        emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                        if (ob_mp) sb_putc(sb, '*');
+                        emit_ast_expr(ctx, ob); sb_putc(sb, ')');
+                    } else {
+                        int id = ctx->tmp_id++;
+                        sb_printf(sb, "({ TasVecU8 _pb_%d = ", id);
+                        emit_ast_expr(ctx, ob);
+                        sb_puts(sb, "; tas_vec_u8_push_bytes(");
+                        if (!is_ptr) sb_putc(sb, '&');
+                        emit_ast_expr(ctx, recv);
+                        sb_printf(sb, ", _pb_%d); tas_vec_u8_free(&_pb_%d); })", id, id);
+                    }
+                } else if (strcmp(meth, "push_str") == 0 && e->u.method_call.arg_count > 0) {
+                    sb_puts(sb, "tas_vec_u8_push_str(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "set_u32_le") == 0 && e->u.method_call.arg_count >= 2) {
+                    sb_puts(sb, "tas_vec_u8_set_u32_le(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                } else if (strcmp(meth, "set_u64_le") == 0 && e->u.method_call.arg_count >= 2) {
+                    sb_puts(sb, "tas_vec_u8_set_u64_le(");
+                    if (!is_ptr) sb_putc(sb, '&');
+                    emit_ast_expr(ctx, recv); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[0].expr); sb_puts(sb, ", ");
+                    emit_ast_expr(ctx, e->u.method_call.args[1].expr); sb_putc(sb, ')');
+                } else {
+                    sb_puts(sb, "0");
+                }
             } else if (strcmp(meth, "len") == 0) {
                 sb_puts(sb, "(int64_t)((");
                 emit_ast_expr(ctx, recv);
                 sb_puts(sb, is_ptr ? ")->len)" : ").len)");
             } else if (strcmp(meth, "push") == 0 && e->u.method_call.arg_count > 0) {
-                sb_puts(sb, rt.kind == TAS_TY_BYTES ? "tas_vec_u8_push(" : "tas_vec_i64_push(");
+                sb_puts(sb, "tas_vec_i64_push(");
                 if (!is_ptr) sb_putc(sb, '&');
                 emit_ast_expr(ctx, recv);
                 sb_puts(sb, ", ");
                 emit_ast_expr(ctx, e->u.method_call.args[0].expr);
+                sb_putc(sb, ')');
+            } else if (strcmp(meth, "pop") == 0) {
+                sb_puts(sb, "tas_vec_i64_pop(");
+                if (!is_ptr) sb_putc(sb, '&');
+                emit_ast_expr(ctx, recv);
+                sb_putc(sb, ')');
+            } else if (strcmp(meth, "clear") == 0) {
+                sb_puts(sb, "tas_vec_i64_clear(");
+                if (!is_ptr) sb_putc(sb, '&');
+                emit_ast_expr(ctx, recv);
                 sb_putc(sb, ')');
             } else {
                 sb_puts(sb, "0");
@@ -4329,8 +5095,34 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
                     break;
                 }
             }
+            sb_putc(sb, '(');
             emit_ast_expr(ctx, recv);
-            sb_printf(sb, ".%s", e->u.field.field);
+            sb_puts(sb, ").");
+            emit_var_ident(sb, e->u.field.field);
+            break;
+        }
+        case TAS_EXPR_STRUCT_LIT: {
+            const char *sname = e->u.struct_lit.struct_name;
+            const TasStruct *st = find_struct_local(ctx->prog, sname);
+            int id = ctx->tmp_id++;
+            sb_printf(sb, "({ TasStruct_%s _sl_%d = tas_struct_default_%s(); ", sname, id, sname);
+            for (size_t i = 0; i < e->u.struct_lit.init_count; i++) {
+                const char *fn = e->u.struct_lit.inits[i].name;
+                const TasExpr *fv = e->u.struct_lit.inits[i].value;
+                const TasStructField *sf = tas_find_struct_field(st, fn, NULL);
+                TasType fty = sf ? sf->type : infer_expr_type(ctx, fv);
+                sb_printf(sb, "_sl_%d.", id);
+                emit_var_ident(sb, fn);
+                sb_puts(sb, " = ");
+                if (is_owned_heap_type(ctx->prog, fty) &&
+                    (fv->kind == TAS_EXPR_VAR || fv->kind == TAS_EXPR_FIELD)) {
+                    cg_emit_cloned_expr(ctx, fv, fty);
+                } else {
+                    emit_ast_expr(ctx, fv);
+                }
+                sb_puts(sb, "; ");
+            }
+            sb_printf(sb, "_sl_%d; })", id);
             break;
         }
         case TAS_EXPR_INDEX: {
@@ -4407,7 +5199,7 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
             if (bt.kind != TAS_TY_VOID) {
                 sb_puts(sb, "    ");
                 emit_ast_type(ctx->prog, sb, bt, false);
-                sb_printf(sb, " %s = 0;\n", res_name);
+                sb_printf(sb, " %s = %s;\n", res_name, is_aggregate_c_type(bt) ? "{0}" : "0");
             }
             emit_ast_block_stmts(ctx, &e->u.block, 2, false, bt.kind != TAS_TY_VOID ? res_name : NULL);
             if (bt.kind != TAS_TY_VOID) sb_printf(sb, "    %s;\n", res_name);
@@ -4424,8 +5216,9 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
             sb_puts(sb, "({\n");
             sb_printf(sb, "    int64_t _rt0_%d = _tas_clock;\n", id);
             if (rt.kind != TAS_TY_VOID) {
+                const char *z = is_aggregate_c_type(rt) ? "{0}" : "0";
                 sb_puts(sb, "    "); emit_ast_type(ctx->prog, sb, rt, false);
-                sb_printf(sb, " %s = 0, %s = 0, %s = 0;\n", lv, rv, res);
+                sb_printf(sb, " %s = %s, %s = %s, %s = %s;\n", lv, z, rv, z, res, z);
             }
             sb_printf(sb, "    _tas_clock = _rt0_%d;\n", id);
             emit_ast_block_stmts(ctx, &e->u.race.left, 2, false, rt.kind != TAS_TY_VOID ? lv : NULL);
@@ -4452,7 +5245,8 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
 
             sb_puts(sb, "({\n");
             if (mt.kind != TAS_TY_VOID) {
-                sb_puts(sb, "    "); emit_ast_type(ctx->prog, sb, mt, false); sb_printf(sb, " %s = 0;\n", res);
+                sb_puts(sb, "    "); emit_ast_type(ctx->prog, sb, mt, false);
+                sb_printf(sb, " %s = %s;\n", res, is_aggregate_c_type(mt) ? "{0}" : "0");
             }
             if (en && is_deforested_enum(ctx->prog, en->name)) {
                 sb_printf(sb, "    int64_t %s = ", scr);
@@ -4530,7 +5324,9 @@ static void emit_ast_block_stmts(CgCtx *ctx, const TasBlock *b, int indent,
            base64 encode -> decode without altering semantics). */
         if (i + 1 < b->count &&
             b->stmts[i]->kind != TAS_STMT_RETURN &&
-            b->stmts[i]->kind != TAS_STMT_BECOME) {
+            b->stmts[i]->kind != TAS_STMT_BECOME &&
+            b->stmts[i]->kind != TAS_STMT_BREAK &&
+            b->stmts[i]->kind != TAS_STMT_CONTINUE) {
             for (size_t vi = ctx->var_count; vi > start_var_idx; vi--) {
                 CgVar *v = &ctx->vars[vi - 1];
                 if (v->scope_depth != my_depth || !v->owned_heap) continue;
@@ -4538,15 +5334,13 @@ static void emit_ast_block_stmts(CgCtx *ctx, const TasBlock *b, int indent,
                 for (size_t k = i + 1; !used_later && k < b->count; k++) {
                     if (stmt_mentions_var(b->stmts[k], v->name)) used_later = true;
                 }
-                if (!used_later) {
-                    const char *ffn = owned_free_fn_name(v->type.kind);
-                    if (ffn) {
-                        sb_indent(ctx->sb, indent);
-                        sb_printf(ctx->sb, "%s(&", ffn);
-                        emit_var_ident(ctx->sb, v->name);
-                        sb_puts(ctx->sb, ");\n");
-                        v->owned_heap = false; /* already freed; skip redundant scope-exit free */
-                    }
+                if (!used_later && is_owned_heap_type(ctx->prog, v->type)) {
+                    sb_indent(ctx->sb, indent);
+                    emit_owned_free_fn_name(ctx->sb, v->type);
+                    sb_puts(ctx->sb, "(&");
+                    emit_var_ident(ctx->sb, v->name);
+                    sb_puts(ctx->sb, ");\n");
+                    v->owned_heap = false; /* already freed; skip redundant scope-exit free */
                 }
             }
         }
@@ -4624,8 +5418,9 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
                 ty = infer_expr_type(ctx, s->u.let_s.init);
             }
             if (ty.kind == TAS_TY_UNKNOWN) ty.kind = TAS_TY_I64;
-            bool owned = is_owned_heap_kind(ty.kind);
-            bool need_clone = owned && s->u.let_s.init && s->u.let_s.init->kind == TAS_EXPR_VAR;
+            bool owned = is_owned_heap_type(ctx->prog, ty);
+            bool need_clone = owned && s->u.let_s.init &&
+                              (s->u.let_s.init->kind == TAS_EXPR_VAR || s->u.let_s.init->kind == TAS_EXPR_FIELD);
 
             sb_indent(sb, indent);
             emit_ast_type(ctx->prog, sb, ty, false);
@@ -4634,12 +5429,7 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
             if (s->u.let_s.init) {
                 sb_puts(sb, " = ");
                 if (need_clone) {
-                    CgVar *srcv = cg_lookup(ctx, s->u.let_s.init->u.var_name);
-                    bool src_ptr = (srcv && srcv->is_mut_param);
-                    sb_printf(sb, "%s(", owned_clone_fn_name(ty.kind));
-                    if (src_ptr) sb_putc(sb, '*');
-                    emit_var_ident(sb, s->u.let_s.init->u.var_name);
-                    sb_putc(sb, ')');
+                    cg_emit_cloned_expr(ctx, s->u.let_s.init, ty);
                 } else {
                     emit_ast_expr(ctx, s->u.let_s.init);
                 }
@@ -4652,7 +5442,7 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
             CgVar *v = cg_lookup(ctx, s->u.assign_s.name);
             bool deref = (v && v->is_mut_param && !is_owned_heap_kind(v->type.kind));
             if (s->u.assign_s.op == TAS_ASSIGN_EQ) {
-                if (v && is_owned_heap_kind(v->type.kind)) {
+                if (v && is_owned_heap_type(ctx->prog, v->type)) {
                     /* Evaluate/clone RHS into a temporary BEFORE freeing LHS (safe for self-assign v = v!) */
                     int id = ctx->tmp_id++;
                     sb_indent(sb, indent);
@@ -4660,20 +5450,17 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
                     sb_indent(sb, indent + 1);
                     emit_ast_type(ctx->prog, sb, v->type, false);
                     sb_printf(sb, " _asgn_%d = ", id);
-                    if (s->u.assign_s.value && s->u.assign_s.value->kind == TAS_EXPR_VAR) {
-                        CgVar *srcv = cg_lookup(ctx, s->u.assign_s.value->u.var_name);
-                        bool sp = (srcv && srcv->is_mut_param);
-                        sb_printf(sb, "%s(", owned_clone_fn_name(v->type.kind));
-                        if (sp) sb_putc(sb, '*');
-                        emit_var_ident(sb, s->u.assign_s.value->u.var_name);
-                        sb_putc(sb, ')');
+                    if (s->u.assign_s.value &&
+                        (s->u.assign_s.value->kind == TAS_EXPR_VAR || s->u.assign_s.value->kind == TAS_EXPR_FIELD)) {
+                        cg_emit_cloned_expr(ctx, s->u.assign_s.value, v->type);
                     } else {
                         emit_ast_expr(ctx, s->u.assign_s.value);
                     }
                     sb_puts(sb, ";\n");
                     if (v->owned_heap || v->is_mut_param) {
                         sb_indent(sb, indent + 1);
-                        sb_printf(sb, "%s(", owned_free_fn_name(v->type.kind));
+                        emit_owned_free_fn_name(sb, v->type);
+                        sb_putc(sb, '(');
                         if (!v->is_mut_param) sb_putc(sb, '&');
                         emit_var_ident(sb, s->u.assign_s.name);
                         sb_puts(sb, ");\n");
@@ -4713,19 +5500,109 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
             }
             break;
         }
-        case TAS_STMT_INDEX_ASSIGN: {
-            CgVar *v = cg_lookup(ctx, s->u.index_assign_s.base_name);
-            bool is_ptr = (v && v->is_mut_param);
-            bool is_bytes = (v && v->type.kind == TAS_TY_BYTES);
-            sb_indent(sb, indent);
-            emit_var_ident(sb, s->u.index_assign_s.base_name);
-            sb_puts(sb, is_ptr ? "->data[" : ".data[");
-            emit_ast_expr(ctx, s->u.index_assign_s.index);
-            sb_puts(sb, is_bytes ? "] = (uint8_t)(" : "] = (int64_t)(");
-            emit_ast_expr(ctx, s->u.index_assign_s.value);
-            sb_puts(sb, ");\n");
+        case TAS_STMT_FIELD_ASSIGN: {
+            TasType ft = infer_expr_type(ctx, s->u.field_assign_s.target);
+            if (s->u.field_assign_s.op == TAS_ASSIGN_EQ) {
+                if (is_owned_heap_type(ctx->prog, ft)) {
+                    int id = ctx->tmp_id++;
+                    sb_indent(sb, indent);
+                    sb_puts(sb, "{\n");
+                    sb_indent(sb, indent + 1);
+                    emit_ast_type(ctx->prog, sb, ft, false);
+                    sb_printf(sb, " _fasgn_%d = ", id);
+                    if (s->u.field_assign_s.value &&
+                        (s->u.field_assign_s.value->kind == TAS_EXPR_VAR ||
+                         s->u.field_assign_s.value->kind == TAS_EXPR_FIELD)) {
+                        cg_emit_cloned_expr(ctx, s->u.field_assign_s.value, ft);
+                    } else {
+                        emit_ast_expr(ctx, s->u.field_assign_s.value);
+                    }
+                    sb_puts(sb, ";\n");
+                    sb_indent(sb, indent + 1);
+                    emit_owned_free_fn_name(sb, ft);
+                    sb_puts(sb, "(&(");
+                    emit_ast_expr(ctx, s->u.field_assign_s.target);
+                    sb_puts(sb, "));\n");
+                    sb_indent(sb, indent + 1);
+                    emit_ast_expr(ctx, s->u.field_assign_s.target);
+                    sb_printf(sb, " = _fasgn_%d;\n", id);
+                    sb_indent(sb, indent);
+                    sb_puts(sb, "}\n");
+                } else {
+                    sb_indent(sb, indent);
+                    emit_ast_expr(ctx, s->u.field_assign_s.target);
+                    sb_puts(sb, " = ");
+                    emit_ast_expr(ctx, s->u.field_assign_s.value);
+                    sb_puts(sb, ";\n");
+                }
+            } else {
+                const char *sym = (s->u.field_assign_s.op == TAS_ASSIGN_ADD) ? "+" :
+                                  (s->u.field_assign_s.op == TAS_ASSIGN_SUB ? "-" : "*");
+                sb_indent(sb, indent);
+                emit_ast_expr(ctx, s->u.field_assign_s.target);
+                sb_puts(sb, " = (int64_t)((uint64_t)(");
+                emit_ast_expr(ctx, s->u.field_assign_s.target);
+                sb_printf(sb, ") %s (uint64_t)(", sym);
+                emit_ast_expr(ctx, s->u.field_assign_s.value);
+                sb_puts(sb, "));\n");
+            }
             break;
         }
+        case TAS_STMT_INDEX_ASSIGN: {
+            bool is_ptr = false;
+            TasType bt = { TAS_TY_VEC_I64, NULL };
+            if (s->u.index_assign_s.base_expr) {
+                bt = infer_expr_type(ctx, s->u.index_assign_s.base_expr);
+                if (s->u.index_assign_s.base_expr->kind == TAS_EXPR_VAR) {
+                    CgVar *v = cg_lookup(ctx, s->u.index_assign_s.base_expr->u.var_name);
+                    if (v && v->is_mut_param) is_ptr = true;
+                }
+            } else if (s->u.index_assign_s.base_name) {
+                CgVar *v = cg_lookup(ctx, s->u.index_assign_s.base_name);
+                if (v) { bt = v->type; is_ptr = v->is_mut_param; }
+            }
+            sb_indent(sb, indent);
+            sb_putc(sb, '(');
+            if (s->u.index_assign_s.base_expr) {
+                emit_ast_expr(ctx, s->u.index_assign_s.base_expr);
+            } else {
+                emit_var_ident(sb, s->u.index_assign_s.base_name);
+            }
+            sb_puts(sb, is_ptr ? ")->data[" : ").data[");
+            emit_ast_expr(ctx, s->u.index_assign_s.index);
+            if (bt.kind == TAS_TY_BYTES) {
+                sb_puts(sb, "] = (uint8_t)(");
+                emit_ast_expr(ctx, s->u.index_assign_s.value);
+                sb_puts(sb, ");\n");
+            } else if (bt.kind == TAS_TY_VEC_STR) {
+                sb_puts(sb, "] = (");
+                emit_ast_expr(ctx, s->u.index_assign_s.value);
+                sb_puts(sb, ");\n");
+            } else {
+                sb_puts(sb, "] = (int64_t)(");
+                emit_ast_expr(ctx, s->u.index_assign_s.value);
+                sb_puts(sb, ");\n");
+            }
+            break;
+        }
+        case TAS_STMT_BREAK:
+            if (ctx->loop_depth_count > 0) {
+                int ld = ctx->loop_depths[ctx->loop_depth_count - 1];
+                cg_emit_scope_frees(ctx, ld, NULL, indent);
+                cg_emit_cleanups_above(ctx, ld, indent);
+            }
+            sb_indent(sb, indent);
+            sb_puts(sb, "break;\n");
+            break;
+        case TAS_STMT_CONTINUE:
+            if (ctx->loop_depth_count > 0) {
+                int ld = ctx->loop_depths[ctx->loop_depth_count - 1];
+                cg_emit_scope_frees(ctx, ld, NULL, indent);
+                cg_emit_cleanups_above(ctx, ld, indent);
+            }
+            sb_indent(sb, indent);
+            sb_puts(sb, "continue;\n");
+            break;
         case TAS_STMT_IF:
             sb_indent(sb, indent);
             sb_puts(sb, "if (");
@@ -4745,7 +5622,11 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
             sb_puts(sb, "while (");
             emit_ast_expr(ctx, s->u.while_s.cond);
             sb_puts(sb, ") {\n");
+            if (ctx->loop_depth_count < MAX_CG_SCOPES) {
+                ctx->loop_depths[ctx->loop_depth_count++] = ctx->scope_depth + 1;
+            }
             emit_ast_block_stmts(ctx, &s->u.while_s.body, indent + 1, false, NULL);
+            if (ctx->loop_depth_count > 0) ctx->loop_depth_count--;
             sb_indent(sb, indent);
             sb_puts(sb, "}\n");
             break;
@@ -4834,33 +5715,46 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
             sb_printf(sb, "int64_t _fend_%d = ", id);
             emit_ast_expr(ctx, s->u.for_s.end);
             sb_puts(sb, ";\n");
-            sb_indent(sb, indent + 1);
-            sb_puts(sb, "for (int64_t ");
-            emit_var_ident(sb, s->u.for_s.var_name);
-            sb_puts(sb, " = ");
-            emit_ast_expr(ctx, s->u.for_s.start);
-            sb_puts(sb, "; ");
-            emit_var_ident(sb, s->u.for_s.var_name);
-            sb_printf(sb, " %s _fend_%d; ", s->u.for_s.inclusive ? "<=" : "<", id);
-            emit_var_ident(sb, s->u.for_s.var_name);
             if (!s->u.for_s.inclusive) {
-                /* Non-inclusive `i < _fend`: `i` is strictly < INT64_MAX, so `i++` never overflows
-                   and enables full GCC auto-vectorization of counted loops! */
+                sb_indent(sb, indent + 1);
+                sb_puts(sb, "for (int64_t ");
+                emit_var_ident(sb, s->u.for_s.var_name);
+                sb_puts(sb, " = ");
+                emit_ast_expr(ctx, s->u.for_s.start);
+                sb_puts(sb, "; ");
+                emit_var_ident(sb, s->u.for_s.var_name);
+                sb_printf(sb, " < _fend_%d; ", id);
+                emit_var_ident(sb, s->u.for_s.var_name);
                 sb_puts(sb, "++) {\n");
             } else {
-                sb_puts(sb, " = (int64_t)((uint64_t)");
+                sb_indent(sb, indent + 1);
+                sb_printf(sb, "int64_t _fst_%d = ", id);
+                emit_ast_expr(ctx, s->u.for_s.start);
+                sb_puts(sb, ";\n");
+                sb_indent(sb, indent + 1);
+                sb_printf(sb, "bool _fgo_%d = (_fst_%d <= _fend_%d);\n", id, id, id);
+                sb_indent(sb, indent + 1);
+                sb_puts(sb, "for (int64_t ");
                 emit_var_ident(sb, s->u.for_s.var_name);
-                sb_puts(sb, " + 1ULL)) {\n");
+                sb_printf(sb, " = _fst_%d; _fgo_%d; _fgo_%d = (", id, id, id);
+                emit_var_ident(sb, s->u.for_s.var_name);
+                sb_printf(sb, " < _fend_%d), ", id);
+                emit_var_ident(sb, s->u.for_s.var_name);
+                sb_printf(sb, " = _fgo_%d ? (int64_t)((uint64_t)", id);
+                emit_var_ident(sb, s->u.for_s.var_name);
+                sb_puts(sb, " + 1ULL) : ");
+                emit_var_ident(sb, s->u.for_s.var_name);
+                sb_puts(sb, ") {\n");
             }
             ctx->scope_depth++;
             cg_push_var(ctx, s->u.for_s.var_name, (TasType){ TAS_TY_I64, NULL }, false, false);
+            if (ctx->loop_depth_count < MAX_CG_SCOPES) {
+                ctx->loop_depths[ctx->loop_depth_count++] = ctx->scope_depth + 1;
+            }
             emit_ast_block_stmts(ctx, &s->u.for_s.body, indent + 2, false, NULL);
+            if (ctx->loop_depth_count > 0) ctx->loop_depth_count--;
             cg_pop_scope(ctx, ctx->scope_depth);
             ctx->scope_depth--;
-            if (s->u.for_s.inclusive) {
-                sb_indent(sb, indent + 2);
-                sb_puts(sb, "if ("); emit_var_ident(sb, s->u.for_s.var_name); sb_puts(sb, " == INT64_MAX) break;\n");
-            }
             sb_indent(sb, indent + 1);
             sb_puts(sb, "}\n");
             sb_indent(sb, indent);
@@ -5337,6 +6231,73 @@ static void emit_ast_stmt(CgCtx *ctx, const TasStmt *s, int indent) {
     }
 }
 
+static void emit_struct_def_topo(const TasProgram *prog, size_t idx, uint8_t *state, StrBuf *sb) {
+    if (idx >= prog->struct_count || state[idx] != 0) return;
+    state[idx] = 1; /* visiting */
+    const TasStruct *st = &prog->structs[idx];
+    for (size_t fi = 0; fi < st->field_count; fi++) {
+        if (st->fields[fi].type.kind == TAS_TY_STRUCT && st->fields[fi].type.enum_name) {
+            for (size_t j = 0; j < prog->struct_count; j++) {
+                if (strcmp(prog->structs[j].name, st->fields[fi].type.enum_name) == 0) {
+                    emit_struct_def_topo(prog, j, state, sb);
+                    break;
+                }
+            }
+        }
+    }
+    state[idx] = 2; /* emitted */
+
+    sb_printf(sb, "typedef struct TasStruct_%s {\n", st->name);
+    if (st->field_count == 0) {
+        sb_puts(sb, "    int _dummy;\n");
+    } else {
+        for (size_t fi = 0; fi < st->field_count; fi++) {
+            sb_puts(sb, "    ");
+            emit_ast_type(prog, sb, st->fields[fi].type, false);
+            sb_putc(sb, ' ');
+            emit_var_ident(sb, st->fields[fi].name);
+            sb_puts(sb, ";\n");
+        }
+    }
+    sb_printf(sb, "} TasStruct_%s;\n", st->name);
+
+    sb_printf(sb, "static inline TasStruct_%s tas_struct_default_%s(void) {\n"
+                  "    TasStruct_%s s = {0};\n", st->name, st->name, st->name);
+    for (size_t fi = 0; fi < st->field_count; fi++) {
+        TasType ft = st->fields[fi].type;
+        if (ft.kind == TAS_TY_STR) {
+            sb_puts(sb, "    s."); emit_var_ident(sb, st->fields[fi].name); sb_puts(sb, " = \"\";\n");
+        } else if (ft.kind == TAS_TY_STRUCT) {
+            sb_puts(sb, "    s."); emit_var_ident(sb, st->fields[fi].name);
+            sb_printf(sb, " = tas_struct_default_%s();\n", ft.enum_name);
+        }
+    }
+    sb_puts(sb, "    return s;\n}\n");
+
+    sb_printf(sb, "static inline TasStruct_%s tas_struct_clone_%s(TasStruct_%s src) {\n"
+                  "    TasStruct_%s dst = src;\n", st->name, st->name, st->name, st->name);
+    for (size_t fi = 0; fi < st->field_count; fi++) {
+        TasType ft = st->fields[fi].type;
+        if (is_owned_heap_type(prog, ft)) {
+            sb_puts(sb, "    dst."); emit_var_ident(sb, st->fields[fi].name); sb_puts(sb, " = ");
+            emit_owned_clone_fn_name(sb, ft); sb_puts(sb, "(src.");
+            emit_var_ident(sb, st->fields[fi].name); sb_puts(sb, ");\n");
+        }
+    }
+    sb_puts(sb, "    return dst;\n}\n");
+
+    sb_printf(sb, "static inline void tas_struct_free_%s(TasStruct_%s *s) {\n"
+                  "    if (!s) return;\n", st->name, st->name);
+    for (size_t fi = 0; fi < st->field_count; fi++) {
+        TasType ft = st->fields[fi].type;
+        if (is_owned_heap_type(prog, ft)) {
+            sb_puts(sb, "    "); emit_owned_free_fn_name(sb, ft); sb_puts(sb, "(&s->");
+            emit_var_ident(sb, st->fields[fi].name); sb_puts(sb, ");\n");
+        }
+    }
+    sb_puts(sb, "    memset(s, 0, sizeof(*s));\n}\n\n");
+}
+
 bool tas_emit_ast_c_source(const TasProgram *prog, char **out_src, size_t *out_len) {
     if (!prog || !out_src) {
         tas_backend_set_error("tas_emit_ast_c_source: invalid arguments");
@@ -5357,6 +6318,7 @@ bool tas_emit_ast_c_source(const TasProgram *prog, char **out_src, size_t *out_l
         sb_puts(&sb, TAS_C_PAR_PREAMBLE);
     }
     if (std_f.io)      sb_puts(&sb, TAS_C_STD_IO_PREAMBLE);
+    if (std_f.strmap)  sb_puts(&sb, TAS_C_STD_STRMAP_PREAMBLE);
     if (std_f.crc32c)  sb_puts(&sb, TAS_C_STD_CRC32C_PREAMBLE);
     if (std_f.sha256)  sb_puts(&sb, TAS_C_STD_SHA256_PREAMBLE);
     if (std_f.base64)  sb_puts(&sb, TAS_C_STD_BASE64_PREAMBLE);
@@ -5382,6 +6344,14 @@ bool tas_emit_ast_c_source(const TasProgram *prog, char **out_src, size_t *out_l
         sb_puts(&sb, " };\n");
     }
     if (prog->enum_count > 0) sb_putc(&sb, '\n');
+
+    if (prog->struct_count > 0) {
+        uint8_t *st_state = (uint8_t *)calloc(prog->struct_count, 1);
+        for (size_t i = 0; i < prog->struct_count; i++) {
+            emit_struct_def_topo(prog, i, st_state, &sb);
+        }
+        free(st_state);
+    }
 
     for (size_t i = 0; i < prog->enum_count; i++) {
         const TasEnum *en = &prog->enums[i];
@@ -5435,9 +6405,10 @@ bool tas_emit_ast_c_source(const TasProgram *prog, char **out_src, size_t *out_l
                 if (ft.kind == TAS_TY_ENUM && ft.enum_name && !is_deforested_enum(prog, ft.enum_name)) {
                     sb_printf(&sb, "            dst->u.v_%s.f%zu = tas_clone_%s(src->u.v_%s.f%zu);\n",
                               v->name, fi, ft.enum_name, v->name, fi);
-                } else if (is_owned_heap_kind(ft.kind)) {
-                    sb_printf(&sb, "            dst->u.v_%s.f%zu = %s(src->u.v_%s.f%zu);\n",
-                              v->name, fi, owned_clone_fn_name(ft.kind), v->name, fi);
+                } else if (is_owned_heap_type(prog, ft)) {
+                    sb_printf(&sb, "            dst->u.v_%s.f%zu = ", v->name, fi);
+                    emit_owned_clone_fn_name(&sb, ft);
+                    sb_printf(&sb, "(src->u.v_%s.f%zu);\n", v->name, fi);
                 } else {
                     sb_printf(&sb, "            dst->u.v_%s.f%zu = src->u.v_%s.f%zu;\n",
                               v->name, fi, v->name, fi);

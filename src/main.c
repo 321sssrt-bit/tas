@@ -17,31 +17,6 @@ typedef enum {
     TARGET_C,
 } TasTarget;
 
-static char *read_entire_file(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    long sz = ftell(f);
-    if (sz < 0) {
-        fclose(f);
-        return NULL;
-    }
-    rewind(f);
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-    size_t got = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[got] = '\0';
-    *out_len = got;
-    return buf;
-}
-
 static void default_out_path(const char *in_path, char *out_buf, size_t cap) {
     size_t len = strlen(in_path);
     if (len > 4 && strcmp(in_path + len - 4, ".tas") == 0) {
@@ -91,19 +66,11 @@ static int compile_file(const char *in_path, const char *out_path,
                         bool no_pe, bool glitchless, TasTarget target, TasElfMode elf_mode,
                         const char *emit_c_path,
                         bool verbose, size_t *out_bytes_ptr) {
-    size_t src_len = 0;
-    char *src = read_entire_file(in_path, &src_len);
-    if (!src) {
-        fprintf(stderr, "tas: cannot open '%s': %s\n", in_path, strerror(errno));
-        return 1;
-    }
-
     TasProgram *prog = tas_program_new();
     char err_buf[512] = {0};
-    if (!tas_parse_source(src, src_len, prog, err_buf, sizeof(err_buf))) {
+    if (!tas_parse_file(in_path, prog, err_buf, sizeof(err_buf))) {
         fprintf(stderr, "tas: parse error in %s: %s\n", in_path, err_buf);
         tas_program_free(prog);
-        free(src);
         return 1;
     }
 
@@ -145,7 +112,6 @@ static int compile_file(const char *in_path, const char *out_path,
             }
             tas_pe_result_free(&pe);
             tas_program_free(prog);
-            free(src);
             if (out_bytes_ptr) *out_bytes_ptr = out_bytes;
             return rc;
         }
@@ -153,7 +119,6 @@ static int compile_file(const char *in_path, const char *out_path,
             fprintf(stderr, "tas: compile-time assertion failed in %s: %s\n", in_path, pe.error);
             tas_pe_result_free(&pe);
             tas_program_free(prog);
-            free(src);
             return 1;
         }
         tas_pe_result_free(&pe);
@@ -185,7 +150,6 @@ static int compile_file(const char *in_path, const char *out_path,
             free(c_src);
         }
         tas_program_free(prog);
-        free(src);
         return rc;
     }
 
@@ -198,25 +162,16 @@ static int compile_file(const char *in_path, const char *out_path,
     }
 
     tas_program_free(prog);
-    free(src);
     if (out_bytes_ptr) *out_bytes_ptr = out_bytes;
     return rc;
 }
 
 static int cmd_inspect(const char *in_path, bool no_pe, bool glitchless, TasElfMode elf_mode) {
-    size_t src_len = 0;
-    char *src = read_entire_file(in_path, &src_len);
-    if (!src) {
-        fprintf(stderr, "tas: cannot open '%s': %s\n", in_path, strerror(errno));
-        return 1;
-    }
-
     TasProgram *prog = tas_program_new();
     char err_buf[512] = {0};
-    if (!tas_parse_source(src, src_len, prog, err_buf, sizeof(err_buf))) {
+    if (!tas_parse_file(in_path, prog, err_buf, sizeof(err_buf))) {
         fprintf(stderr, "tas: parse error in %s: %s\n", in_path, err_buf);
         tas_program_free(prog);
-        free(src);
         return 1;
     }
 
@@ -230,8 +185,8 @@ static int cmd_inspect(const char *in_path, bool no_pe, bool glitchless, TasElfM
     }
 
     printf("TAS %s Supercompiler Inspection: %s\n", TAS_VERSION, in_path);
-    printf("  AST      : %zu enum(s), %zu fn(s), %zu test(s)%s%s\n",
-           prog->enum_count, prog->fn_count, prog->test_count,
+    printf("  AST      : %zu struct(s), %zu enum(s), %zu fn(s), %zu test(s)%s%s\n",
+           prog->struct_count, prog->enum_count, prog->fn_count, prog->test_count,
            prog->uses_args ? " [dynamic CLI args]" : "",
            prog->uses_io ? " [std.io]" : "");
 
@@ -277,47 +232,29 @@ static int cmd_inspect(const char *in_path, bool no_pe, bool glitchless, TasElfM
     int rc = pe.assertion_failed ? 1 : 0;
     tas_pe_result_free(&pe);
     tas_program_free(prog);
-    free(src);
     return rc;
 }
 
 static int cmd_test(const char *in_path) {
-    size_t src_len = 0;
-    char *src = read_entire_file(in_path, &src_len);
-    if (!src) {
-        fprintf(stderr, "tas: cannot open '%s': %s\n", in_path, strerror(errno));
-        return 1;
-    }
-
     TasProgram *prog = tas_program_new();
     char err_buf[512] = {0};
-    if (!tas_parse_source(src, src_len, prog, err_buf, sizeof(err_buf))) {
+    if (!tas_parse_file(in_path, prog, err_buf, sizeof(err_buf))) {
         fprintf(stderr, "tas: parse error in %s: %s\n", in_path, err_buf);
         tas_program_free(prog);
-        free(src);
         return 1;
     }
 
     int rc = tas_run_tests(prog, in_path, true);
     tas_program_free(prog);
-    free(src);
     return rc;
 }
 
 static int cmd_run_unopt(const char *in_path) {
-    size_t src_len = 0;
-    char *src = read_entire_file(in_path, &src_len);
-    if (!src) {
-        fprintf(stderr, "tas: cannot open '%s': %s\n", in_path, strerror(errno));
-        return 1;
-    }
-
     TasProgram *prog = tas_program_new();
     char err_buf[512] = {0};
-    if (!tas_parse_source(src, src_len, prog, err_buf, sizeof(err_buf))) {
+    if (!tas_parse_file(in_path, prog, err_buf, sizeof(err_buf))) {
         fprintf(stderr, "tas: parse error in %s: %s\n", in_path, err_buf);
         tas_program_free(prog);
-        free(src);
         return 1;
     }
 
@@ -338,7 +275,6 @@ static int cmd_run_unopt(const char *in_path) {
     }
     tas_pe_result_free(&pe);
     tas_program_free(prog);
-    free(src);
     return rc;
 }
 
@@ -395,21 +331,13 @@ static bool bytes_eq(const uint8_t *a, size_t alen, const uint8_t *b, size_t ble
 }
 
 static int cmd_diff(const char *in_path, TasElfMode elf_mode) {
-    size_t src_len = 0;
-    char *src = read_entire_file(in_path, &src_len);
-    if (!src) {
-        fprintf(stderr, "tas diff: cannot open '%s': %s\n", in_path, strerror(errno));
-        return 1;
-    }
-
     char err_buf[512] = {0};
 
     /* 1. Unoptimized reference AST interpreter */
     TasProgram *prog_unopt = tas_program_new();
-    if (!tas_parse_source(src, src_len, prog_unopt, err_buf, sizeof(err_buf))) {
+    if (!tas_parse_file(in_path, prog_unopt, err_buf, sizeof(err_buf))) {
         fprintf(stderr, "tas diff: parse error in %s: %s\n", in_path, err_buf);
         tas_program_free(prog_unopt);
-        free(src);
         return 1;
     }
     TasTrace tr_unopt;
@@ -420,14 +348,13 @@ static int cmd_diff(const char *in_path, TasElfMode elf_mode) {
         fprintf(stderr, "tas diff: unopt AST failed in %s: %s\n", in_path, pe_unopt.error);
         tas_pe_result_free(&pe_unopt);
         tas_program_free(prog_unopt);
-        free(src);
         return 1;
     }
     int unopt_rc = pe_unopt.exit_code & 0xFF;
 
     /* 2. Stage 1+2 supercompiled AST interpreter */
     TasProgram *prog_opt = tas_program_new();
-    (void)tas_parse_source(src, src_len, prog_opt, err_buf, sizeof(err_buf));
+    (void)tas_parse_file(in_path, prog_opt, err_buf, sizeof(err_buf));
     TasTrace tr_opt;
     memset(&tr_opt, 0, sizeof(tr_opt));
     tas_supercompile_stage12(prog_opt, &tr_opt);
@@ -439,7 +366,6 @@ static int cmd_diff(const char *in_path, TasElfMode elf_mode) {
         tas_pe_result_free(&pe_opt);
         tas_program_free(prog_unopt);
         tas_program_free(prog_opt);
-        free(src);
         return 1;
     }
     int opt_rc = pe_opt.exit_code & 0xFF;
@@ -516,7 +442,6 @@ cleanup:
     tas_pe_result_free(&pe_opt);
     tas_program_free(prog_unopt);
     tas_program_free(prog_opt);
-    free(src);
     return rc;
 }
 

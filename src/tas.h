@@ -39,16 +39,19 @@ typedef enum {
     TAS_TY_BOOL,
     TAS_TY_STR,
     TAS_TY_VEC_I64,
+    TAS_TY_VEC_STR,
     TAS_TY_BYTES,
     TAS_TY_HASHMAP,
+    TAS_TY_STRMAP,
     TAS_TY_BINARY_HEAP,
     TAS_TY_JSON_DOC,
     TAS_TY_ENUM,
+    TAS_TY_STRUCT,
 } TasTypeKind;
 
 typedef struct {
     TasTypeKind kind;
-    const char *enum_name; /* non-NULL when kind == TAS_TY_ENUM */
+    const char *enum_name; /* non-NULL when kind == TAS_TY_ENUM or TAS_TY_STRUCT */
 } TasType;
 
 /* ---- Operators ---- */
@@ -110,6 +113,11 @@ typedef struct {
     TasBlock     body;
 } TasMatchArm;
 
+typedef struct {
+    const char *name;
+    TasExpr    *value;
+} TasFieldInit;
+
 /* ---- Expressions ---- */
 
 typedef enum {
@@ -123,6 +131,7 @@ typedef enum {
     TAS_EXPR_METHOD_CALL,
     TAS_EXPR_FIELD,
     TAS_EXPR_INDEX,
+    TAS_EXPR_STRUCT_LIT,
     TAS_EXPR_MATCH,
     TAS_EXPR_RACE,
     TAS_EXPR_BLOCK,
@@ -176,6 +185,11 @@ struct TasExpr {
             TasExpr *index;
         } index;
         struct {
+            const char   *struct_name;
+            TasFieldInit *inits;
+            size_t        init_count;
+        } struct_lit;
+        struct {
             TasExpr     *scrutinee;
             TasMatchArm *arms;
             size_t       arm_count;
@@ -222,10 +236,13 @@ struct TasExpr {
 typedef enum {
     TAS_STMT_LET,
     TAS_STMT_ASSIGN,
+    TAS_STMT_FIELD_ASSIGN,
     TAS_STMT_INDEX_ASSIGN,
     TAS_STMT_IF,
     TAS_STMT_WHILE,
     TAS_STMT_FOR,
+    TAS_STMT_BREAK,
+    TAS_STMT_CONTINUE,
     TAS_STMT_RETURN,
     TAS_STMT_BECOME,
     TAS_STMT_WITH_ARENA,
@@ -262,7 +279,13 @@ struct TasStmt {
             TasExpr    *value;
         } assign_s;
         struct {
-            const char *base_name;
+            TasExpr    *target; /* TAS_EXPR_FIELD */
+            TasAssignOp op;
+            TasExpr    *value;
+        } field_assign_s;
+        struct {
+            const char *base_name; /* non-NULL when base_expr is TAS_EXPR_VAR */
+            TasExpr    *base_expr;
             TasExpr    *index;
             TasExpr    *value;
         } index_assign_s;
@@ -375,6 +398,19 @@ typedef struct {
 
 typedef struct {
     const char *name;
+    TasType     type;
+} TasStructField;
+
+typedef struct {
+    const char     *name;
+    TasStructField *fields;
+    size_t          field_count;
+    bool            is_pub;
+    int             line;
+} TasStruct;
+
+typedef struct {
+    const char *name;
     TasVariant *variants;
     size_t      variant_count;
     bool        is_pub;
@@ -427,13 +463,15 @@ typedef struct {
 } TasTest;
 
 typedef struct {
-    TasArena  arena;
-    TasEnum  *enums;
-    size_t    enum_count;
-    TasFn    *fns;
-    size_t    fn_count;
-    TasTest  *tests;
-    size_t    test_count;
+    TasArena   arena;
+    TasStruct *structs;
+    size_t     struct_count;
+    TasEnum   *enums;
+    size_t     enum_count;
+    TasFn     *fns;
+    size_t     fn_count;
+    TasTest   *tests;
+    size_t     test_count;
     bool      deforested_tree_enum; /* true when Tree enum is symbolically represented as i64 depth */
     const char *deforested_enum_name;
     bool      uses_args;            /* true when program reads runtime CLI args (skips Stage 3 PE) */
@@ -478,6 +516,7 @@ typedef enum {
     TOK_PUB,
     TOK_USE,
     TOK_FN,
+    TOK_STRUCT,
     TOK_ENUM,
     TOK_TEST,
     TOK_LET,
@@ -488,6 +527,8 @@ typedef enum {
     TOK_WHILE,
     TOK_FOR,
     TOK_IN,
+    TOK_BREAK,
+    TOK_CONTINUE,
     TOK_RETURN,
     TOK_BECOME,
     TOK_WITH,
@@ -563,9 +604,13 @@ TasExpr    *tas_expr_new(TasProgram *prog, TasExprKind kind, int line);
 TasStmt    *tas_stmt_new(TasProgram *prog, TasStmtKind kind, int line);
 TasFn      *tas_find_fn(const TasProgram *prog, const char *name);
 TasEnum    *tas_find_enum(const TasProgram *prog, const char *name);
+TasStruct  *tas_find_struct(const TasProgram *prog, const char *name);
+const TasStructField *tas_find_struct_field(const TasStruct *st, const char *name, size_t *out_idx);
 
 bool tas_parse_source(const char *src, size_t len, TasProgram *prog,
                       char *err_buf, size_t err_cap);
+bool tas_parse_file(const char *path, TasProgram *prog,
+                    char *err_buf, size_t err_cap);
 
 /* ---- Supercompiler API ---- */
 

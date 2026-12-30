@@ -1,5 +1,8 @@
+#define _XOPEN_SOURCE 700
 #include "tas.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +13,7 @@ typedef struct {
     TasTok      cur;
     TasTok      peek_tok;
     bool        has_peek;
+    bool        no_struct_lit;
     TasProgram *prog;
     bool        had_error;
     char       *err_buf;
@@ -85,6 +89,13 @@ static char *tok_text(Parser *p, TasTok t) {
     return tas_arena_strndup(&p->prog->arena, t.start, t.len);
 }
 
+static int hex_digit_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
 static char *unescape_string(Parser *p, TasTok t) {
     /* t.start includes surrounding quotes */
     const char *s = t.start + 1;
@@ -100,6 +111,19 @@ static char *unescape_string(Parser *p, TasTok t) {
                 case 'r':  buf[out++] = '\r'; break;
                 case '"':  buf[out++] = '"';  break;
                 case '\\': buf[out++] = '\\'; break;
+                case '0':  buf[out++] = '\0'; break;
+                case 'x':
+                    if (i + 2 < raw_len) {
+                        int h1 = hex_digit_val(s[i + 1]);
+                        int h2 = hex_digit_val(s[i + 2]);
+                        if (h1 >= 0 && h2 >= 0) {
+                            buf[out++] = (char)((h1 << 4) | h2);
+                            i += 2;
+                            break;
+                        }
+                    }
+                    buf[out++] = 'x';
+                    break;
                 default:   buf[out++] = s[i]; break;
             }
         } else {
@@ -122,12 +146,12 @@ static TasType parse_type(Parser *p) {
     ty.kind = TAS_TY_UNKNOWN;
     ty.enum_name = NULL;
 
-    /* Slice type: [i64] */
+    /* Slice type: [i64] or [str] */
     if (match_tok(p, TOK_LBRACKET)) {
         TasType inner = parse_type(p);
         expect_tok(p, TOK_RBRACKET, "']'");
-        if (inner.kind == TAS_TY_I64) {
-            ty.kind = TAS_TY_VEC_I64;
+        if (inner.kind == TAS_TY_STR) {
+            ty.kind = TAS_TY_VEC_STR;
         } else {
             ty.kind = TAS_TY_VEC_I64;
         }
@@ -150,13 +174,14 @@ static TasType parse_type(Parser *p) {
         }
     }
 
-    /* Optional generic args: Vec[i64] or Vec<i64> */
+    /* Optional generic args: Vec[i64], Vec[str], or Vec<i64> */
+    TasType first_arg = { TAS_TY_UNKNOWN, NULL };
     if (p->cur.kind == TOK_LBRACKET || p->cur.kind == TOK_LT) {
         TasTokKind close_tok = (p->cur.kind == TOK_LBRACKET) ? TOK_RBRACKET : TOK_GT;
         next_tok(p);
-        parse_type(p);
+        first_arg = parse_type(p);
         while (match_tok(p, TOK_COMMA)) {
-            parse_type(p);
+            (void)parse_type(p);
         }
         expect_tok(p, close_tok, close_tok == TOK_RBRACKET ? "']'" : "'>'");
     }
@@ -168,11 +193,15 @@ static TasType parse_type(Parser *p) {
     } else if (name_tok.len == 3 && memcmp(name_tok.start, "str", 3) == 0) {
         ty.kind = TAS_TY_STR;
     } else if (name_tok.len == 3 && memcmp(name_tok.start, "Vec", 3) == 0) {
-        ty.kind = TAS_TY_VEC_I64;
+        ty.kind = (first_arg.kind == TAS_TY_STR) ? TAS_TY_VEC_STR : TAS_TY_VEC_I64;
+    } else if (name_tok.len == 6 && memcmp(name_tok.start, "StrVec", 6) == 0) {
+        ty.kind = TAS_TY_VEC_STR;
     } else if (name_tok.len == 5 && memcmp(name_tok.start, "Bytes", 5) == 0) {
         ty.kind = TAS_TY_BYTES;
     } else if (name_tok.len == 7 && memcmp(name_tok.start, "HashMap", 7) == 0) {
         ty.kind = TAS_TY_HASHMAP;
+    } else if (name_tok.len == 6 && memcmp(name_tok.start, "StrMap", 6) == 0) {
+        ty.kind = TAS_TY_STRMAP;
     } else if (name_tok.len == 10 && memcmp(name_tok.start, "BinaryHeap", 10) == 0) {
         ty.kind = TAS_TY_BINARY_HEAP;
     } else if (name_tok.len == 7 && memcmp(name_tok.start, "JsonDoc", 7) == 0) {
@@ -248,7 +277,10 @@ static TasExpr *parse_primary(Parser *p) {
     if (p->cur.kind == TOK_LPAREN) {
         next_tok(p);
         skip_newlines(p);
+        bool saved_no_sl = p->no_struct_lit;
+        p->no_struct_lit = false;
         TasExpr *e = parse_expr(p);
+        p->no_struct_lit = saved_no_sl;
         skip_newlines(p);
         expect_tok(p, TOK_RPAREN, "')'");
         return e;
@@ -283,6 +315,44 @@ static TasExpr *parse_primary(Parser *p) {
                 e->u.race.right = b2;
                 return e;
             }
+        }
+        /* Struct literal: Name { field: expr, ... } */
+        if (!p->no_struct_lit && p->cur.kind == TOK_LBRACE) {
+            next_tok(p); /* consume '{' */
+            size_t cap = 8, count = 0;
+            TasFieldInit *inits = (TasFieldInit *)malloc(cap * sizeof(TasFieldInit));
+            skip_stmt_seps(p);
+            while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF && !p->had_error) {
+                if (p->cur.kind != TOK_IDENT) {
+                    parse_error(p, p->cur.line, "expected field name in struct literal");
+                    break;
+                }
+                const char *fname = tok_text(p, p->cur);
+                next_tok(p);
+                expect_tok(p, TOK_COLON, "':'");
+                skip_newlines(p);
+                TasExpr *val = parse_expr(p);
+                if (count == cap) {
+                    cap *= 2;
+                    inits = (TasFieldInit *)realloc(inits, cap * sizeof(TasFieldInit));
+                }
+                inits[count].name = fname;
+                inits[count].value = val;
+                count++;
+                match_tok(p, TOK_COMMA);
+                skip_stmt_seps(p);
+            }
+            expect_tok(p, TOK_RBRACE, "'}'");
+            TasExpr *e = tas_expr_new(p->prog, TAS_EXPR_STRUCT_LIT, line);
+            e->u.struct_lit.struct_name = tok_text(p, ident);
+            if (count > 0) {
+                e->u.struct_lit.inits = (TasFieldInit *)tas_arena_alloc(
+                    &p->prog->arena, count * sizeof(TasFieldInit));
+                memcpy(e->u.struct_lit.inits, inits, count * sizeof(TasFieldInit));
+                e->u.struct_lit.init_count = count;
+            }
+            free(inits);
+            return e;
         }
         TasExpr *e = tas_expr_new(p->prog, TAS_EXPR_VAR, line);
         e->u.var_name = tok_text(p, ident);
@@ -489,11 +559,15 @@ static TasExpr *parse_logic_or(Parser *p) {
 static TasExpr *parse_match_expr(Parser *p) {
     int line = p->cur.line;
     next_tok(p); /* consume 'match' */
+    bool saved_no_sl = p->no_struct_lit;
+    p->no_struct_lit = true;
     TasExpr *scrut = parse_logic_or(p);
+    p->no_struct_lit = saved_no_sl;
     skip_newlines(p);
     expect_tok(p, TOK_LBRACE, "'{'");
 
-    TasMatchArm arms[32];
+    size_t arm_cap = 16;
+    TasMatchArm *arms = (TasMatchArm *)malloc(arm_cap * sizeof(TasMatchArm));
     size_t arm_count = 0;
 
     skip_stmt_seps(p);
@@ -514,7 +588,7 @@ static TasExpr *parse_match_expr(Parser *p) {
         next_tok(p);
 
         if (match_tok(p, TOK_LPAREN)) {
-            const char *binds[16];
+            const char *binds[32];
             size_t bc = 0;
             if (p->cur.kind != TOK_RPAREN) {
                 for (;;) {
@@ -522,8 +596,8 @@ static TasExpr *parse_match_expr(Parser *p) {
                         parse_error(p, p->cur.line, "expected binding identifier");
                         break;
                     }
-                    if (bc >= 16) {
-                        parse_error(p, p->cur.line, "too many match bindings (max 16)");
+                    if (bc >= 32) {
+                        parse_error(p, p->cur.line, "too many match bindings (max 32)");
                         break;
                     }
                     binds[bc++] = tok_text(p, p->cur);
@@ -549,9 +623,9 @@ static TasExpr *parse_match_expr(Parser *p) {
             arm.body.count = 0;
             arm.body.tail_expr = parse_expr(p);
         }
-        if (arm_count >= 32) {
-            parse_error(p, p->cur.line, "too many match arms (max 32)");
-            break;
+        if (arm_count == arm_cap) {
+            arm_cap *= 2;
+            arms = (TasMatchArm *)realloc(arms, arm_cap * sizeof(TasMatchArm));
         }
         arms[arm_count++] = arm;
         match_tok(p, TOK_COMMA);
@@ -566,6 +640,7 @@ static TasExpr *parse_match_expr(Parser *p) {
                                                               arm_count * sizeof(TasMatchArm));
         memcpy(e->u.match_expr.arms, arms, arm_count * sizeof(TasMatchArm));
     }
+    free(arms);
     e->u.match_expr.arm_count = arm_count;
     return e;
 }
@@ -582,7 +657,10 @@ static TasExpr *parse_expr(Parser *p) {
 static TasStmt *parse_if_stmt(Parser *p) {
     int line = p->cur.line;
     next_tok(p); /* consume 'if' */
+    bool saved_no_sl = p->no_struct_lit;
+    p->no_struct_lit = true;
     TasExpr *cond = parse_expr(p);
+    p->no_struct_lit = saved_no_sl;
     skip_newlines(p);
     TasBlock then_b = parse_block(p);
 
@@ -651,7 +729,10 @@ static TasStmt *parse_stmt(Parser *p, bool *is_bare_expr) {
 
     if (p->cur.kind == TOK_WHILE) {
         next_tok(p);
+        bool saved_no_sl = p->no_struct_lit;
+        p->no_struct_lit = true;
         TasExpr *cond = parse_expr(p);
+        p->no_struct_lit = saved_no_sl;
         skip_newlines(p);
         TasBlock body = parse_block(p);
         TasStmt *s = tas_stmt_new(p->prog, TAS_STMT_WHILE, line);
@@ -669,6 +750,8 @@ static TasStmt *parse_stmt(Parser *p, bool *is_bare_expr) {
         const char *var = tok_text(p, p->cur);
         next_tok(p);
         expect_tok(p, TOK_IN, "'in'");
+        bool saved_no_sl = p->no_struct_lit;
+        p->no_struct_lit = true;
         TasExpr *start = parse_expr(p);
         bool inclusive = false;
         if (match_tok(p, TOK_DOTDOTEQ)) {
@@ -677,6 +760,7 @@ static TasStmt *parse_stmt(Parser *p, bool *is_bare_expr) {
             expect_tok(p, TOK_DOTDOT, "'..' or '..='");
         }
         TasExpr *end = parse_expr(p);
+        p->no_struct_lit = saved_no_sl;
         skip_newlines(p);
         TasBlock body = parse_block(p);
         TasStmt *s = tas_stmt_new(p->prog, TAS_STMT_FOR, line);
@@ -686,6 +770,16 @@ static TasStmt *parse_stmt(Parser *p, bool *is_bare_expr) {
         s->u.for_s.inclusive = inclusive;
         s->u.for_s.body = body;
         return s;
+    }
+
+    if (p->cur.kind == TOK_BREAK) {
+        next_tok(p);
+        return tas_stmt_new(p->prog, TAS_STMT_BREAK, line);
+    }
+
+    if (p->cur.kind == TOK_CONTINUE) {
+        next_tok(p);
+        return tas_stmt_new(p->prog, TAS_STMT_CONTINUE, line);
     }
 
     if (p->cur.kind == TOK_RETURN) {
@@ -793,13 +887,33 @@ static TasStmt *parse_stmt(Parser *p, bool *is_bare_expr) {
         s->u.assign_s.value = val;
         return s;
     }
-    if (e->kind == TAS_EXPR_INDEX && e->u.index.base->kind == TAS_EXPR_VAR &&
+    if (e->kind == TAS_EXPR_FIELD &&
+        (p->cur.kind == TOK_EQ || p->cur.kind == TOK_PLUSEQ ||
+         p->cur.kind == TOK_MINUSEQ || p->cur.kind == TOK_STAREQ)) {
+        TasAssignOp op = (p->cur.kind == TOK_EQ) ? TAS_ASSIGN_EQ
+                       : (p->cur.kind == TOK_PLUSEQ) ? TAS_ASSIGN_ADD
+                       : (p->cur.kind == TOK_MINUSEQ) ? TAS_ASSIGN_SUB
+                                                      : TAS_ASSIGN_MUL;
+        next_tok(p);
+        skip_newlines(p);
+        TasExpr *val = parse_expr(p);
+        TasStmt *s = tas_stmt_new(p->prog, TAS_STMT_FIELD_ASSIGN, line);
+        s->u.field_assign_s.target = e;
+        s->u.field_assign_s.op = op;
+        s->u.field_assign_s.value = val;
+        return s;
+    }
+    if (e->kind == TAS_EXPR_INDEX &&
+        (e->u.index.base->kind == TAS_EXPR_VAR || e->u.index.base->kind == TAS_EXPR_FIELD) &&
         p->cur.kind == TOK_EQ) {
         next_tok(p);
         skip_newlines(p);
         TasExpr *val = parse_expr(p);
         TasStmt *s = tas_stmt_new(p->prog, TAS_STMT_INDEX_ASSIGN, line);
-        s->u.index_assign_s.base_name = e->u.index.base->u.var_name;
+        s->u.index_assign_s.base_name = (e->u.index.base->kind == TAS_EXPR_VAR)
+                                            ? e->u.index.base->u.var_name
+                                            : NULL;
+        s->u.index_assign_s.base_expr = e->u.index.base;
         s->u.index_assign_s.index = e->u.index.index;
         s->u.index_assign_s.value = val;
         return s;
@@ -854,6 +968,52 @@ static TasBlock parse_block(Parser *p) {
 
 /* ---- Top-Level Declaration Parsing ---- */
 
+static void parse_struct(Parser *p, bool is_pub, TasStruct *out) {
+    memset(out, 0, sizeof(*out));
+    out->is_pub = is_pub;
+    out->line = p->cur.line;
+    next_tok(p); /* consume 'struct' */
+    if (p->cur.kind != TOK_IDENT) {
+        parse_error(p, p->cur.line, "expected struct name");
+        return;
+    }
+    out->name = tok_text(p, p->cur);
+    next_tok(p);
+    skip_newlines(p);
+    expect_tok(p, TOK_LBRACE, "'{'");
+
+    size_t fcap = 16, fc = 0;
+    TasStructField *fields = (TasStructField *)malloc(fcap * sizeof(TasStructField));
+    skip_stmt_seps(p);
+    while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF && !p->had_error) {
+        if (p->cur.kind != TOK_IDENT) {
+            parse_error(p, p->cur.line, "expected struct field name");
+            break;
+        }
+        const char *fname = tok_text(p, p->cur);
+        next_tok(p);
+        expect_tok(p, TOK_COLON, "':'");
+        TasType fty = parse_type(p);
+        if (fc == fcap) {
+            fcap *= 2;
+            fields = (TasStructField *)realloc(fields, fcap * sizeof(TasStructField));
+        }
+        fields[fc].name = fname;
+        fields[fc].type = fty;
+        fc++;
+        match_tok(p, TOK_COMMA);
+        skip_stmt_seps(p);
+    }
+    expect_tok(p, TOK_RBRACE, "'}'");
+    if (fc > 0) {
+        out->fields = (TasStructField *)tas_arena_alloc(&p->prog->arena,
+                                                        fc * sizeof(TasStructField));
+        memcpy(out->fields, fields, fc * sizeof(TasStructField));
+        out->field_count = fc;
+    }
+    free(fields);
+}
+
 static void parse_enum(Parser *p, bool is_pub, TasEnum *out) {
     memset(out, 0, sizeof(*out));
     out->is_pub = is_pub;
@@ -868,8 +1028,8 @@ static void parse_enum(Parser *p, bool is_pub, TasEnum *out) {
     skip_newlines(p);
     expect_tok(p, TOK_LBRACE, "'{'");
 
-    TasVariant vars[32];
-    size_t vc = 0;
+    size_t vcap = 16, vc = 0;
+    TasVariant *vars = (TasVariant *)malloc(vcap * sizeof(TasVariant));
     skip_stmt_seps(p);
     while (p->cur.kind != TOK_RBRACE && p->cur.kind != TOK_EOF && !p->had_error) {
         TasVariant v;
@@ -881,12 +1041,12 @@ static void parse_enum(Parser *p, bool is_pub, TasEnum *out) {
         v.name = tok_text(p, p->cur);
         next_tok(p);
         if (match_tok(p, TOK_LPAREN)) {
-            TasType fields[16];
+            TasType fields[32];
             size_t fc = 0;
             if (p->cur.kind != TOK_RPAREN) {
                 for (;;) {
-                    if (fc >= 16) {
-                        parse_error(p, p->cur.line, "too many enum variant fields (max 16)");
+                    if (fc >= 32) {
+                        parse_error(p, p->cur.line, "too many enum variant fields (max 32)");
                         break;
                     }
                     fields[fc++] = parse_type(p);
@@ -900,9 +1060,9 @@ static void parse_enum(Parser *p, bool is_pub, TasEnum *out) {
                 v.field_count = fc;
             }
         }
-        if (vc >= 32) {
-            parse_error(p, p->cur.line, "too many enum variants (max 32)");
-            break;
+        if (vc == vcap) {
+            vcap *= 2;
+            vars = (TasVariant *)realloc(vars, vcap * sizeof(TasVariant));
         }
         vars[vc++] = v;
         match_tok(p, TOK_COMMA);
@@ -914,6 +1074,7 @@ static void parse_enum(Parser *p, bool is_pub, TasEnum *out) {
         memcpy(out->variants, vars, vc * sizeof(TasVariant));
         out->variant_count = vc;
     }
+    free(vars);
 }
 
 static void parse_fn(Parser *p, bool is_pub, TasFn *out) {
@@ -930,7 +1091,7 @@ static void parse_fn(Parser *p, bool is_pub, TasFn *out) {
     next_tok(p);
     expect_tok(p, TOK_LPAREN, "'('");
 
-    TasParam params[32];
+    TasParam params[64];
     size_t pc = 0;
     skip_newlines(p);
     if (p->cur.kind != TOK_RPAREN) {
@@ -948,8 +1109,8 @@ static void parse_fn(Parser *p, bool is_pub, TasFn *out) {
             next_tok(p);
             expect_tok(p, TOK_COLON, "':'");
             pr.type = parse_type(p);
-            if (pc >= 32) {
-                parse_error(p, p->cur.line, "too many function parameters (max 32)");
+            if (pc >= 64) {
+                parse_error(p, p->cur.line, "too many function parameters (max 64)");
                 return;
             }
             params[pc++] = pr;
@@ -1017,31 +1178,274 @@ static void parse_test(Parser *p, TasTest *out) {
     out->body = parse_block(p);
 }
 
-bool tas_parse_source(const char *src, size_t len, TasProgram *prog,
-                      char *err_buf, size_t err_cap) {
+/* ---- Post-Parse Struct Type Resolution ---- */
+
+static void resolve_type_ref(const TasProgram *prog, TasType *ty) {
+    if (ty && ty->kind == TAS_TY_ENUM && ty->enum_name &&
+        tas_find_struct(prog, ty->enum_name) != NULL) {
+        ty->kind = TAS_TY_STRUCT;
+    }
+}
+
+static void resolve_block_types(const TasProgram *prog, TasBlock *b);
+
+static void resolve_expr_types(const TasProgram *prog, TasExpr *e) {
+    if (!e) return;
+    resolve_type_ref(prog, &e->inferred_type);
+    switch (e->kind) {
+        case TAS_EXPR_BINOP:
+            resolve_expr_types(prog, e->u.binop.left);
+            resolve_expr_types(prog, e->u.binop.right);
+            break;
+        case TAS_EXPR_UNOP:
+            resolve_expr_types(prog, e->u.unop.operand);
+            break;
+        case TAS_EXPR_CALL:
+            for (size_t i = 0; i < e->u.call.arg_count; i++)
+                resolve_expr_types(prog, e->u.call.args[i].expr);
+            break;
+        case TAS_EXPR_METHOD_CALL:
+            resolve_expr_types(prog, e->u.method_call.receiver);
+            for (size_t i = 0; i < e->u.method_call.arg_count; i++)
+                resolve_expr_types(prog, e->u.method_call.args[i].expr);
+            break;
+        case TAS_EXPR_FIELD:
+            resolve_expr_types(prog, e->u.field.receiver);
+            break;
+        case TAS_EXPR_INDEX:
+            resolve_expr_types(prog, e->u.index.base);
+            resolve_expr_types(prog, e->u.index.index);
+            break;
+        case TAS_EXPR_STRUCT_LIT:
+            for (size_t i = 0; i < e->u.struct_lit.init_count; i++)
+                resolve_expr_types(prog, e->u.struct_lit.inits[i].value);
+            break;
+        case TAS_EXPR_MATCH:
+            resolve_expr_types(prog, e->u.match_expr.scrutinee);
+            for (size_t i = 0; i < e->u.match_expr.arm_count; i++)
+                resolve_block_types(prog, &e->u.match_expr.arms[i].body);
+            break;
+        case TAS_EXPR_RACE:
+            resolve_block_types(prog, &e->u.race.left);
+            resolve_block_types(prog, &e->u.race.right);
+            break;
+        case TAS_EXPR_BLOCK:
+            resolve_block_types(prog, &e->u.block);
+            break;
+        default:
+            break;
+    }
+}
+
+static void resolve_stmt_types(const TasProgram *prog, TasStmt *s) {
+    if (!s) return;
+    switch (s->kind) {
+        case TAS_STMT_LET:
+            resolve_type_ref(prog, &s->u.let_s.type);
+            resolve_expr_types(prog, s->u.let_s.init);
+            break;
+        case TAS_STMT_ASSIGN:
+            resolve_expr_types(prog, s->u.assign_s.value);
+            break;
+        case TAS_STMT_FIELD_ASSIGN:
+            resolve_expr_types(prog, s->u.field_assign_s.target);
+            resolve_expr_types(prog, s->u.field_assign_s.value);
+            break;
+        case TAS_STMT_INDEX_ASSIGN:
+            resolve_expr_types(prog, s->u.index_assign_s.base_expr);
+            resolve_expr_types(prog, s->u.index_assign_s.index);
+            resolve_expr_types(prog, s->u.index_assign_s.value);
+            break;
+        case TAS_STMT_IF:
+            resolve_expr_types(prog, s->u.if_s.cond);
+            resolve_block_types(prog, &s->u.if_s.then_b);
+            if (s->u.if_s.has_else) resolve_block_types(prog, &s->u.if_s.else_b);
+            break;
+        case TAS_STMT_WHILE:
+            resolve_expr_types(prog, s->u.while_s.cond);
+            resolve_block_types(prog, &s->u.while_s.body);
+            break;
+        case TAS_STMT_FOR:
+            resolve_expr_types(prog, s->u.for_s.start);
+            resolve_expr_types(prog, s->u.for_s.end);
+            resolve_block_types(prog, &s->u.for_s.body);
+            break;
+        case TAS_STMT_RETURN:
+            resolve_expr_types(prog, s->u.return_s.value);
+            break;
+        case TAS_STMT_BECOME:
+            for (size_t i = 0; i < s->u.become_s.arg_count; i++)
+                resolve_expr_types(prog, s->u.become_s.args[i].expr);
+            break;
+        case TAS_STMT_WITH_ARENA:
+            resolve_block_types(prog, &s->u.with_arena_s.body);
+            break;
+        case TAS_STMT_WITH_DET:
+            resolve_expr_types(prog, s->u.with_det_s.seed);
+            resolve_block_types(prog, &s->u.with_det_s.body);
+            break;
+        case TAS_STMT_ASSERT:
+            resolve_expr_types(prog, s->u.assert_s.cond);
+            if (s->u.assert_s.is_eq) resolve_expr_types(prog, s->u.assert_s.rhs);
+            break;
+        case TAS_STMT_EXPR:
+            resolve_expr_types(prog, s->u.expr_s.expr);
+            break;
+        case TAS_STMT_BLOCK:
+            resolve_block_types(prog, &s->u.block_s);
+            break;
+        default:
+            break;
+    }
+}
+
+static void resolve_block_types(const TasProgram *prog, TasBlock *b) {
+    if (!b) return;
+    for (size_t i = 0; i < b->count; i++) resolve_stmt_types(prog, b->stmts[i]);
+    resolve_expr_types(prog, b->tail_expr);
+}
+
+static void tas_resolve_types(TasProgram *prog) {
+    for (size_t i = 0; i < prog->struct_count; i++) {
+        for (size_t fi = 0; fi < prog->structs[i].field_count; fi++) {
+            resolve_type_ref(prog, &prog->structs[i].fields[fi].type);
+        }
+    }
+    for (size_t i = 0; i < prog->enum_count; i++) {
+        for (size_t vi = 0; vi < prog->enums[i].variant_count; vi++) {
+            for (size_t fi = 0; fi < prog->enums[i].variants[vi].field_count; fi++) {
+                resolve_type_ref(prog, &prog->enums[i].variants[vi].fields[fi]);
+            }
+        }
+    }
+    for (size_t i = 0; i < prog->fn_count; i++) {
+        resolve_type_ref(prog, &prog->fns[i].ret_type);
+        for (size_t pi = 0; pi < prog->fns[i].param_count; pi++) {
+            resolve_type_ref(prog, &prog->fns[i].params[pi].type);
+        }
+        resolve_block_types(prog, &prog->fns[i].body);
+    }
+    for (size_t i = 0; i < prog->test_count; i++) {
+        resolve_block_types(prog, &prog->tests[i].body);
+    }
+}
+
+/* ---- Multi-file Unit Loader ---- */
+
+typedef struct {
+    TasStruct *structs; size_t sc, scap;
+    TasEnum   *enums;   size_t ec, ecap;
+    TasFn     *fns;     size_t fc, fcap;
+    TasTest   *tests;   size_t tc, tcap;
+    char     **loaded;  size_t lc, lcap;
+} ParseUnitState;
+
+static void pus_free(ParseUnitState *st) {
+    free(st->structs);
+    free(st->enums);
+    free(st->fns);
+    free(st->tests);
+    for (size_t i = 0; i < st->lc; i++) free(st->loaded[i]);
+    free(st->loaded);
+}
+
+static bool pus_has_loaded(const ParseUnitState *st, const char *canon) {
+    for (size_t i = 0; i < st->lc; i++) {
+        if (strcmp(st->loaded[i], canon) == 0) return true;
+    }
+    return false;
+}
+
+static void pus_mark_loaded(ParseUnitState *st, const char *canon) {
+    if (st->lc == st->lcap) {
+        st->lcap = st->lcap ? st->lcap * 2 : 16;
+        st->loaded = (char **)realloc(st->loaded, st->lcap * sizeof(char *));
+    }
+    size_t n = strlen(canon);
+    char *copy = (char *)malloc(n + 1);
+    memcpy(copy, canon, n + 1);
+    st->loaded[st->lc++] = copy;
+}
+
+static char *read_file_for_parser(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = '\0';
+    *out_len = got;
+    return buf;
+}
+
+static bool parse_source_into_unit(const char *src, size_t len, const char *cur_file,
+                                   TasProgram *prog, ParseUnitState *st,
+                                   char *err_buf, size_t err_cap);
+
+static bool parse_file_into_unit(const char *path, TasProgram *prog, ParseUnitState *st,
+                                 char *err_buf, size_t err_cap) {
+    char resolved[PATH_MAX];
+    const char *canon = realpath(path, resolved) ? resolved : path;
+    if (pus_has_loaded(st, canon)) return true;
+
+    size_t len = 0;
+    char *src = read_file_for_parser(path, &len);
+    if (!src) {
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "cannot open '%s': %s", path, strerror(errno));
+        }
+        return false;
+    }
+    pus_mark_loaded(st, canon);
+    bool ok = parse_source_into_unit(src, len, canon, prog, st, err_buf, err_cap);
+    free(src);
+    return ok;
+}
+
+static bool parse_source_into_unit(const char *src, size_t len, const char *cur_file,
+                                   TasProgram *prog, ParseUnitState *st,
+                                   char *err_buf, size_t err_cap) {
     Parser p;
     memset(&p, 0, sizeof(p));
     tas_lexer_init(&p.lx, src, len);
     p.prog = prog;
     p.err_buf = err_buf;
     p.err_cap = err_cap;
-    if (err_buf && err_cap > 0) err_buf[0] = '\0';
 
     next_tok(&p);
-
-    TasEnum enums[32];
-    size_t ec = 0;
-    TasFn fns[128];
-    size_t fc = 0;
-    TasTest tests[128];
-    size_t tc = 0;
-
     skip_stmt_seps(&p);
     while (p.cur.kind != TOK_EOF && !p.had_error) {
         if (p.cur.kind == TOK_USE) {
-            /* Optional top-level import: use std.<module>[.<item>] */
             next_tok(&p);
-            if (!expect_tok(&p, TOK_IDENT, "module name after 'use'")) break;
+            if (p.cur.kind == TOK_STR) {
+                char *rel = unescape_string(&p, p.cur);
+                next_tok(&p);
+                char joined[PATH_MAX];
+                if (rel[0] == '/' || !cur_file) {
+                    snprintf(joined, sizeof(joined), "%s", rel);
+                } else {
+                    const char *slash = strrchr(cur_file, '/');
+                    if (slash) {
+                        size_t dlen = (size_t)(slash - cur_file);
+                        if (dlen >= sizeof(joined) - 2) dlen = sizeof(joined) - 2;
+                        snprintf(joined, sizeof(joined), "%.*s/%s", (int)dlen, cur_file, rel);
+                    } else {
+                        snprintf(joined, sizeof(joined), "%s", rel);
+                    }
+                }
+                if (!parse_file_into_unit(joined, prog, st, err_buf, err_cap)) {
+                    return false;
+                }
+                skip_stmt_seps(&p);
+                continue;
+            }
+            /* Optional top-level stdlib import: use std.<module>[.<item>] */
+            if (!expect_tok(&p, TOK_IDENT, "module name or path string after 'use'")) break;
             while (match_tok(&p, TOK_DOT)) {
                 if (!expect_tok(&p, TOK_IDENT, "identifier after '.'")) break;
             }
@@ -1049,15 +1453,30 @@ bool tas_parse_source(const char *src, size_t len, TasProgram *prog,
             continue;
         }
         bool is_pub = match_tok(&p, TOK_PUB);
-        if (p.cur.kind == TOK_ENUM) {
-            if (ec < 32) parse_enum(&p, is_pub, &enums[ec++]);
-            else { parse_error(&p, p.cur.line, "too many enums"); break; }
+        if (p.cur.kind == TOK_STRUCT) {
+            if (st->sc == st->scap) {
+                st->scap = st->scap ? st->scap * 2 : 16;
+                st->structs = (TasStruct *)realloc(st->structs, st->scap * sizeof(TasStruct));
+            }
+            parse_struct(&p, is_pub, &st->structs[st->sc++]);
+        } else if (p.cur.kind == TOK_ENUM) {
+            if (st->ec == st->ecap) {
+                st->ecap = st->ecap ? st->ecap * 2 : 16;
+                st->enums = (TasEnum *)realloc(st->enums, st->ecap * sizeof(TasEnum));
+            }
+            parse_enum(&p, is_pub, &st->enums[st->ec++]);
         } else if (p.cur.kind == TOK_FN) {
-            if (fc < 128) parse_fn(&p, is_pub, &fns[fc++]);
-            else { parse_error(&p, p.cur.line, "too many functions"); break; }
+            if (st->fc == st->fcap) {
+                st->fcap = st->fcap ? st->fcap * 2 : 32;
+                st->fns = (TasFn *)realloc(st->fns, st->fcap * sizeof(TasFn));
+            }
+            parse_fn(&p, is_pub, &st->fns[st->fc++]);
         } else if (p.cur.kind == TOK_TEST) {
-            if (tc < 128) parse_test(&p, &tests[tc++]);
-            else { parse_error(&p, p.cur.line, "too many tests"); break; }
+            if (st->tc == st->tcap) {
+                st->tcap = st->tcap ? st->tcap * 2 : 32;
+                st->tests = (TasTest *)realloc(st->tests, st->tcap * sizeof(TasTest));
+            }
+            parse_test(&p, &st->tests[st->tc++]);
         } else {
             parse_error(&p, p.cur.line, "unexpected top-level token '%.*s'",
                         (int)p.cur.len, p.cur.start ? p.cur.start : "<eof>");
@@ -1066,22 +1485,51 @@ bool tas_parse_source(const char *src, size_t len, TasProgram *prog,
         skip_stmt_seps(&p);
     }
 
-    if (p.had_error) return false;
+    return !p.had_error;
+}
 
-    if (ec > 0) {
-        prog->enums = (TasEnum *)tas_arena_alloc(&prog->arena, ec * sizeof(TasEnum));
-        memcpy(prog->enums, enums, ec * sizeof(TasEnum));
-        prog->enum_count = ec;
+static void pus_commit_to_prog(ParseUnitState *st, TasProgram *prog) {
+    if (st->sc > 0) {
+        prog->structs = (TasStruct *)tas_arena_alloc(&prog->arena, st->sc * sizeof(TasStruct));
+        memcpy(prog->structs, st->structs, st->sc * sizeof(TasStruct));
+        prog->struct_count = st->sc;
     }
-    if (fc > 0) {
-        prog->fns = (TasFn *)tas_arena_alloc(&prog->arena, fc * sizeof(TasFn));
-        memcpy(prog->fns, fns, fc * sizeof(TasFn));
-        prog->fn_count = fc;
+    if (st->ec > 0) {
+        prog->enums = (TasEnum *)tas_arena_alloc(&prog->arena, st->ec * sizeof(TasEnum));
+        memcpy(prog->enums, st->enums, st->ec * sizeof(TasEnum));
+        prog->enum_count = st->ec;
     }
-    if (tc > 0) {
-        prog->tests = (TasTest *)tas_arena_alloc(&prog->arena, tc * sizeof(TasTest));
-        memcpy(prog->tests, tests, tc * sizeof(TasTest));
-        prog->test_count = tc;
+    if (st->fc > 0) {
+        prog->fns = (TasFn *)tas_arena_alloc(&prog->arena, st->fc * sizeof(TasFn));
+        memcpy(prog->fns, st->fns, st->fc * sizeof(TasFn));
+        prog->fn_count = st->fc;
     }
-    return true;
+    if (st->tc > 0) {
+        prog->tests = (TasTest *)tas_arena_alloc(&prog->arena, st->tc * sizeof(TasTest));
+        memcpy(prog->tests, st->tests, st->tc * sizeof(TasTest));
+        prog->test_count = st->tc;
+    }
+    tas_resolve_types(prog);
+}
+
+bool tas_parse_source(const char *src, size_t len, TasProgram *prog,
+                      char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    ParseUnitState st;
+    memset(&st, 0, sizeof(st));
+    bool ok = parse_source_into_unit(src, len, NULL, prog, &st, err_buf, err_cap);
+    if (ok) pus_commit_to_prog(&st, prog);
+    pus_free(&st);
+    return ok;
+}
+
+bool tas_parse_file(const char *path, TasProgram *prog,
+                    char *err_buf, size_t err_cap) {
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+    ParseUnitState st;
+    memset(&st, 0, sizeof(st));
+    bool ok = parse_file_into_unit(path, prog, &st, err_buf, err_cap);
+    if (ok) pus_commit_to_prog(&st, prog);
+    pus_free(&st);
+    return ok;
 }

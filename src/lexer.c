@@ -60,11 +60,16 @@ static TasTokKind lookup_keyword(const char *s, size_t len) {
             if (memcmp(s, "while", 5) == 0) return TOK_WHILE;
             if (memcmp(s, "match", 5) == 0) return TOK_MATCH;
             if (memcmp(s, "false", 5) == 0) return TOK_FALSE;
+            if (memcmp(s, "break", 5) == 0) return TOK_BREAK;
             break;
         case 6:
             if (memcmp(s, "return", 6) == 0) return TOK_RETURN;
             if (memcmp(s, "become", 6) == 0) return TOK_BECOME;
             if (memcmp(s, "assert", 6) == 0) return TOK_ASSERT;
+            if (memcmp(s, "struct", 6) == 0) return TOK_STRUCT;
+            break;
+        case 8:
+            if (memcmp(s, "continue", 8) == 0) return TOK_CONTINUE;
             break;
         case 9:
             if (memcmp(s, "assert_eq", 9) == 0) return TOK_ASSERT_EQ;

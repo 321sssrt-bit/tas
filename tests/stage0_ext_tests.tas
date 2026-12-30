@@ -1,0 +1,387 @@
+// Phase 0 Stage-0 Language Extensions Test Suite
+// Tests structs, break/continue, else-if, unsigned/bitwise primitives,
+// str/Bytes/Vec/StrVec/StrMap/HashMap APIs, escapes, and compiler ergonomics.
+
+struct Point {
+    x: i64,
+    y: i64,
+    label: str,
+}
+
+struct Container {
+    pt: Point,
+    ops: Vec[i64],
+    code: Bytes,
+    names: StrVec,
+    sym: StrMap,
+    count: i64,
+}
+
+// Forward-referenced struct (used before definition)
+pub fn make_fwd(v: i64) -> FwdBox {
+    FwdBox { val: v, tag: "fwd" }
+}
+
+struct FwdBox {
+    val: i64,
+    tag: str,
+}
+
+pub fn mutate_point(mut p: Point, dx: i64, dy: i64) {
+    p.x += dx
+    p.y -= dy
+    p.label = str.concat(p.label, "!")
+}
+
+pub fn bump_i64(mut n: i64) {
+    n += 10
+}
+
+pub fn emit_inst(mut c: Container, op: i64, inst: i64, name: str) {
+    c.ops.push(op)
+    c.code.push_u32_le(inst)
+    c.names.push(name)
+    c.sym.insert(name, c.count)
+    c.count += 1
+    c.pt.x += op
+}
+
+pub fn sum_vec_by_val(v: Vec[i64]) -> i64 {
+    var s: i64 = 0
+    for i in 0..v.len() { s += v[i] }
+    s
+}
+
+pub fn pass_mut_vec_as_val(mut v: Vec[i64]) -> i64 {
+    v.push(99)
+    sum_vec_by_val(v)
+}
+
+pub fn make_container() -> Container {
+    var c = Container {
+        pt: Point { y: 20, x: 10 },
+        ops: Vec.new(),
+        code: Bytes.with_capacity(16),
+        names: StrVec.new(),
+        sym: StrMap.new(),
+        count: 0,
+    }
+    emit_inst(mut c, 5, 0xD2800540, "movz")
+    emit_inst(mut c, 7, 0xD65F03C0, "ret")
+    return c
+}
+
+test "structs: declaration, literal, omitted defaults, field r/w, mut ref, return, forward ref" {
+    var c = make_container()
+    assert_eq(c.pt.x, 22)
+    assert_eq(c.pt.y, 20)
+    assert_eq(c.pt.label, "")
+    assert_eq(c.count, 2)
+    assert_eq(c.ops.len(), 2)
+    assert_eq(c.ops[0], 5)
+    assert_eq(c.ops[1], 7)
+    assert_eq(c.code.len(), 8)
+    assert_eq(c.code[0], 0x40)
+    assert_eq(c.code[3], 0xD2)
+    assert_eq(c.code[4], 0xC0)
+    assert_eq(c.code[7], 0xD6)
+    assert_eq(c.names[0], "movz")
+    assert_eq(c.names[1], "ret")
+    assert(c.sym.has("movz"))
+    assert(c.sym.has("ret"))
+    assert(!c.sym.has("missing"))
+    assert_eq(c.sym.get("movz"), 0)
+    assert_eq(c.sym.get("ret"), 1)
+    assert_eq(c.sym.get_or("missing", -1), -1)
+
+    // Field index assignment & mut field pass
+    c.ops[0] = 100
+    c.names[1] = "ret_patched"
+    assert_eq(c.ops[0], 100)
+    assert_eq(c.names[1], "ret_patched")
+    bump_i64(mut c.pt.y)
+    assert_eq(c.pt.y, 30)
+    mutate_point(mut c.pt, 3, 5)
+    assert_eq(c.pt.x, 25)
+    assert_eq(c.pt.y, 25)
+    assert_eq(c.pt.label, "!")
+
+    // Value-copy semantics on struct copy
+    var c2 = c
+    c2.ops[0] = 999
+    c2.pt.x = 777
+    assert_eq(c.ops[0], 100)
+    assert_eq(c.pt.x, 25)
+
+    // Forward-declared struct
+    let fb = make_fwd(42)
+    assert_eq(fb.val, 42)
+    assert_eq(fb.tag, "fwd")
+
+    // Passing mut Vec to by-val helper
+    var mv = Vec.new()
+    mv.push(1)
+    assert_eq(pass_mut_vec_as_val(mut mv), 100)
+    assert_eq(mv.len(), 2)
+}
+
+test "break, continue, nested loops, inclusive max, and else if" {
+    // while with continue & break + local containers inside loop
+    var i: i64 = 0
+    var sum: i64 = 0
+    while i < 20 {
+        i += 1
+        var tmp = Vec.new()
+        tmp.push(i)
+        if i % 2 == 0 {
+            continue
+        }
+        if i > 10 {
+            break
+        }
+        sum += tmp[0]
+    }
+    // 1 + 3 + 5 + 7 + 9 = 25
+    assert_eq(sum, 25)
+
+    // for exclusive with break & continue
+    var fsum: i64 = 0
+    for k in 0..100 {
+        if k < 5 { continue }
+        if k == 10 { break }
+        fsum += k
+    }
+    // 5 + 6 + 7 + 8 + 9 = 35
+    assert_eq(fsum, 35)
+
+    // for inclusive at INT64_MAX with continue
+    let imax: i64 = 9223372036854775807
+    var cnt: i64 = 0
+    for k in (imax - 2)..=imax {
+        cnt += 1
+        if k == imax { continue }
+    }
+    assert_eq(cnt, 3)
+
+    // nested loops: inner break only exits inner loop
+    var pairs: i64 = 0
+    for a in 0..4 {
+        for b in 0..10 {
+            if b == 2 { break }
+            pairs += 1
+        }
+    }
+    assert_eq(pairs, 8)
+
+    // else if chain
+    var grade: i64 = 0
+    for score in 0..4 {
+        if score == 0 {
+            grade += 1
+        } else if score == 1 {
+            grade += 10
+        } else if score == 2 {
+            grade += 100
+        } else {
+            grade += 1000
+        }
+    }
+    assert_eq(grade, 1111)
+}
+
+test "bitwise and unsigned 64-bit primitives" {
+    // ushr: logical shift of negative i64 (-1 == 0xFFFF_FFFF_FFFF_FFFF)
+    assert_eq(ushr(-1, 1), 9223372036854775807)
+    assert_eq(ushr(-1, 63), 1)
+    assert_eq(ushr(-1, 64), -1) // shift masked & 63 => 0
+    assert_eq(ushr(0x8000000000000000, 60), 8)
+
+    // ult, ule, ugt, uge
+    assert(ult(0, -1))
+    assert(!ult(-1, 0))
+    assert(ult(9223372036854775807, -9223372036854775807 - 1))
+    assert(ule(-1, -1))
+    assert(ugt(-1, 9223372036854775807))
+    assert(uge(-1, -1))
+    assert(!ugt(5, 5))
+
+    // udiv & umod on values > INT64_MAX
+    assert_eq(udiv(-1, 2), 9223372036854775807)
+    assert_eq(umod(-1, 2), 1)
+    assert_eq(udiv(-1, 10), 1844674407370955161)
+    assert_eq(umod(-1, 10), 5)
+
+    // umulh: (2^64 - 1) * (2^64 - 1) = (2^64 - 2)*2^64 + 1 => hi = -2
+    assert_eq(umulh(-1, -1), -2)
+    assert_eq(umulh(1 << 40, 1 << 40), 1 << 16)
+    assert_eq(umulh(0, -1), 0)
+
+    // clz & ctz (including 0 -> 64)
+    assert_eq(clz(0), 64)
+    assert_eq(ctz(0), 64)
+    assert_eq(clz(1), 63)
+    assert_eq(ctz(1), 0)
+    assert_eq(clz(-1), 0)
+    assert_eq(ctz(-1), 0)
+    assert_eq(clz(0x0010_0000_0000_0000), 11)
+    assert_eq(ctz(0x0010_0000_0000_0000), 52)
+}
+
+test "str, Bytes, Vec, StrVec, HashMap, StrMap primitives and escapes" {
+    // str methods & escapes
+    let s = "hello\x20world"
+    assert_eq(s.len(), 11)
+    assert_eq(s.byte_at(0), 104) // 'h'
+    assert_eq(s.byte_at(5), 32)  // ' '
+    assert_eq(str.slice(s, 0, 5), "hello")
+    assert_eq(str.slice(s, 6, 11), "world")
+    assert_eq(str.slice(s, -5, 2), "he")
+    assert_eq(str.slice(s, 8, 2), "")
+    assert(str.eq("abc", "abc"))
+    assert(!str.eq("abc", "abd"))
+    assert_eq(str.concat("foo", "_bar"), "foo_bar")
+    assert(str.starts_with(s, "hello"))
+    assert(!str.starts_with(s, "world"))
+    assert(str.ends_with(s, "world"))
+    assert(!str.ends_with(s, "hello"))
+    assert_eq(str.from_i64(0), "0")
+    assert_eq(str.from_i64(-123456), "-123456")
+    assert_eq(str.from_i64(-9223372036854775807 - 1), "-9223372036854775808")
+
+    // Bytes little-endian & str/bytes helpers
+    var b = Bytes.new()
+    b.push_str("ELF")
+    assert_eq(str.from_bytes(b), "ELF")
+    b.push(0x7F)
+    b.push_u32_le(0x11223344)
+    b.push_u64_le(0x0102030405060708)
+    assert_eq(b.len(), 16)
+    assert_eq(b[4], 0x44)
+    assert_eq(b[7], 0x11)
+    assert_eq(b[8], 0x08)
+    assert_eq(b[15], 0x01)
+    b.set_u32_le(4, 0xAABBCCDD)
+    assert_eq(b[4], 0xDD)
+    assert_eq(b[7], 0xAA)
+    b.set_u64_le(8, 0x1020304050607080)
+    assert_eq(b[8], 0x80)
+    assert_eq(b[15], 0x10)
+    // Self push_bytes alias safety
+    b.push_bytes(b)
+    assert_eq(b.len(), 32)
+    assert_eq(b[20], 0xDD)
+    assert_eq(b[31], 0x10)
+
+    // Vec.zeroed, pop, clear
+    var v = Vec.zeroed(4)
+    assert_eq(v.len(), 4)
+    assert_eq(v[0], 0)
+    assert_eq(v[3], 0)
+    v[2] = 77
+    v.push(88)
+    assert_eq(v.pop(), 88)
+    assert_eq(v.len(), 4)
+    v.clear()
+    assert_eq(v.len(), 0)
+    v.push(123)
+    assert_eq(v[0], 123)
+
+    // Vec[str] / StrVec
+    var sv: Vec[str] = StrVec.new()
+    sv.push("alpha")
+    sv.push("beta")
+    sv[0] = "ALPHA"
+    assert_eq(sv.len(), 2)
+    assert_eq(sv[0], "ALPHA")
+    assert_eq(sv.pop(), "beta")
+    assert_eq(sv.len(), 1)
+    sv.clear()
+    assert_eq(sv.len(), 0)
+
+    // HashMap.has alias & StrMap
+    var hm = HashMap.new()
+    hm.insert(10, 200)
+    assert(hm.has(10))
+    assert(!hm.has(11))
+
+    var sm = StrMap.with_capacity(4)
+    for k in 0..40 {
+        let key = str.concat("sym_", str.from_i64(k))
+        sm.insert(key, k * 3 + 1)
+    }
+    assert_eq(sm.len(), 40)
+    assert(sm.has("sym_0"))
+    assert(sm.has("sym_39"))
+    assert(!sm.has("sym_40"))
+    assert_eq(sm.get("sym_17"), 52)
+    sm.insert("sym_17", 999)
+    assert_eq(sm.len(), 40)
+    assert_eq(sm.get("sym_17"), 999)
+}
+
+// Entry point for 4-way differential (`tas diff`) and ASan/UBSan verification
+pub fn main() -> i64 {
+    var c = make_container()
+    c.ops[0] = 100
+    c.names[1] = "ret_patched"
+    bump_i64(mut c.pt.y)
+    mutate_point(mut c.pt, 3, 5)
+
+    // Value-copy & self-assign check
+    var c2 = c
+    c2.ops[0] = 999
+    c = c
+    c.ops = c.ops
+
+    // Loop break/continue + local owned container cleanup
+    var sum: i64 = 0
+    var i: i64 = 0
+    while i < 20 {
+        i += 1
+        var tmp = Vec.zeroed(3)
+        tmp[0] = i
+        if i % 2 == 0 { continue }
+        if i > 10 { break }
+        sum += tmp[0]
+    }
+
+    // Unsigned/bitops
+    let ures = ushr(-1, 60) + clz(0) + ctz(0) + udiv(-1, 10) + umod(-1, 10) + umulh(-1, -1)
+    let cmp_bits: i64 = if_cmp_helper()
+
+    // str + Bytes + StrVec + StrMap
+    var b = Bytes.new()
+    b.push_str("TAS")
+    b.push_u32_le(0x11223344)
+    b.push_u64_le(0x0102030405060708)
+    b.set_u32_le(3, 0xAABBCCDD)
+    b.set_u64_le(7, 0x1020304050607080)
+    b.push_bytes(b)
+
+    var sv = StrVec.new()
+    sv.push(str.concat("k_", str.from_i64(-42)))
+    sv.push(str.slice("abcdef", 1, 4))
+    let popped = sv.pop()
+
+    var sm = StrMap.new()
+    sm.insert(sv[0], 1234)
+    sm.insert(popped, 5678)
+
+    println(c.pt.x + c.pt.y + c.ops[0] + c2.ops[0] + sum + cmp_bits + b.len() + b[3] + b[29] + sm.get(popped))
+    println(ures)
+    println(str.concat(sv[0], str.concat(":", popped)))
+    0
+}
+
+pub fn if_cmp_helper() -> i64 {
+    var acc: i64 = 0
+    if ult(0, -1) { acc += 1 }
+    if ule(-1, -1) { acc += 2 }
+    if ugt(-1, 9223372036854775807) { acc += 4 }
+    if uge(5, 5) { acc += 8 }
+    if str.starts_with("hello", "he") && str.ends_with("hello", "lo") && str.eq("a", "a") {
+        acc += 16
+    }
+    acc
+}
+

@@ -100,3 +100,24 @@ TasEnum *tas_find_enum(const TasProgram *prog, const char *name) {
     }
     return NULL;
 }
+
+TasStruct *tas_find_struct(const TasProgram *prog, const char *name) {
+    if (!prog || !name) return NULL;
+    for (size_t i = 0; i < prog->struct_count; i++) {
+        if (strcmp(prog->structs[i].name, name) == 0) {
+            return &prog->structs[i];
+        }
+    }
+    return NULL;
+}
+
+const TasStructField *tas_find_struct_field(const TasStruct *st, const char *name, size_t *out_idx) {
+    if (!st || !name) return NULL;
+    for (size_t i = 0; i < st->field_count; i++) {
+        if (strcmp(st->fields[i].name, name) == 0) {
+            if (out_idx) *out_idx = i;
+            return &st->fields[i];
+        }
+    }
+    return NULL;
+}

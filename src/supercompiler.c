@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* =========================================================================
  * Trace Logging
@@ -58,10 +60,17 @@ static bool stmt_mentions_var(const TasStmt *s, const char *name) {
         case TAS_STMT_ASSIGN:
             return strcmp(s->u.assign_s.name, name) == 0 ||
                    expr_mentions_var(s->u.assign_s.value, name);
+        case TAS_STMT_FIELD_ASSIGN:
+            return expr_mentions_var(s->u.field_assign_s.target, name) ||
+                   expr_mentions_var(s->u.field_assign_s.value, name);
         case TAS_STMT_INDEX_ASSIGN:
-            return strcmp(s->u.index_assign_s.base_name, name) == 0 ||
+            return (s->u.index_assign_s.base_name && strcmp(s->u.index_assign_s.base_name, name) == 0) ||
+                   expr_mentions_var(s->u.index_assign_s.base_expr, name) ||
                    expr_mentions_var(s->u.index_assign_s.index, name) ||
                    expr_mentions_var(s->u.index_assign_s.value, name);
+        case TAS_STMT_BREAK:
+        case TAS_STMT_CONTINUE:
+            return false;
         case TAS_STMT_IF:
             return expr_mentions_var(s->u.if_s.cond, name) ||
                    block_mentions_var(&s->u.if_s.then_b, name) ||
@@ -178,6 +187,11 @@ static bool expr_mentions_var(const TasExpr *e, const char *name) {
         case TAS_EXPR_INDEX:
             return expr_mentions_var(e->u.index.base, name) ||
                    expr_mentions_var(e->u.index.index, name);
+        case TAS_EXPR_STRUCT_LIT:
+            for (size_t i = 0; i < e->u.struct_lit.init_count; i++) {
+                if (expr_mentions_var(e->u.struct_lit.inits[i].value, name)) return true;
+            }
+            return false;
         case TAS_EXPR_MATCH:
             if (expr_mentions_var(e->u.match_expr.scrutinee, name)) return true;
             for (size_t i = 0; i < e->u.match_expr.arm_count; i++) {
@@ -252,7 +266,12 @@ static void stmt_scan_dynamic(const TasStmt *s, bool *uses_args, bool *uses_io) 
     switch (s->kind) {
         case TAS_STMT_LET:          expr_scan_dynamic(s->u.let_s.init, uses_args, uses_io); break;
         case TAS_STMT_ASSIGN:       expr_scan_dynamic(s->u.assign_s.value, uses_args, uses_io); break;
+        case TAS_STMT_FIELD_ASSIGN:
+            expr_scan_dynamic(s->u.field_assign_s.target, uses_args, uses_io);
+            expr_scan_dynamic(s->u.field_assign_s.value, uses_args, uses_io);
+            break;
         case TAS_STMT_INDEX_ASSIGN:
+            expr_scan_dynamic(s->u.index_assign_s.base_expr, uses_args, uses_io);
             expr_scan_dynamic(s->u.index_assign_s.index, uses_args, uses_io);
             expr_scan_dynamic(s->u.index_assign_s.value, uses_args, uses_io);
             break;
@@ -302,7 +321,8 @@ static void expr_scan_dynamic(const TasExpr *e, bool *uses_args, bool *uses_io) 
         case TAS_EXPR_METHOD_CALL:
             if (is_var(e->u.method_call.receiver, "args") &&
                 (strcmp(e->u.method_call.method, "count") == 0 ||
-                 strcmp(e->u.method_call.method, "i64") == 0)) {
+                 strcmp(e->u.method_call.method, "i64") == 0 ||
+                 strcmp(e->u.method_call.method, "str") == 0)) {
                 *uses_args = true;
             }
             if (is_field_on(e->u.method_call.receiver, "std", "io")) {
@@ -326,6 +346,13 @@ static void expr_scan_dynamic(const TasExpr *e, bool *uses_args, bool *uses_io) 
         case TAS_EXPR_INDEX:
             expr_scan_dynamic(e->u.index.base, uses_args, uses_io);
             expr_scan_dynamic(e->u.index.index, uses_args, uses_io);
+            break;
+        case TAS_EXPR_FIELD:
+            expr_scan_dynamic(e->u.field.receiver, uses_args, uses_io);
+            break;
+        case TAS_EXPR_STRUCT_LIT:
+            for (size_t i = 0; i < e->u.struct_lit.init_count; i++)
+                expr_scan_dynamic(e->u.struct_lit.inits[i].value, uses_args, uses_io);
             break;
         case TAS_EXPR_MATCH:
             expr_scan_dynamic(e->u.match_expr.scrutinee, uses_args, uses_io);
@@ -1177,6 +1204,7 @@ static void qsort_audit_block(const TasBlock *b, QsortAudit *qa) {
             const TasStmt *w1 = b->stmts[i + 1];
             const TasStmt *w2 = b->stmts[i + 2];
             if (w1->kind == TAS_STMT_INDEX_ASSIGN &&
+                w1->u.index_assign_s.base_name &&
                 strcmp(w1->u.index_assign_s.base_name, qa->vec_name) == 0 &&
                 is_var(w1->u.index_assign_s.index, ix) &&
                 w1->u.index_assign_s.value->kind == TAS_EXPR_INDEX &&
@@ -1185,6 +1213,7 @@ static void qsort_audit_block(const TasBlock *b, QsortAudit *qa) {
                 const char *iy = w1->u.index_assign_s.value->u.index.index->u.var_name;
                 if (strcmp(ix, iy) != 0 &&
                     w2->kind == TAS_STMT_INDEX_ASSIGN &&
+                    w2->u.index_assign_s.base_name &&
                     strcmp(w2->u.index_assign_s.base_name, qa->vec_name) == 0 &&
                     is_var(w2->u.index_assign_s.index, iy) &&
                     is_var(w2->u.index_assign_s.value, tmp_v)) {
@@ -1210,7 +1239,8 @@ static void qsort_audit_block(const TasBlock *b, QsortAudit *qa) {
             case TAS_STMT_INDEX_ASSIGN:
                 /* Any write to `a` outside a genuine 2-element swap invalidates quicksort! */
                 qa->total_index_writes++;
-                if (strcmp(s->u.index_assign_s.base_name, qa->vec_name) == 0) {
+                if (s->u.index_assign_s.base_name &&
+                    strcmp(s->u.index_assign_s.base_name, qa->vec_name) == 0) {
                     qa->impure = true;
                 }
                 break;
@@ -1333,8 +1363,10 @@ static bool block_collect_vec_reads(const TasBlock *b, size_t start_idx, const c
                     return false;
                 break;
             case TAS_STMT_INDEX_ASSIGN:
-                if (strcmp(s->u.index_assign_s.base_name, vname) == 0) return false;
-                if (!expr_collect_vec_reads(s->u.index_assign_s.index, vname, out_idxs, out_count) ||
+                if (s->u.index_assign_s.base_name &&
+                    strcmp(s->u.index_assign_s.base_name, vname) == 0) return false;
+                if (!expr_collect_vec_reads(s->u.index_assign_s.base_expr, vname, out_idxs, out_count) ||
+                    !expr_collect_vec_reads(s->u.index_assign_s.index, vname, out_idxs, out_count) ||
                     !expr_collect_vec_reads(s->u.index_assign_s.value, vname, out_idxs, out_count))
                     return false;
                 break;
@@ -1481,8 +1513,13 @@ static bool block_mutates_expr_vars(const TasBlock *b, size_t start_idx, const T
                     expr_has_mut_call_to_expr_vars(s->u.for_s.end, target_e)) return true;
                 if (block_mutates_expr_vars(&s->u.for_s.body, 0, target_e)) return true;
                 break;
+            case TAS_STMT_FIELD_ASSIGN:
+                if (expr_has_mut_call_to_expr_vars(s->u.field_assign_s.target, target_e) ||
+                    expr_has_mut_call_to_expr_vars(s->u.field_assign_s.value, target_e)) return true;
+                break;
             case TAS_STMT_INDEX_ASSIGN:
-                if (expr_has_mut_call_to_expr_vars(s->u.index_assign_s.index, target_e) ||
+                if (expr_has_mut_call_to_expr_vars(s->u.index_assign_s.base_expr, target_e) ||
+                    expr_has_mut_call_to_expr_vars(s->u.index_assign_s.index, target_e) ||
                     expr_has_mut_call_to_expr_vars(s->u.index_assign_s.value, target_e)) return true;
                 break;
             case TAS_STMT_ASSERT:
@@ -1861,6 +1898,7 @@ static void clip_optimize_block(TasProgram *prog, TasFn *cur_fn, TasBlock *b, Ta
                             const TasStmt *step = wj->u.while_s.body.stmts[1];
                             /* STRICT: must write literal 1 (NOT 0!) and step by p */
                             ok = mark->kind == TAS_STMT_INDEX_ASSIGN &&
+                                 mark->u.index_assign_s.base_name &&
                                  strcmp(mark->u.index_assign_s.base_name, arr) == 0 &&
                                  is_var(mark->u.index_assign_s.index, j_var) &&
                                  is_int_lit(mark->u.index_assign_s.value, 1) &&
@@ -2583,9 +2621,12 @@ typedef enum {
     VAL_BOOL,
     VAL_STR,
     VAL_VEC_I64,
+    VAL_VEC_STR,
     VAL_BYTES,
     VAL_ENUM,
+    VAL_STRUCT,
     VAL_HASHMAP,
+    VAL_STRMAP,
     VAL_BINARY_HEAP,
     VAL_JSON_DOC,
 } ValKind;
@@ -2595,6 +2636,12 @@ typedef struct PeVec {
     size_t   len;
     size_t   cap;
 } PeVec;
+
+typedef struct PeStrVec {
+    const char **data;
+    size_t       len;
+    size_t       cap;
+} PeStrVec;
 
 typedef struct PeBytes {
     uint8_t *data;
@@ -2614,6 +2661,18 @@ typedef struct PeHashMap {
     size_t     len;
     size_t     used; /* occupied + tombstones */
 } PeHashMap;
+
+typedef struct PeStrMapSlot {
+    const char *key;
+    int64_t     val;
+    uint8_t     state; /* 0 = empty, 1 = occupied */
+} PeStrMapSlot;
+
+typedef struct PeStrMap {
+    PeStrMapSlot *slots;
+    size_t        cap;
+    size_t        len;
+} PeStrMap;
 
 typedef struct PeBinaryHeap {
     int64_t *data;
@@ -2645,6 +2704,12 @@ typedef struct PeEnumObj {
     PeVal      *fields;
 } PeEnumObj;
 
+typedef struct PeStructObj {
+    const TasStruct *def;
+    size_t           field_count;
+    PeVal           *fields;
+} PeStructObj;
+
 struct PeVal {
     ValKind kind;
     union {
@@ -2652,9 +2717,12 @@ struct PeVal {
         bool          b;
         const char   *str;
         PeVec        *vec;
+        PeStrVec     *svec;
         PeBytes      *bytes;
         PeEnumObj    *en;
+        PeStructObj  *st;
         PeHashMap    *map;
+        PeStrMap     *smap;
         PeBinaryHeap *heap;
         PeJsonDoc    *jdoc;
     } u;
@@ -2671,13 +2739,13 @@ static inline PeVal *pe_slot(PeBinding *b) {
     return b->ref ? b->ref : &b->val;
 }
 
-#define PE_MAX_VARS   512
-#define PE_MAX_DEPTH  128
+#define PE_MAX_VARS   4096
+#define PE_MAX_DEPTH  512
 #define PE_STEP_LIMIT 200000000ULL
 
 typedef struct PeAllocNode {
     struct PeAllocNode *next;
-    int kind; /* 0 = vec, 1 = bytes, 2 = enum */
+    int kind; /* 0=vec,1=bytes,2=enum,3=raw/str,4=map,5=heap,6=jdoc,7=svec,8=smap,9=struct */
     void *ptr;
 } PeAllocNode;
 
@@ -2692,6 +2760,8 @@ typedef struct {
     int64_t           clock_ms;
     bool              in_det;
     bool              returned;
+    bool              broke;
+    bool              continued;
     PeVal             ret_val;
     bool              failed;
     PeAllocNode      *allocs;
@@ -2747,6 +2817,18 @@ static void pe_free_allocs(PeCtx *ctx) {
             for (size_t i = 0; i < d->entry_count; i++) free(d->entries[i].key);
             free(d->entries);
             free(d);
+        } else if (cur->kind == 7) {
+            PeStrVec *sv = (PeStrVec *)cur->ptr;
+            free(sv->data);
+            free(sv);
+        } else if (cur->kind == 8) {
+            PeStrMap *sm = (PeStrMap *)cur->ptr;
+            free(sm->slots);
+            free(sm);
+        } else if (cur->kind == 9) {
+            PeStructObj *st = (PeStructObj *)cur->ptr;
+            free(st->fields);
+            free(st);
         }
         free(cur);
         cur = next;
@@ -2992,6 +3074,72 @@ static bool pe_map_remove(PeHashMap *m, int64_t k) {
         if (m->slots[idx].state == 1 && m->slots[idx].key == k) {
             m->slots[idx].state = 2;
             m->len--;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static size_t pe_hash_str(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            h ^= (uint64_t)*p;
+            h *= 1099511628211ULL;
+        }
+    }
+    return (size_t)h;
+}
+
+static void pe_strmap_rehash(PeStrMap *m, size_t new_cap) {
+    size_t cap = 16;
+    while (cap < new_cap) cap *= 2;
+    PeStrMapSlot *ns = (PeStrMapSlot *)calloc(cap, sizeof(PeStrMapSlot));
+    size_t mask = cap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            size_t idx = pe_hash_str(m->slots[i].key) & mask;
+            while (ns[idx].state == 1) idx = (idx + 1) & mask;
+            ns[idx] = m->slots[i];
+        }
+    }
+    free(m->slots);
+    m->slots = ns;
+    m->cap = cap;
+}
+
+static void pe_strmap_insert(PeStrMap *m, const char *k, int64_t v) {
+    if (!k) k = "";
+    if (m->cap == 0 || (m->len + 1) * 10 >= m->cap * 7) {
+        pe_strmap_rehash(m, m->cap ? m->cap * 2 : 16);
+    }
+    size_t mask = m->cap - 1;
+    size_t idx = pe_hash_str(k) & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) {
+            m->slots[idx].key = k;
+            m->slots[idx].val = v;
+            m->slots[idx].state = 1;
+            m->len++;
+            return;
+        }
+        if (strcmp(m->slots[idx].key, k) == 0) {
+            m->slots[idx].val = v;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static bool pe_strmap_find(const PeStrMap *m, const char *k, int64_t *out_v) {
+    if (!k) k = "";
+    if (m->cap == 0) return false;
+    size_t mask = m->cap - 1;
+    size_t idx = pe_hash_str(k) & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) return false;
+        if (strcmp(m->slots[idx].key, k) == 0) {
+            if (out_v) *out_v = m->slots[idx].val;
             return true;
         }
         idx = (idx + 1) & mask;
@@ -3468,7 +3616,155 @@ static PeVal pe_clone_val(PeCtx *ctx, PeVal v) {
         out.u.heap = dst;
         return out;
     }
+    if (v.kind == VAL_VEC_STR && v.u.svec) {
+        PeStrVec *src = v.u.svec;
+        PeStrVec *dst = (PeStrVec *)calloc(1, sizeof(PeStrVec));
+        dst->len = src->len;
+        dst->cap = src->len;
+        if (src->len > 0) {
+            dst->data = (const char **)malloc(src->len * sizeof(const char *));
+            memcpy(dst->data, src->data, src->len * sizeof(const char *));
+        }
+        pe_track_alloc(ctx, 7, dst);
+        PeVal out;
+        out.kind = VAL_VEC_STR;
+        out.u.svec = dst;
+        return out;
+    }
+    if (v.kind == VAL_STRMAP && v.u.smap) {
+        PeStrMap *src = v.u.smap;
+        PeStrMap *dst = (PeStrMap *)calloc(1, sizeof(PeStrMap));
+        dst->cap = src->cap;
+        dst->len = src->len;
+        if (src->cap > 0) {
+            dst->slots = (PeStrMapSlot *)malloc(src->cap * sizeof(PeStrMapSlot));
+            memcpy(dst->slots, src->slots, src->cap * sizeof(PeStrMapSlot));
+        }
+        pe_track_alloc(ctx, 8, dst);
+        PeVal out;
+        out.kind = VAL_STRMAP;
+        out.u.smap = dst;
+        return out;
+    }
+    if (v.kind == VAL_STRUCT && v.u.st) {
+        PeStructObj *src = v.u.st;
+        PeStructObj *dst = (PeStructObj *)calloc(1, sizeof(PeStructObj));
+        dst->def = src->def;
+        dst->field_count = src->field_count;
+        if (src->field_count > 0) {
+            dst->fields = (PeVal *)malloc(src->field_count * sizeof(PeVal));
+            for (size_t i = 0; i < src->field_count; i++) {
+                dst->fields[i] = pe_clone_val(ctx, src->fields[i]);
+            }
+        }
+        pe_track_alloc(ctx, 9, dst);
+        PeVal out;
+        out.kind = VAL_STRUCT;
+        out.u.st = dst;
+        return out;
+    }
     return v;
+}
+
+static PeVal pe_default_val(PeCtx *ctx, TasType ty) {
+    PeVal v;
+    memset(&v, 0, sizeof(v));
+    switch (ty.kind) {
+        case TAS_TY_I64:
+        case TAS_TY_UNKNOWN:
+            v.kind = VAL_I64; v.u.i64 = 0; return v;
+        case TAS_TY_BOOL:
+            v.kind = VAL_BOOL; v.u.b = false; return v;
+        case TAS_TY_STR:
+            v.kind = VAL_STR; v.u.str = ""; return v;
+        case TAS_TY_VEC_I64: {
+            PeVec *vec = (PeVec *)calloc(1, sizeof(PeVec));
+            pe_track_alloc(ctx, 0, vec);
+            v.kind = VAL_VEC_I64; v.u.vec = vec; return v;
+        }
+        case TAS_TY_VEC_STR: {
+            PeStrVec *sv = (PeStrVec *)calloc(1, sizeof(PeStrVec));
+            pe_track_alloc(ctx, 7, sv);
+            v.kind = VAL_VEC_STR; v.u.svec = sv; return v;
+        }
+        case TAS_TY_BYTES: {
+            PeBytes *by = (PeBytes *)calloc(1, sizeof(PeBytes));
+            pe_track_alloc(ctx, 1, by);
+            v.kind = VAL_BYTES; v.u.bytes = by; return v;
+        }
+        case TAS_TY_HASHMAP: {
+            PeHashMap *mp = (PeHashMap *)calloc(1, sizeof(PeHashMap));
+            pe_track_alloc(ctx, 4, mp);
+            v.kind = VAL_HASHMAP; v.u.map = mp; return v;
+        }
+        case TAS_TY_STRMAP: {
+            PeStrMap *sm = (PeStrMap *)calloc(1, sizeof(PeStrMap));
+            pe_track_alloc(ctx, 8, sm);
+            v.kind = VAL_STRMAP; v.u.smap = sm; return v;
+        }
+        case TAS_TY_BINARY_HEAP: {
+            PeBinaryHeap *hp = (PeBinaryHeap *)calloc(1, sizeof(PeBinaryHeap));
+            pe_track_alloc(ctx, 5, hp);
+            v.kind = VAL_BINARY_HEAP; v.u.heap = hp; return v;
+        }
+        case TAS_TY_JSON_DOC: {
+            PeJsonDoc *jd = (PeJsonDoc *)calloc(1, sizeof(PeJsonDoc));
+            pe_track_alloc(ctx, 6, jd);
+            v.kind = VAL_JSON_DOC; v.u.jdoc = jd; return v;
+        }
+        case TAS_TY_STRUCT: {
+            const TasStruct *def = tas_find_struct(ctx->prog, ty.enum_name);
+            PeStructObj *st = (PeStructObj *)calloc(1, sizeof(PeStructObj));
+            st->def = def;
+            if (def && def->field_count > 0) {
+                st->field_count = def->field_count;
+                st->fields = (PeVal *)malloc(def->field_count * sizeof(PeVal));
+                for (size_t i = 0; i < def->field_count; i++) {
+                    st->fields[i] = pe_default_val(ctx, def->fields[i].type);
+                }
+            }
+            pe_track_alloc(ctx, 9, st);
+            v.kind = VAL_STRUCT; v.u.st = st; return v;
+        }
+        default:
+            v.kind = VAL_VOID; v.u.i64 = 0; return v;
+    }
+}
+
+static PeVal *pe_resolve_lvalue_slot(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
+    if (!e) return NULL;
+    if (e->kind == TAS_EXPR_VAR) {
+        PeBinding *b = pe_find_var(ctx, e->u.var_name, frame_base);
+        return b ? pe_slot(b) : NULL;
+    }
+    if (e->kind == TAS_EXPR_FIELD) {
+        PeVal *base = pe_resolve_lvalue_slot(ctx, e->u.field.receiver, frame_base);
+        if (!base || base->kind != VAL_STRUCT || !base->u.st || !base->u.st->def) return NULL;
+        size_t fidx = 0;
+        if (!tas_find_struct_field(base->u.st->def, e->u.field.field, &fidx)) return NULL;
+        return &base->u.st->fields[fidx];
+    }
+    return NULL;
+}
+
+static char *pe_alloc_str_copy(PeCtx *ctx, const char *s, size_t len) {
+    char *out = (char *)malloc(len + 1);
+    if (len > 0) memcpy(out, s, len);
+    out[len] = '\0';
+    pe_track_alloc(ctx, 3, out);
+    return out;
+}
+
+static void pe_bytes_append(PeBytes *by, const uint8_t *src, size_t n) {
+    if (n == 0) return;
+    if (by->len + n > by->cap) {
+        size_t nc = by->cap ? by->cap * 2 : 16;
+        while (nc < by->len + n) nc *= 2;
+        by->data = (uint8_t *)realloc(by->data, nc);
+        by->cap = nc;
+    }
+    memcpy(by->data + by->len, src, n);
+    by->len += n;
 }
 
 static void pe_push_var(PeCtx *ctx, const char *name, PeVal val) {
@@ -3512,7 +3808,7 @@ static bool pe_is_truthy(PeVal v) {
 }
 
 static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
-    if (ctx->failed || ctx->returned) return;
+    if (ctx->failed || ctx->returned || ctx->broke || ctx->continued) return;
     if (++ctx->steps > PE_STEP_LIMIT) {
         pe_fail(ctx, s->line, "compile-time evaluation step limit exceeded");
         return;
@@ -3522,8 +3818,8 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
         case TAS_STMT_LET: {
             PeVal v = pe_eval_expr(ctx, s->u.let_s.init, frame_base);
             if (!ctx->failed) {
-                /* Value-copy semantics for Vec/Bytes on variable binding */
-                if (s->u.let_s.init->kind == TAS_EXPR_VAR) {
+                /* Value-copy semantics for containers/structs on variable or field copy */
+                if (s->u.let_s.init->kind == TAS_EXPR_VAR || s->u.let_s.init->kind == TAS_EXPR_FIELD) {
                     v = pe_clone_val(ctx, v);
                 }
                 pe_push_var(ctx, s->u.let_s.name, v);
@@ -3541,7 +3837,30 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
             PeVal *slot = pe_slot(b);
             switch (s->u.assign_s.op) {
                 case TAS_ASSIGN_EQ:
-                    if (s->u.assign_s.value->kind == TAS_EXPR_VAR) {
+                    if (s->u.assign_s.value->kind == TAS_EXPR_VAR ||
+                        s->u.assign_s.value->kind == TAS_EXPR_FIELD) {
+                        rhs = pe_clone_val(ctx, rhs);
+                    }
+                    *slot = rhs;
+                    break;
+                case TAS_ASSIGN_ADD: slot->u.i64 = (int64_t)((uint64_t)slot->u.i64 + (uint64_t)rhs.u.i64); break;
+                case TAS_ASSIGN_SUB: slot->u.i64 = (int64_t)((uint64_t)slot->u.i64 - (uint64_t)rhs.u.i64); break;
+                case TAS_ASSIGN_MUL: slot->u.i64 = (int64_t)((uint64_t)slot->u.i64 * (uint64_t)rhs.u.i64); break;
+            }
+            break;
+        }
+        case TAS_STMT_FIELD_ASSIGN: {
+            PeVal *slot = pe_resolve_lvalue_slot(ctx, s->u.field_assign_s.target, frame_base);
+            if (!slot) {
+                pe_fail(ctx, s->line, "invalid field assignment target");
+                return;
+            }
+            PeVal rhs = pe_eval_expr(ctx, s->u.field_assign_s.value, frame_base);
+            if (ctx->failed) return;
+            switch (s->u.field_assign_s.op) {
+                case TAS_ASSIGN_EQ:
+                    if (s->u.field_assign_s.value->kind == TAS_EXPR_VAR ||
+                        s->u.field_assign_s.value->kind == TAS_EXPR_FIELD) {
                         rhs = pe_clone_val(ctx, rhs);
                     }
                     *slot = rhs;
@@ -3553,15 +3872,20 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
             break;
         }
         case TAS_STMT_INDEX_ASSIGN: {
-            PeBinding *b = pe_find_var(ctx, s->u.index_assign_s.base_name, frame_base);
-            if (!b) {
-                pe_fail(ctx, s->line, "undefined container '%s'", s->u.index_assign_s.base_name);
+            PeVal *slot = NULL;
+            if (s->u.index_assign_s.base_expr) {
+                slot = pe_resolve_lvalue_slot(ctx, s->u.index_assign_s.base_expr, frame_base);
+            } else if (s->u.index_assign_s.base_name) {
+                PeBinding *b = pe_find_var(ctx, s->u.index_assign_s.base_name, frame_base);
+                slot = b ? pe_slot(b) : NULL;
+            }
+            if (!slot) {
+                pe_fail(ctx, s->line, "undefined container in index assignment");
                 return;
             }
             PeVal idx = pe_eval_expr(ctx, s->u.index_assign_s.index, frame_base);
             PeVal val = pe_eval_expr(ctx, s->u.index_assign_s.value, frame_base);
             if (ctx->failed) return;
-            PeVal *slot = pe_slot(b);
             if (slot->kind == VAL_VEC_I64) {
                 PeVec *v = slot->u.vec;
                 if (idx.u.i64 < 0 || (size_t)idx.u.i64 >= v->len) {
@@ -3570,6 +3894,14 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
                     return;
                 }
                 v->data[idx.u.i64] = val.u.i64;
+            } else if (slot->kind == VAL_VEC_STR) {
+                PeStrVec *sv = slot->u.svec;
+                if (idx.u.i64 < 0 || (size_t)idx.u.i64 >= sv->len) {
+                    pe_fail(ctx, s->line, "StrVec index %" PRId64 " out of bounds (len=%zu)",
+                            idx.u.i64, sv->len);
+                    return;
+                }
+                sv->data[idx.u.i64] = val.u.str ? val.u.str : "";
             } else if (slot->kind == VAL_BYTES) {
                 PeBytes *by = slot->u.bytes;
                 if (idx.u.i64 < 0 || (size_t)idx.u.i64 >= by->len) {
@@ -3579,11 +3911,16 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
                 }
                 by->data[idx.u.i64] = (uint8_t)(val.u.i64 & 0xFF);
             } else {
-                pe_fail(ctx, s->line, "cannot index-assign non-container '%s'",
-                        s->u.index_assign_s.base_name);
+                pe_fail(ctx, s->line, "cannot index-assign non-container");
             }
             break;
         }
+        case TAS_STMT_BREAK:
+            ctx->broke = true;
+            break;
+        case TAS_STMT_CONTINUE:
+            ctx->continued = true;
+            break;
         case TAS_STMT_IF: {
             PeVal c = pe_eval_expr(ctx, s->u.if_s.cond, frame_base);
             if (ctx->failed) return;
@@ -3603,6 +3940,8 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
                 PeVal c = pe_eval_expr(ctx, s->u.while_s.cond, frame_base);
                 if (ctx->failed || !pe_is_truthy(c)) break;
                 (void)pe_eval_block(ctx, &s->u.while_s.body, frame_base);
+                if (ctx->broke) { ctx->broke = false; break; }
+                if (ctx->continued) { ctx->continued = false; continue; }
             }
             break;
         }
@@ -3610,7 +3949,7 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
             PeVal st = pe_eval_expr(ctx, s->u.for_s.start, frame_base);
             PeVal en = pe_eval_expr(ctx, s->u.for_s.end, frame_base);
             if (ctx->failed) return;
-            int64_t hi = s->u.for_s.inclusive ? en.u.i64 : en.u.i64 - 1;
+            bool go = s->u.for_s.inclusive ? (st.u.i64 <= en.u.i64) : (st.u.i64 < en.u.i64);
             size_t saved = ctx->var_count;
             ctx->scope_depth++;
             PeVal iv;
@@ -3618,13 +3957,23 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
             iv.u.i64 = st.u.i64;
             pe_push_var(ctx, s->u.for_s.var_name, iv);
             size_t slot = ctx->var_count - 1;
-            for (int64_t i = st.u.i64; i <= hi && !ctx->failed && !ctx->returned; i++) {
+            int64_t i = st.u.i64;
+            while (go && !ctx->failed && !ctx->returned) {
                 if (++ctx->steps > PE_STEP_LIMIT) {
                     pe_fail(ctx, s->line, "for loop exceeded compile-time step limit");
                     break;
                 }
                 ctx->vars[slot].val.u.i64 = i;
                 (void)pe_eval_block(ctx, &s->u.for_s.body, frame_base);
+                if (ctx->broke) { ctx->broke = false; break; }
+                if (ctx->continued) { ctx->continued = false; }
+                if (s->u.for_s.inclusive) {
+                    if (i == en.u.i64) break;
+                    i = (int64_t)((uint64_t)i + 1ULL);
+                } else {
+                    i = (int64_t)((uint64_t)i + 1ULL);
+                    go = (i < en.u.i64);
+                }
             }
             pe_pop_scope(ctx, saved);
             ctx->scope_depth--;
@@ -3636,6 +3985,11 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
             rv.u.i64 = 0;
             if (s->u.return_s.value) {
                 rv = pe_eval_expr(ctx, s->u.return_s.value, frame_base);
+                if (!ctx->failed &&
+                    (s->u.return_s.value->kind == TAS_EXPR_VAR ||
+                     s->u.return_s.value->kind == TAS_EXPR_FIELD)) {
+                    rv = pe_clone_val(ctx, rv);
+                }
             }
             if (!ctx->failed) {
                 ctx->returned = true;
@@ -3651,15 +4005,13 @@ static void pe_eval_stmt(PeCtx *ctx, const TasStmt *s, size_t frame_base) {
                 pe_fail(ctx, s->line, "undefined function '%s' in become", s->u.become_s.callee);
                 return;
             }
-            PeVal args[32];
-            PeVal *mut_slots[32];
-            for (size_t i = 0; i < s->u.become_s.arg_count && i < 32; i++) {
+            PeVal args[64];
+            PeVal *mut_slots[64];
+            for (size_t i = 0; i < s->u.become_s.arg_count && i < 64; i++) {
                 args[i] = pe_eval_expr(ctx, s->u.become_s.args[i].expr, frame_base);
-                PeBinding *tb = (s->u.become_s.args[i].is_mut &&
-                                 s->u.become_s.args[i].expr->kind == TAS_EXPR_VAR)
-                    ? pe_find_var(ctx, s->u.become_s.args[i].expr->u.var_name, frame_base)
+                mut_slots[i] = s->u.become_s.args[i].is_mut
+                    ? pe_resolve_lvalue_slot(ctx, s->u.become_s.args[i].expr, frame_base)
                     : NULL;
-                mut_slots[i] = tb ? pe_slot(tb) : NULL;
                 if (ctx->failed) return;
             }
             PeVal rv = pe_call_fn(ctx, callee, args, mut_slots, s->u.become_s.arg_count);
@@ -3909,10 +4261,10 @@ static PeVal pe_eval_block(PeCtx *ctx, const TasBlock *b, size_t frame_base) {
     last.kind = VAL_VOID;
     last.u.i64 = 0;
 
-    for (size_t i = 0; i < b->count && !ctx->failed && !ctx->returned; i++) {
+    for (size_t i = 0; i < b->count && !ctx->failed && !ctx->returned && !ctx->broke && !ctx->continued; i++) {
         pe_eval_stmt(ctx, b->stmts[i], frame_base);
     }
-    if (!ctx->failed && !ctx->returned && b->tail_expr) {
+    if (!ctx->failed && !ctx->returned && !ctx->broke && !ctx->continued && b->tail_expr) {
         last = pe_eval_expr(ctx, b->tail_expr, frame_base);
     }
     pe_pop_scope(ctx, saved);
@@ -4013,7 +4365,8 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
             return res;
         }
         case TAS_EXPR_CALL: {
-            if (strcmp(e->u.call.callee, "println") == 0 && e->u.call.arg_count == 1) {
+            const char *callee = e->u.call.callee;
+            if (strcmp(callee, "println") == 0 && e->u.call.arg_count == 1) {
                 PeVal v = pe_eval_expr(ctx, e->u.call.args[0].expr, frame_base);
                 if (ctx->failed) return res;
                 if (v.kind == VAL_I64) {
@@ -4021,7 +4374,8 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                     int n = snprintf(buf, sizeof(buf), "%" PRId64 "\n", v.u.i64);
                     pe_stdout_append(ctx->res, buf, (size_t)n);
                 } else if (v.kind == VAL_STR) {
-                    pe_stdout_append(ctx->res, v.u.str, strlen(v.u.str));
+                    const char *s = v.u.str ? v.u.str : "";
+                    pe_stdout_append(ctx->res, s, strlen(s));
                     pe_stdout_append(ctx->res, "\n", 1);
                 } else if (v.kind == VAL_BOOL) {
                     const char *s = v.u.b ? "true\n" : "false\n";
@@ -4029,20 +4383,64 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                 }
                 return res;
             }
-            const TasFn *fn = tas_find_fn(ctx->prog, e->u.call.callee);
-            if (!fn) {
-                pe_fail(ctx, e->line, "undefined function '%s'", e->u.call.callee);
+            /* Bitwise & unsigned 64-bit primitives */
+            if (e->u.call.arg_count == 1 && (strcmp(callee, "clz") == 0 || strcmp(callee, "ctz") == 0)) {
+                PeVal a = pe_eval_expr(ctx, e->u.call.args[0].expr, frame_base);
+                if (ctx->failed) return res;
+                uint64_t u = (uint64_t)a.u.i64;
+                res.kind = VAL_I64;
+                if (strcmp(callee, "clz") == 0) {
+                    res.u.i64 = (u == 0ULL) ? 64 : (int64_t)__builtin_clzll(u);
+                } else {
+                    res.u.i64 = (u == 0ULL) ? 64 : (int64_t)__builtin_ctzll(u);
+                }
                 return res;
             }
-            PeVal args[32];
-            PeVal *mut_slots[32];
-            for (size_t i = 0; i < e->u.call.arg_count && i < 32; i++) {
+            if (e->u.call.arg_count == 2) {
+                bool is_u2 = (strcmp(callee, "ushr") == 0 || strcmp(callee, "ult") == 0 ||
+                              strcmp(callee, "ule") == 0  || strcmp(callee, "ugt") == 0 ||
+                              strcmp(callee, "uge") == 0  || strcmp(callee, "udiv") == 0 ||
+                              strcmp(callee, "umod") == 0 || strcmp(callee, "umulh") == 0);
+                if (is_u2) {
+                    PeVal va = pe_eval_expr(ctx, e->u.call.args[0].expr, frame_base);
+                    PeVal vb = pe_eval_expr(ctx, e->u.call.args[1].expr, frame_base);
+                    if (ctx->failed) return res;
+                    uint64_t ua = (uint64_t)va.u.i64, ub = (uint64_t)vb.u.i64;
+                    if (strcmp(callee, "ushr") == 0) {
+                        res.kind = VAL_I64; res.u.i64 = (int64_t)(ua >> (ub & 63ULL));
+                    } else if (strcmp(callee, "ult") == 0) {
+                        res.kind = VAL_BOOL; res.u.b = (ua < ub);
+                    } else if (strcmp(callee, "ule") == 0) {
+                        res.kind = VAL_BOOL; res.u.b = (ua <= ub);
+                    } else if (strcmp(callee, "ugt") == 0) {
+                        res.kind = VAL_BOOL; res.u.b = (ua > ub);
+                    } else if (strcmp(callee, "uge") == 0) {
+                        res.kind = VAL_BOOL; res.u.b = (ua >= ub);
+                    } else if (strcmp(callee, "udiv") == 0) {
+                        if (ub == 0ULL) { pe_fail(ctx, e->line, "unsigned division by zero"); return res; }
+                        res.kind = VAL_I64; res.u.i64 = (int64_t)(ua / ub);
+                    } else if (strcmp(callee, "umod") == 0) {
+                        if (ub == 0ULL) { pe_fail(ctx, e->line, "unsigned modulo by zero"); return res; }
+                        res.kind = VAL_I64; res.u.i64 = (int64_t)(ua % ub);
+                    } else if (strcmp(callee, "umulh") == 0) {
+                        res.kind = VAL_I64;
+                        res.u.i64 = (int64_t)(((unsigned __int128)ua * (unsigned __int128)ub) >> 64);
+                    }
+                    return res;
+                }
+            }
+            const TasFn *fn = tas_find_fn(ctx->prog, callee);
+            if (!fn) {
+                pe_fail(ctx, e->line, "undefined function '%s'", callee);
+                return res;
+            }
+            PeVal args[64];
+            PeVal *mut_slots[64];
+            for (size_t i = 0; i < e->u.call.arg_count && i < 64; i++) {
                 args[i] = pe_eval_expr(ctx, e->u.call.args[i].expr, frame_base);
-                PeBinding *tb = (e->u.call.args[i].is_mut &&
-                                 e->u.call.args[i].expr->kind == TAS_EXPR_VAR)
-                    ? pe_find_var(ctx, e->u.call.args[i].expr->u.var_name, frame_base)
-                    : NULL;
-                mut_slots[i] = tb ? pe_slot(tb) : NULL;
+                bool pm = e->u.call.args[i].is_mut ||
+                          (i < fn->param_count && fn->params[i].is_mut);
+                mut_slots[i] = pm ? pe_resolve_lvalue_slot(ctx, e->u.call.args[i].expr, frame_base) : NULL;
                 if (ctx->failed) return res;
             }
             return pe_call_fn(ctx, fn, args, mut_slots, e->u.call.arg_count);
@@ -4110,15 +4508,151 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                     pe_fail(ctx, e->line, "std.json.parse expects Bytes or str");
                     return res;
                 }
-                if (strcmp(mod, "io") == 0 && strcmp(m, "read_file") == 0) {
-                    pe_fail(ctx, e->line, "std.io.read_file is dynamic (not evaluable in pure PE)");
-                    return res;
+                if (strcmp(mod, "io") == 0) {
+                    if (strcmp(m, "file_exists") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal pv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (ctx->failed || pv.kind != VAL_STR) { pe_fail(ctx, e->line, "file_exists expects str"); return res; }
+                        res.kind = VAL_BOOL;
+                        res.u.b = (access(pv.u.str ? pv.u.str : "", R_OK) == 0);
+                        return res;
+                    }
+                    if (strcmp(m, "read_file_str") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal pv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (ctx->failed || pv.kind != VAL_STR) { pe_fail(ctx, e->line, "read_file_str expects str"); return res; }
+                        FILE *f = fopen(pv.u.str ? pv.u.str : "", "rb");
+                        if (!f) { pe_fail(ctx, e->line, "cannot read file '%s'", pv.u.str ? pv.u.str : ""); return res; }
+                        fseek(f, 0, SEEK_END);
+                        long sz = ftell(f);
+                        rewind(f);
+                        if (sz < 0) { fclose(f); pe_fail(ctx, e->line, "cannot stat file"); return res; }
+                        char *buf = (char *)malloc((size_t)sz + 1);
+                        size_t got = fread(buf, 1, (size_t)sz, f);
+                        fclose(f);
+                        buf[got] = '\0';
+                        pe_track_alloc(ctx, 3, buf);
+                        res.kind = VAL_STR;
+                        res.u.str = buf;
+                        return res;
+                    }
+                    if ((strcmp(m, "write_bytes") == 0 || strcmp(m, "write_exec") == 0) &&
+                        e->u.method_call.arg_count == 2) {
+                        PeVal pv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        PeVal bv = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                        if (ctx->failed || pv.kind != VAL_STR || bv.kind != VAL_BYTES) {
+                            pe_fail(ctx, e->line, "write_bytes/write_exec expects (str, Bytes)");
+                            return res;
+                        }
+                        const char *path = pv.u.str ? pv.u.str : "";
+                        FILE *f = fopen(path, "wb");
+                        bool ok = false;
+                        if (f) {
+                            size_t w = bv.u.bytes->len ? fwrite(bv.u.bytes->data, 1, bv.u.bytes->len, f) : 0;
+                            ok = (w == bv.u.bytes->len) && (fclose(f) == 0);
+                            if (ok && strcmp(m, "write_exec") == 0) {
+                                ok = (chmod(path, 0755) == 0);
+                            }
+                        }
+                        res.kind = VAL_BOOL;
+                        res.u.b = ok;
+                        return res;
+                    }
+                    if (strcmp(m, "eprintln") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal v = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (ctx->failed) return res;
+                        if (v.kind == VAL_STR) fprintf(stderr, "%s\n", v.u.str ? v.u.str : "");
+                        else if (v.kind == VAL_BOOL) fprintf(stderr, "%s\n", v.u.b ? "true" : "false");
+                        else fprintf(stderr, "%" PRId64 "\n", v.u.i64);
+                        return res;
+                    }
+                    if (strcmp(m, "read_file") == 0) {
+                        pe_fail(ctx, e->line, "std.io.read_file is dynamic (not evaluable in pure PE)");
+                        return res;
+                    }
                 }
             }
 
             /* Static constructors & runtime intrinsics */
             if (recv->kind == TAS_EXPR_VAR) {
                 const char *rn = recv->u.var_name;
+                if (strcmp(rn, "str") == 0) {
+                    if (strcmp(m, "slice") == 0 && e->u.method_call.arg_count == 3) {
+                        PeVal sv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        PeVal lo = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                        PeVal hi = pe_eval_expr(ctx, e->u.method_call.args[2].expr, frame_base);
+                        if (ctx->failed) return res;
+                        const char *s = (sv.kind == VAL_STR && sv.u.str) ? sv.u.str : "";
+                        int64_t len = (int64_t)strlen(s);
+                        int64_t a = lo.u.i64 < 0 ? 0 : (lo.u.i64 > len ? len : lo.u.i64);
+                        int64_t b = hi.u.i64 < 0 ? 0 : (hi.u.i64 > len ? len : hi.u.i64);
+                        res.kind = VAL_STR;
+                        res.u.str = (b > a) ? pe_alloc_str_copy(ctx, s + a, (size_t)(b - a)) : "";
+                        return res;
+                    }
+                    if (strcmp(m, "eq") == 0 && e->u.method_call.arg_count == 2) {
+                        PeVal a = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        PeVal b = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                        if (ctx->failed) return res;
+                        const char *sa = (a.kind == VAL_STR && a.u.str) ? a.u.str : "";
+                        const char *sb = (b.kind == VAL_STR && b.u.str) ? b.u.str : "";
+                        res.kind = VAL_BOOL;
+                        res.u.b = (strcmp(sa, sb) == 0);
+                        return res;
+                    }
+                    if (strcmp(m, "concat") == 0 && e->u.method_call.arg_count == 2) {
+                        PeVal a = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        PeVal b = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                        if (ctx->failed) return res;
+                        const char *sa = (a.kind == VAL_STR && a.u.str) ? a.u.str : "";
+                        const char *sb = (b.kind == VAL_STR && b.u.str) ? b.u.str : "";
+                        size_t la = strlen(sa), lb = strlen(sb);
+                        char *out = (char *)malloc(la + lb + 1);
+                        if (la) memcpy(out, sa, la);
+                        if (lb) memcpy(out + la, sb, lb);
+                        out[la + lb] = '\0';
+                        pe_track_alloc(ctx, 3, out);
+                        res.kind = VAL_STR;
+                        res.u.str = out;
+                        return res;
+                    }
+                    if (strcmp(m, "from_bytes") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal bv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (ctx->failed || bv.kind != VAL_BYTES) { pe_fail(ctx, e->line, "str.from_bytes expects Bytes"); return res; }
+                        res.kind = VAL_STR;
+                        res.u.str = pe_alloc_str_copy(ctx, (const char *)bv.u.bytes->data, bv.u.bytes->len);
+                        return res;
+                    }
+                    if (strcmp(m, "from_i64") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal iv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (ctx->failed) return res;
+                        char buf[64];
+                        int n = snprintf(buf, sizeof(buf), "%" PRId64, iv.u.i64);
+                        res.kind = VAL_STR;
+                        res.u.str = pe_alloc_str_copy(ctx, buf, n > 0 ? (size_t)n : 0);
+                        return res;
+                    }
+                    if (strcmp(m, "starts_with") == 0 && e->u.method_call.arg_count == 2) {
+                        PeVal sv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        PeVal pv = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                        if (ctx->failed) return res;
+                        const char *s = (sv.kind == VAL_STR && sv.u.str) ? sv.u.str : "";
+                        const char *p = (pv.kind == VAL_STR && pv.u.str) ? pv.u.str : "";
+                        size_t ls = strlen(s), lp = strlen(p);
+                        res.kind = VAL_BOOL;
+                        res.u.b = (lp <= ls && (lp == 0 || memcmp(s, p, lp) == 0));
+                        return res;
+                    }
+                    if (strcmp(m, "ends_with") == 0 && e->u.method_call.arg_count == 2) {
+                        PeVal sv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        PeVal pv = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                        if (ctx->failed) return res;
+                        const char *s = (sv.kind == VAL_STR && sv.u.str) ? sv.u.str : "";
+                        const char *p = (pv.kind == VAL_STR && pv.u.str) ? pv.u.str : "";
+                        size_t ls = strlen(s), lp = strlen(p);
+                        res.kind = VAL_BOOL;
+                        res.u.b = (lp <= ls && (lp == 0 || memcmp(s + (ls - lp), p, lp) == 0));
+                        return res;
+                    }
+                }
                 if (strcmp(rn, "Vec") == 0) {
                     PeVec *v = (PeVec *)calloc(1, sizeof(PeVec));
                     if (strcmp(m, "with_capacity") == 0 && e->u.method_call.arg_count == 1) {
@@ -4127,10 +4661,42 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                             v->cap = (size_t)cap.u.i64;
                             v->data = (int64_t *)malloc(v->cap * sizeof(int64_t));
                         }
+                    } else if (strcmp(m, "zeroed") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal n = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (n.u.i64 > 0) {
+                            v->len = (size_t)n.u.i64;
+                            v->cap = v->len;
+                            v->data = (int64_t *)calloc(v->len, sizeof(int64_t));
+                        }
                     }
                     pe_track_alloc(ctx, 0, v);
                     res.kind = VAL_VEC_I64;
                     res.u.vec = v;
+                    return res;
+                }
+                if (strcmp(rn, "StrVec") == 0) {
+                    PeStrVec *sv = (PeStrVec *)calloc(1, sizeof(PeStrVec));
+                    if (strcmp(m, "with_capacity") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal cap = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (cap.u.i64 > 0) {
+                            sv->cap = (size_t)cap.u.i64;
+                            sv->data = (const char **)malloc(sv->cap * sizeof(const char *));
+                        }
+                    }
+                    pe_track_alloc(ctx, 7, sv);
+                    res.kind = VAL_VEC_STR;
+                    res.u.svec = sv;
+                    return res;
+                }
+                if (strcmp(rn, "StrMap") == 0) {
+                    PeStrMap *sm = (PeStrMap *)calloc(1, sizeof(PeStrMap));
+                    if (strcmp(m, "with_capacity") == 0 && e->u.method_call.arg_count == 1) {
+                        PeVal cap = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                        if (cap.u.i64 > 0) pe_strmap_rehash(sm, (size_t)cap.u.i64 * 2);
+                    }
+                    pe_track_alloc(ctx, 8, sm);
+                    res.kind = VAL_STRMAP;
+                    res.u.smap = sm;
                     return res;
                 }
                 if (strcmp(rn, "Bytes") == 0) {
@@ -4207,10 +4773,30 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                 }
             }
 
-            /* Instance methods on Vec / Bytes / HashMap / BinaryHeap / JsonDoc */
+            /* Instance methods on str / Vec / StrVec / Bytes / HashMap / StrMap / BinaryHeap / JsonDoc */
             PeVal rv = pe_eval_expr(ctx, recv, frame_base);
             if (ctx->failed) return res;
-            if (rv.kind == VAL_VEC_I64) {
+            if (rv.kind == VAL_STR) {
+                const char *s = rv.u.str ? rv.u.str : "";
+                if (strcmp(m, "len") == 0) {
+                    res.kind = VAL_I64;
+                    res.u.i64 = (int64_t)strlen(s);
+                    return res;
+                }
+                if (strcmp(m, "byte_at") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal iv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed) return res;
+                    size_t slen = strlen(s);
+                    if (iv.u.i64 < 0 || (size_t)iv.u.i64 >= slen) {
+                        pe_fail(ctx, e->line, "str.byte_at(%" PRId64 ") out of bounds (len=%zu)",
+                                iv.u.i64, slen);
+                        return res;
+                    }
+                    res.kind = VAL_I64;
+                    res.u.i64 = (int64_t)(uint8_t)s[iv.u.i64];
+                    return res;
+                }
+            } else if (rv.kind == VAL_VEC_I64) {
                 PeVec *v = rv.u.vec;
                 if (strcmp(m, "push") == 0 && e->u.method_call.arg_count == 1) {
                     PeVal x = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
@@ -4222,9 +4808,46 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                     v->data[v->len++] = x.u.i64;
                     return res;
                 }
+                if (strcmp(m, "pop") == 0) {
+                    if (v->len == 0) { pe_fail(ctx, e->line, "Vec.pop() on empty Vec"); return res; }
+                    res.kind = VAL_I64;
+                    res.u.i64 = v->data[--v->len];
+                    return res;
+                }
+                if (strcmp(m, "clear") == 0) {
+                    v->len = 0;
+                    return res;
+                }
                 if (strcmp(m, "len") == 0) {
                     res.kind = VAL_I64;
                     res.u.i64 = (int64_t)v->len;
+                    return res;
+                }
+            } else if (rv.kind == VAL_VEC_STR) {
+                PeStrVec *sv = rv.u.svec;
+                if (strcmp(m, "push") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal x = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (sv->len == sv->cap) {
+                        size_t nc = sv->cap ? sv->cap * 2 : 16;
+                        sv->data = (const char **)realloc(sv->data, nc * sizeof(const char *));
+                        sv->cap = nc;
+                    }
+                    sv->data[sv->len++] = (x.kind == VAL_STR && x.u.str) ? x.u.str : "";
+                    return res;
+                }
+                if (strcmp(m, "pop") == 0) {
+                    if (sv->len == 0) { pe_fail(ctx, e->line, "StrVec.pop() on empty StrVec"); return res; }
+                    res.kind = VAL_STR;
+                    res.u.str = sv->data[--sv->len];
+                    return res;
+                }
+                if (strcmp(m, "clear") == 0) {
+                    sv->len = 0;
+                    return res;
+                }
+                if (strcmp(m, "len") == 0) {
+                    res.kind = VAL_I64;
+                    res.u.i64 = (int64_t)sv->len;
                     return res;
                 }
             } else if (rv.kind == VAL_BYTES) {
@@ -4236,12 +4859,73 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                 }
                 if (strcmp(m, "push") == 0 && e->u.method_call.arg_count == 1) {
                     PeVal x = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
-                    if (by->len == by->cap) {
-                        size_t nc = by->cap ? by->cap * 2 : 16;
-                        by->data = (uint8_t *)realloc(by->data, nc);
-                        by->cap = nc;
+                    uint8_t b0 = (uint8_t)(x.u.i64 & 255);
+                    pe_bytes_append(by, &b0, 1);
+                    return res;
+                }
+                if (strcmp(m, "push_u32_le") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal x = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    uint32_t u = (uint32_t)(uint64_t)x.u.i64;
+                    uint8_t tmp[4] = { (uint8_t)u, (uint8_t)(u >> 8), (uint8_t)(u >> 16), (uint8_t)(u >> 24) };
+                    pe_bytes_append(by, tmp, 4);
+                    return res;
+                }
+                if (strcmp(m, "push_u64_le") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal x = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    uint64_t u = (uint64_t)x.u.i64;
+                    uint8_t tmp[8];
+                    for (int k = 0; k < 8; k++) tmp[k] = (uint8_t)(u >> (k * 8));
+                    pe_bytes_append(by, tmp, 8);
+                    return res;
+                }
+                if (strcmp(m, "push_bytes") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal ov = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed || ov.kind != VAL_BYTES) { pe_fail(ctx, e->line, "push_bytes expects Bytes"); return res; }
+                    size_t n = ov.u.bytes->len;
+                    if (n > 0) {
+                        uint8_t *copy = (uint8_t *)malloc(n);
+                        memcpy(copy, ov.u.bytes->data, n);
+                        pe_bytes_append(by, copy, n);
+                        free(copy);
                     }
-                    by->data[by->len++] = (uint8_t)(x.u.i64 & 255);
+                    return res;
+                }
+                if (strcmp(m, "push_str") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal sv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed || sv.kind != VAL_STR) { pe_fail(ctx, e->line, "push_str expects str"); return res; }
+                    const char *s = sv.u.str ? sv.u.str : "";
+                    pe_bytes_append(by, (const uint8_t *)s, strlen(s));
+                    return res;
+                }
+                if (strcmp(m, "set_u32_le") == 0 && e->u.method_call.arg_count == 2) {
+                    PeVal ov = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    PeVal xv = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                    if (ctx->failed) return res;
+                    if (ov.u.i64 < 0 || (size_t)ov.u.i64 + 4u > by->len) {
+                        pe_fail(ctx, e->line, "Bytes.set_u32_le offset %" PRId64 " out of bounds (len=%zu)",
+                                ov.u.i64, by->len);
+                        return res;
+                    }
+                    uint32_t u = (uint32_t)(uint64_t)xv.u.i64;
+                    size_t off = (size_t)ov.u.i64;
+                    by->data[off + 0] = (uint8_t)u;
+                    by->data[off + 1] = (uint8_t)(u >> 8);
+                    by->data[off + 2] = (uint8_t)(u >> 16);
+                    by->data[off + 3] = (uint8_t)(u >> 24);
+                    return res;
+                }
+                if (strcmp(m, "set_u64_le") == 0 && e->u.method_call.arg_count == 2) {
+                    PeVal ov = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    PeVal xv = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                    if (ctx->failed) return res;
+                    if (ov.u.i64 < 0 || (size_t)ov.u.i64 + 8u > by->len) {
+                        pe_fail(ctx, e->line, "Bytes.set_u64_le offset %" PRId64 " out of bounds (len=%zu)",
+                                ov.u.i64, by->len);
+                        return res;
+                    }
+                    uint64_t u = (uint64_t)xv.u.i64;
+                    size_t off = (size_t)ov.u.i64;
+                    for (int k = 0; k < 8; k++) by->data[off + (size_t)k] = (uint8_t)(u >> (k * 8));
                     return res;
                 }
             } else if (rv.kind == VAL_HASHMAP) {
@@ -4267,7 +4951,7 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                     res.kind = VAL_I64; res.u.i64 = out_v;
                     return res;
                 }
-                if (strcmp(m, "contains") == 0 && e->u.method_call.arg_count == 1) {
+                if ((strcmp(m, "contains") == 0 || strcmp(m, "has") == 0) && e->u.method_call.arg_count == 1) {
                     PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
                     res.kind = VAL_BOOL; res.u.b = pe_map_find(mp, k.u.i64, NULL);
                     return res;
@@ -4279,6 +4963,38 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                 }
                 if (strcmp(m, "len") == 0) {
                     res.kind = VAL_I64; res.u.i64 = (int64_t)mp->len;
+                    return res;
+                }
+            } else if (rv.kind == VAL_STRMAP) {
+                PeStrMap *sm = rv.u.smap;
+                if (strcmp(m, "insert") == 0 && e->u.method_call.arg_count == 2) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    PeVal v = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                    pe_strmap_insert(sm, k.u.str, v.u.i64);
+                    return res;
+                }
+                if (strcmp(m, "get") == 0 && e->u.method_call.arg_count == 1) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    int64_t out_v = 0;
+                    (void)pe_strmap_find(sm, k.u.str, &out_v);
+                    res.kind = VAL_I64; res.u.i64 = out_v;
+                    return res;
+                }
+                if (strcmp(m, "get_or") == 0 && e->u.method_call.arg_count == 2) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    PeVal def = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                    int64_t out_v = def.u.i64;
+                    (void)pe_strmap_find(sm, k.u.str, &out_v);
+                    res.kind = VAL_I64; res.u.i64 = out_v;
+                    return res;
+                }
+                if ((strcmp(m, "has") == 0 || strcmp(m, "contains") == 0) && e->u.method_call.arg_count == 1) {
+                    PeVal k = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    res.kind = VAL_BOOL; res.u.b = pe_strmap_find(sm, k.u.str, NULL);
+                    return res;
+                }
+                if (strcmp(m, "len") == 0) {
+                    res.kind = VAL_I64; res.u.i64 = (int64_t)sm->len;
                     return res;
                 }
             } else if (rv.kind == VAL_BINARY_HEAP) {
@@ -4354,7 +5070,50 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                 res.u.en = obj;
                 return res;
             }
+            PeVal rv = pe_eval_expr(ctx, e->u.field.receiver, frame_base);
+            if (ctx->failed) return res;
+            if (rv.kind == VAL_STRUCT && rv.u.st && rv.u.st->def) {
+                size_t fidx = 0;
+                if (tas_find_struct_field(rv.u.st->def, e->u.field.field, &fidx)) {
+                    return rv.u.st->fields[fidx];
+                }
+            }
             pe_fail(ctx, e->line, "unknown field '.%s'", e->u.field.field);
+            return res;
+        }
+        case TAS_EXPR_STRUCT_LIT: {
+            const TasStruct *def = tas_find_struct(ctx->prog, e->u.struct_lit.struct_name);
+            if (!def) {
+                pe_fail(ctx, e->line, "undefined struct '%s'", e->u.struct_lit.struct_name);
+                return res;
+            }
+            PeStructObj *st = (PeStructObj *)calloc(1, sizeof(PeStructObj));
+            st->def = def;
+            st->field_count = def->field_count;
+            if (def->field_count > 0) {
+                st->fields = (PeVal *)malloc(def->field_count * sizeof(PeVal));
+                for (size_t i = 0; i < def->field_count; i++) {
+                    st->fields[i] = pe_default_val(ctx, def->fields[i].type);
+                }
+            }
+            pe_track_alloc(ctx, 9, st);
+            for (size_t i = 0; i < e->u.struct_lit.init_count; i++) {
+                size_t fidx = 0;
+                if (!tas_find_struct_field(def, e->u.struct_lit.inits[i].name, &fidx)) {
+                    pe_fail(ctx, e->line, "struct '%s' has no field '%s'",
+                            def->name, e->u.struct_lit.inits[i].name);
+                    return res;
+                }
+                PeVal fv = pe_eval_expr(ctx, e->u.struct_lit.inits[i].value, frame_base);
+                if (ctx->failed) return res;
+                if (e->u.struct_lit.inits[i].value->kind == TAS_EXPR_VAR ||
+                    e->u.struct_lit.inits[i].value->kind == TAS_EXPR_FIELD) {
+                    fv = pe_clone_val(ctx, fv);
+                }
+                st->fields[fidx] = fv;
+            }
+            res.kind = VAL_STRUCT;
+            res.u.st = st;
             return res;
         }
         case TAS_EXPR_INDEX: {
@@ -4369,6 +5128,16 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                 }
                 res.kind = VAL_I64;
                 res.u.i64 = v->data[idx.u.i64];
+                return res;
+            }
+            if (base.kind == VAL_VEC_STR) {
+                PeStrVec *sv = base.u.svec;
+                if (idx.u.i64 < 0 || (size_t)idx.u.i64 >= sv->len) {
+                    pe_fail(ctx, e->line, "StrVec index %" PRId64 " out of bounds", idx.u.i64);
+                    return res;
+                }
+                res.kind = VAL_STR;
+                res.u.str = sv->data[idx.u.i64];
                 return res;
             }
             if (base.kind == VAL_BYTES) {
@@ -4503,8 +5272,12 @@ static PeVal pe_call_fn(PeCtx *ctx, const TasFn *fn, const PeVal *args,
     /* Self-tail-call (`become`) loop for constant stack depth */
     for (;;) {
         bool prev_ret = ctx->returned;
+        bool prev_brk = ctx->broke;
+        bool prev_cnt = ctx->continued;
         PeVal prev_rv = ctx->ret_val;
         ctx->returned = false;
+        ctx->broke = false;
+        ctx->continued = false;
         ctx->ret_val.kind = VAL_VOID;
         ctx->ret_val.u.i64 = 0;
 
@@ -4512,8 +5285,8 @@ static PeVal pe_call_fn(PeCtx *ctx, const TasFn *fn, const PeVal *args,
         for (size_t i = 0; i < fn->body.count && !ctx->failed && !ctx->returned; i++) {
             TasStmt *s = fn->body.stmts[i];
             if (s->kind == TAS_STMT_BECOME && strcmp(s->u.become_s.callee, fn->name) == 0) {
-                PeVal next_args[32];
-                for (size_t ai = 0; ai < s->u.become_s.arg_count && ai < 32; ai++) {
+                PeVal next_args[64];
+                for (size_t ai = 0; ai < s->u.become_s.arg_count && ai < 64; ai++) {
                     next_args[ai] = pe_eval_expr(ctx, s->u.become_s.args[ai].expr, frame_base);
                 }
                 if (!ctx->failed) {
@@ -4530,6 +5303,8 @@ static PeVal pe_call_fn(PeCtx *ctx, const TasFn *fn, const PeVal *args,
 
         if (did_tail_self) {
             ctx->returned = prev_ret;
+            ctx->broke = prev_brk;
+            ctx->continued = prev_cnt;
             ctx->ret_val = prev_rv;
             if (++ctx->steps > PE_STEP_LIMIT) {
                 pe_fail(ctx, fn->line, "tail-call loop exceeded step limit in '%s'", fn->name);
@@ -4540,6 +5315,11 @@ static PeVal pe_call_fn(PeCtx *ctx, const TasFn *fn, const PeVal *args,
 
         if (!ctx->failed && !ctx->returned && fn->body.tail_expr) {
             res = pe_eval_expr(ctx, fn->body.tail_expr, frame_base);
+            if (!ctx->failed &&
+                (fn->body.tail_expr->kind == TAS_EXPR_VAR ||
+                 fn->body.tail_expr->kind == TAS_EXPR_FIELD)) {
+                res = pe_clone_val(ctx, res);
+            }
         } else if (ctx->returned) {
             res = ctx->ret_val;
         } else if (ctx->ret_val.kind != VAL_VOID) {
@@ -4548,6 +5328,8 @@ static PeVal pe_call_fn(PeCtx *ctx, const TasFn *fn, const PeVal *args,
         }
 
         ctx->returned = prev_ret;
+        ctx->broke = prev_brk;
+        ctx->continued = prev_cnt;
         ctx->ret_val = prev_rv;
         break;
     }

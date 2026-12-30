@@ -33,6 +33,8 @@ test: $(BIN)
 	@./$(BIN) test tests/perturbed_tests.tas
 	@./$(BIN) test tests/adversarial_tests.tas
 	@./$(BIN) test tests/stdlib_tests.tas
+	@./$(BIN) test tests/stage0_ext_tests.tas
+	@./$(BIN) diff tests/stage0_ext_tests.tas
 	@bash tests/run_diff_tests.sh ./$(BIN)
 
 bench: $(BIN)
