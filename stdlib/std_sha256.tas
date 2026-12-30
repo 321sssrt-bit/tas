@@ -1,0 +1,281 @@
+// TAS Route B — std.crypto.sha256_hex (FIPS 180-4, Pipelined ARMv8 Crypto SHA-256)
+//
+// BSS offsets used:
+//   [488]        tables_inited bitmask (bit 0 = SHA256_K initialized)
+//   [4608..4864) SHA256_K[64] (64 x u32 = 256B, 16B-aligned)
+
+use "rt_alloc.tas"
+use "rt_str_io.tas"
+use "rt_vec_bytes.tas"
+
+fn sha256_init_k() -> i64 {
+    let bss = __tas_rt_bss()
+    let kbase = bss + 4608
+    let flags = __tas_load_i64(bss + 488)
+    if (flags & 1) != 0 { return kbase }
+
+    __tas_store_u32(kbase + 0,   0x428a2f98); __tas_store_u32(kbase + 4,   0x71374491)
+    __tas_store_u32(kbase + 8,   0xb5c0fbcf); __tas_store_u32(kbase + 12,  0xe9b5dba5)
+    __tas_store_u32(kbase + 16,  0x3956c25b); __tas_store_u32(kbase + 20,  0x59f111f1)
+    __tas_store_u32(kbase + 24,  0x923f82a4); __tas_store_u32(kbase + 28,  0xab1c5ed5)
+    __tas_store_u32(kbase + 32,  0xd807aa98); __tas_store_u32(kbase + 36,  0x12835b01)
+    __tas_store_u32(kbase + 40,  0x243185be); __tas_store_u32(kbase + 44,  0x550c7dc3)
+    __tas_store_u32(kbase + 48,  0x72be5d74); __tas_store_u32(kbase + 52,  0x80deb1fe)
+    __tas_store_u32(kbase + 56,  0x9bdc06a7); __tas_store_u32(kbase + 60,  0xc19bf174)
+
+    __tas_store_u32(kbase + 64,  0xe49b69c1); __tas_store_u32(kbase + 68,  0xefbe4786)
+    __tas_store_u32(kbase + 72,  0x0fc19dc6); __tas_store_u32(kbase + 76,  0x240ca1cc)
+    __tas_store_u32(kbase + 80,  0x2de92c6f); __tas_store_u32(kbase + 84,  0x4a7484aa)
+    __tas_store_u32(kbase + 88,  0x5cb0a9dc); __tas_store_u32(kbase + 92,  0x76f988da)
+    __tas_store_u32(kbase + 96,  0x983e5152); __tas_store_u32(kbase + 100, 0xa831c66d)
+    __tas_store_u32(kbase + 104, 0xb00327c8); __tas_store_u32(kbase + 108, 0xbf597fc7)
+    __tas_store_u32(kbase + 112, 0xc6e00bf3); __tas_store_u32(kbase + 116, 0xd5a79147)
+    __tas_store_u32(kbase + 120, 0x06ca6351); __tas_store_u32(kbase + 124, 0x14292967)
+
+    __tas_store_u32(kbase + 128, 0x27b70a85); __tas_store_u32(kbase + 132, 0x2e1b2138)
+    __tas_store_u32(kbase + 136, 0x4d2c6dfc); __tas_store_u32(kbase + 140, 0x53380d13)
+    __tas_store_u32(kbase + 144, 0x650a7354); __tas_store_u32(kbase + 148, 0x766a0abb)
+    __tas_store_u32(kbase + 152, 0x81c2c92e); __tas_store_u32(kbase + 156, 0x92722c85)
+    __tas_store_u32(kbase + 160, 0xa2bfe8a1); __tas_store_u32(kbase + 164, 0xa81a664b)
+    __tas_store_u32(kbase + 168, 0xc24b8b70); __tas_store_u32(kbase + 172, 0xc76c51a3)
+    __tas_store_u32(kbase + 176, 0xd192e819); __tas_store_u32(kbase + 180, 0xd6990624)
+    __tas_store_u32(kbase + 184, 0xf40e3585); __tas_store_u32(kbase + 188, 0x106aa070)
+
+    __tas_store_u32(kbase + 192, 0x19a4c116); __tas_store_u32(kbase + 196, 0x1e376c08)
+    __tas_store_u32(kbase + 200, 0x2748774c); __tas_store_u32(kbase + 204, 0x34b0bcb5)
+    __tas_store_u32(kbase + 208, 0x391c0cb3); __tas_store_u32(kbase + 212, 0x4ed8aa4a)
+    __tas_store_u32(kbase + 216, 0x5b9cca4f); __tas_store_u32(kbase + 220, 0x682e6ff3)
+    __tas_store_u32(kbase + 224, 0x748f82ee); __tas_store_u32(kbase + 228, 0x78a5636f)
+    __tas_store_u32(kbase + 232, 0x84c87814); __tas_store_u32(kbase + 236, 0x8cc70208)
+    __tas_store_u32(kbase + 240, 0x90befffa); __tas_store_u32(kbase + 244, 0xa4506ceb)
+    __tas_store_u32(kbase + 248, 0xbef9a3f7); __tas_store_u32(kbase + 252, 0xc67178f2)
+
+    __tas_store_i64(bss + 488, flags | 1)
+    kbase
+}
+
+fn sha256_blocks(state_ptr: i64, data_ptr: i64, nblocks0: i64, kbase: i64) {
+    if nblocks0 <= 0 { return }
+    var s0 = __tas_vload(state_ptr)
+    var s1 = __tas_vload(state_ptr + 16)
+    let k0 = __tas_vload(kbase)
+    let k1 = __tas_vload(kbase + 16)
+    let k2 = __tas_vload(kbase + 32)
+    let k3 = __tas_vload(kbase + 48)
+
+    var p = data_ptr
+    var m0 = __tas_vrev32_16b(__tas_vload(p))
+    var m1 = __tas_vrev32_16b(__tas_vload(p + 16))
+    var m2 = __tas_vrev32_16b(__tas_vload(p + 32))
+    var m3 = __tas_vrev32_16b(__tas_vload(p + 48))
+    p += 64
+
+    var nb = nblocks0
+    while true {
+        if nb > 4 {
+            __tas_prfm_read(p + 256)
+        }
+        var abcd = s0
+        var efgh = s1
+        var t0 = __tas_vadd_4s(m0, k0)
+        var t1 = __tas_vadd_4s(m1, k1)
+        var t2 = __tas_vadd_4s(m2, k2)
+        var t3 = __tas_vadd_4s(m3, k3)
+
+        // Rounds 0..15 + schedule 16..31
+        m0 = __tas_sha256su0(m0, m1)
+        var old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t0)
+        efgh = __tas_sha256h2(efgh, old, t0)
+        m0 = __tas_sha256su1(m0, m2, m3)
+        t0 = __tas_vadd_4s(m0, __tas_vload(kbase + 64))
+
+        m1 = __tas_sha256su0(m1, m2)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t1)
+        efgh = __tas_sha256h2(efgh, old, t1)
+        m1 = __tas_sha256su1(m1, m3, m0)
+        t1 = __tas_vadd_4s(m1, __tas_vload(kbase + 80))
+
+        m2 = __tas_sha256su0(m2, m3)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t2)
+        efgh = __tas_sha256h2(efgh, old, t2)
+        m2 = __tas_sha256su1(m2, m0, m1)
+        t2 = __tas_vadd_4s(m2, __tas_vload(kbase + 96))
+
+        m3 = __tas_sha256su0(m3, m0)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t3)
+        efgh = __tas_sha256h2(efgh, old, t3)
+        m3 = __tas_sha256su1(m3, m1, m2)
+        t3 = __tas_vadd_4s(m3, __tas_vload(kbase + 112))
+
+        // Rounds 16..31 + schedule 32..47
+        m0 = __tas_sha256su0(m0, m1)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t0)
+        efgh = __tas_sha256h2(efgh, old, t0)
+        m0 = __tas_sha256su1(m0, m2, m3)
+        t0 = __tas_vadd_4s(m0, __tas_vload(kbase + 128))
+
+        m1 = __tas_sha256su0(m1, m2)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t1)
+        efgh = __tas_sha256h2(efgh, old, t1)
+        m1 = __tas_sha256su1(m1, m3, m0)
+        t1 = __tas_vadd_4s(m1, __tas_vload(kbase + 144))
+
+        m2 = __tas_sha256su0(m2, m3)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t2)
+        efgh = __tas_sha256h2(efgh, old, t2)
+        m2 = __tas_sha256su1(m2, m0, m1)
+        t2 = __tas_vadd_4s(m2, __tas_vload(kbase + 160))
+
+        m3 = __tas_sha256su0(m3, m0)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t3)
+        efgh = __tas_sha256h2(efgh, old, t3)
+        m3 = __tas_sha256su1(m3, m1, m2)
+        t3 = __tas_vadd_4s(m3, __tas_vload(kbase + 176))
+
+        // Rounds 32..47 + schedule 48..63
+        m0 = __tas_sha256su0(m0, m1)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t0)
+        efgh = __tas_sha256h2(efgh, old, t0)
+        m0 = __tas_sha256su1(m0, m2, m3)
+        t0 = __tas_vadd_4s(m0, __tas_vload(kbase + 192))
+
+        m1 = __tas_sha256su0(m1, m2)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t1)
+        efgh = __tas_sha256h2(efgh, old, t1)
+        m1 = __tas_sha256su1(m1, m3, m0)
+        t1 = __tas_vadd_4s(m1, __tas_vload(kbase + 208))
+
+        m2 = __tas_sha256su0(m2, m3)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t2)
+        efgh = __tas_sha256h2(efgh, old, t2)
+        m2 = __tas_sha256su1(m2, m0, m1)
+        t2 = __tas_vadd_4s(m2, __tas_vload(kbase + 224))
+
+        m3 = __tas_sha256su0(m3, m0)
+        old = abcd
+        abcd = __tas_sha256h(abcd, efgh, t3)
+        efgh = __tas_sha256h2(efgh, old, t3)
+        m3 = __tas_sha256su1(m3, m1, m2)
+        t3 = __tas_vadd_4s(m3, __tas_vload(kbase + 240))
+
+        // Rounds 48..63 overlapped with next block load when nb > 1
+        nb -= 1
+        if nb > 0 {
+            m0 = __tas_vrev32_16b(__tas_vload(p))
+            old = abcd
+            abcd = __tas_sha256h(abcd, efgh, t0)
+            efgh = __tas_sha256h2(efgh, old, t0)
+
+            m1 = __tas_vrev32_16b(__tas_vload(p + 16))
+            old = abcd
+            abcd = __tas_sha256h(abcd, efgh, t1)
+            efgh = __tas_sha256h2(efgh, old, t1)
+
+            m2 = __tas_vrev32_16b(__tas_vload(p + 32))
+            old = abcd
+            abcd = __tas_sha256h(abcd, efgh, t2)
+            efgh = __tas_sha256h2(efgh, old, t2)
+
+            m3 = __tas_vrev32_16b(__tas_vload(p + 48))
+            old = abcd
+            abcd = __tas_sha256h(abcd, efgh, t3)
+            efgh = __tas_sha256h2(efgh, old, t3)
+
+            p += 64
+            s0 = __tas_vadd_4s(s0, abcd)
+            s1 = __tas_vadd_4s(s1, efgh)
+        } else {
+            old = abcd
+            abcd = __tas_sha256h(abcd, efgh, t0)
+            efgh = __tas_sha256h2(efgh, old, t0)
+
+            old = abcd
+            abcd = __tas_sha256h(abcd, efgh, t1)
+            efgh = __tas_sha256h2(efgh, old, t1)
+
+            old = abcd
+            abcd = __tas_sha256h(abcd, efgh, t2)
+            efgh = __tas_sha256h2(efgh, old, t2)
+
+            old = abcd
+            abcd = __tas_sha256h(abcd, efgh, t3)
+            efgh = __tas_sha256h2(efgh, old, t3)
+
+            s0 = __tas_vadd_4s(s0, abcd)
+            s1 = __tas_vadd_4s(s1, efgh)
+            break
+        }
+    }
+    __tas_vstore(state_ptr, s0)
+    __tas_vstore(state_ptr + 16, s1)
+}
+
+fn sha256_hex_nibble(n: i64) -> i64 {
+    if n < 10 { return 48 + n }
+    87 + n
+}
+
+pub fn __tas_sha256_hex(b: RtBytes) -> str {
+    let kbase = sha256_init_k()
+    let st = __tas_alloca(32)
+    __tas_store_u32(st + 0,  0x6a09e667)
+    __tas_store_u32(st + 4,  0xbb67ae85)
+    __tas_store_u32(st + 8,  0x3c6ef372)
+    __tas_store_u32(st + 12, 0xa54ff53a)
+    __tas_store_u32(st + 16, 0x510e527f)
+    __tas_store_u32(st + 20, 0x9b05688c)
+    __tas_store_u32(st + 24, 0x1f83d9ab)
+    __tas_store_u32(st + 28, 0x5be0cd19)
+
+    var len = b.len
+    if len < 0 { len = 0 }
+    let full = ushr(len, 6)
+    if full > 0 && b.data != 0 {
+        sha256_blocks(st, b.data, full, kbase)
+    }
+
+    // FIPS 180-4 1- or 2-block tail padding (exact on 55/56/63/64/119/120 borders)
+    let tail = __tas_alloca(128)
+    var rem = len & 63
+    if rem > 0 && b.data != 0 {
+        __tas_memcpy(tail, b.data + (full << 6), rem)
+    }
+    __tas_store_u8(tail + rem, 0x80)
+    rem += 1
+    var pblk: i64 = 1
+    if rem > 56 { pblk = 2 }
+    let tlen = pblk * 64
+    __tas_memzero(tail + rem, tlen - 8 - rem)
+    let bits = len * 8
+    for i in 0..8 {
+        __tas_store_u8(tail + tlen - 1 - i, ushr(bits, i * 8) & 255)
+    }
+    sha256_blocks(st, tail, pblk, kbase)
+
+    let out = __tas_str_alloc(65)
+    for i in 0..8 {
+        let w = __tas_load_u32(st + i * 4)
+        let o = out + i * 8
+        __tas_store_u8(o + 0, sha256_hex_nibble(ushr(w, 28) & 15))
+        __tas_store_u8(o + 1, sha256_hex_nibble(ushr(w, 24) & 15))
+        __tas_store_u8(o + 2, sha256_hex_nibble(ushr(w, 20) & 15))
+        __tas_store_u8(o + 3, sha256_hex_nibble(ushr(w, 16) & 15))
+        __tas_store_u8(o + 4, sha256_hex_nibble(ushr(w, 12) & 15))
+        __tas_store_u8(o + 5, sha256_hex_nibble(ushr(w, 8)  & 15))
+        __tas_store_u8(o + 6, sha256_hex_nibble(ushr(w, 4)  & 15))
+        __tas_store_u8(o + 7, sha256_hex_nibble(w & 15))
+    }
+    __tas_store_u8(out + 64, 0)
+    __tas_str_make(out, 64)
+}

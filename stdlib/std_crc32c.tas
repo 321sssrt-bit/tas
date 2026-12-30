@@ -1,0 +1,101 @@
+// TAS Route B — std.hash.crc32c (RFC 3720 Castagnoli, 8-way 512B ARMv8 crc32cx + pmull folding)
+
+use "rt_vec_bytes.tas"
+
+pub fn __tas_crc32c(b: RtBytes) -> i64 {
+    if b.data == 0 || b.len <= 0 {
+        return 0
+    }
+    var p = b.data
+    var len = b.len
+    var crc: i64 = 0xFFFFFFFF
+
+    // Align pointer to 8 bytes
+    while len > 0 && (p & 7) != 0 {
+        crc = __tas_crc32cb(crc, __tas_load_u8(p))
+        p += 1
+        len -= 1
+    }
+
+    // Precomputed Castagnoli (0x82F63B78) GF(2) shift constants for m*512*8 - 33 bits (m=1..7)
+    let k1: i64 = 0xdd7e3b0c
+    let k2: i64 = 0x170076fa
+    let k3: i64 = 0x9ef68d35
+    let k4: i64 = 0xa51b6135
+    let k5: i64 = 0x22c3799f
+    let k6: i64 = 0x359674f7
+    let k7: i64 = 0x96a1f19b
+
+    // 8-way 512B interleaved pipeline (4096 B per outer iteration)
+    while len >= 4096 {
+        var c0: i64 = crc
+        var c1: i64 = 0
+        var c2: i64 = 0
+        var c3: i64 = 0
+        var c4: i64 = 0
+        var c5: i64 = 0
+        var c6: i64 = 0
+        var c7: i64 = 0
+        let p0 = p
+        let p1 = p + 512
+        let p2 = p + 1024
+        let p3 = p + 1536
+        let p4 = p + 2048
+        let p5 = p + 2560
+        let p6 = p + 3072
+        let p7 = p + 3584
+        var i: i64 = 0
+        while i < 512 {
+            c0 = __tas_crc32cx(c0, __tas_load_i64(p0 + i))
+            c1 = __tas_crc32cx(c1, __tas_load_i64(p1 + i))
+            c2 = __tas_crc32cx(c2, __tas_load_i64(p2 + i))
+            c3 = __tas_crc32cx(c3, __tas_load_i64(p3 + i))
+            c4 = __tas_crc32cx(c4, __tas_load_i64(p4 + i))
+            c5 = __tas_crc32cx(c5, __tas_load_i64(p5 + i))
+            c6 = __tas_crc32cx(c6, __tas_load_i64(p6 + i))
+            c7 = __tas_crc32cx(c7, __tas_load_i64(p7 + i))
+
+            let i8 = i + 8
+            c0 = __tas_crc32cx(c0, __tas_load_i64(p0 + i8))
+            c1 = __tas_crc32cx(c1, __tas_load_i64(p1 + i8))
+            c2 = __tas_crc32cx(c2, __tas_load_i64(p2 + i8))
+            c3 = __tas_crc32cx(c3, __tas_load_i64(p3 + i8))
+            c4 = __tas_crc32cx(c4, __tas_load_i64(p4 + i8))
+            c5 = __tas_crc32cx(c5, __tas_load_i64(p5 + i8))
+            c6 = __tas_crc32cx(c6, __tas_load_i64(p6 + i8))
+            c7 = __tas_crc32cx(c7, __tas_load_i64(p7 + i8))
+            i += 16
+        }
+        let f = (__tas_pmull_lo_i64(c0, k7) ^
+                 __tas_pmull_lo_i64(c1, k6) ^
+                 __tas_pmull_lo_i64(c2, k5) ^
+                 __tas_pmull_lo_i64(c3, k4) ^
+                 __tas_pmull_lo_i64(c4, k3) ^
+                 __tas_pmull_lo_i64(c5, k2) ^
+                 __tas_pmull_lo_i64(c6, k1))
+        crc = __tas_crc32cx(0, f) ^ c7
+        p += 4096
+        len -= 4096
+    }
+
+    // Tail: 8B -> 4B -> 2B -> 1B
+    while len >= 8 {
+        crc = __tas_crc32cx(crc, __tas_load_i64(p))
+        p += 8
+        len -= 8
+    }
+    if len >= 4 {
+        crc = __tas_crc32cw(crc, __tas_load_u32(p))
+        p += 4
+        len -= 4
+    }
+    if len >= 2 {
+        crc = __tas_crc32ch(crc, __tas_load_u16(p))
+        p += 2
+        len -= 2
+    }
+    if len >= 1 {
+        crc = __tas_crc32cb(crc, __tas_load_u8(p))
+    }
+    (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}

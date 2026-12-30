@@ -1,0 +1,267 @@
+// TAS Route B — HashMap (i64 -> i64, 16-byte NEON SwissTable, compact 17B/slot non-pow2 groups)
+//
+// Exact 40B ABI layout matching docs/NATIVE_BACKEND_SPEC.md (len at +24):
+//   0: ctrl (ptr), 8: slots (ptr), 16: num_groups, 24: len, 32: growth_left
+// Control byte states:
+//   0x80 = EMPTY, 0xFE = DELETED (tombstone), 0x00..0x7F = FULL (7-bit h2 tag)
+
+use "rt_alloc.tas"
+
+pub struct RtHashMap {
+    ctrl: i64,
+    slots: i64,
+    num_groups: i64,
+    len: i64,
+    growth_left: i64,
+}
+
+fn map_hash(k: i64) -> i64 {
+    var h = k * 0x9E3779B97F4A7C15
+    h = h ^ ushr(h, 30)
+    h = h * 0xBF58476D1CE4E5B9
+    h = h ^ ushr(h, 27)
+    h
+}
+
+fn map_group_idx(h: i64, ng: i64) -> i64 {
+    // Lemire fast-range reduction (zero division/modulo)
+    ushr((ushr(h, 32) & 0xFFFFFFFF) * ng, 32)
+}
+
+fn map_match_byte(grp: i64, tag: i64) -> i64 {
+    __tas_vshrn4_u64(__tas_vcmeq_16b(__tas_vload(grp), __tas_vdup_16b(tag)))
+}
+
+fn map_match_empty_or_del(grp: i64) -> i64 {
+    __tas_vshrn4_u64(__tas_vcmlt0_16b(__tas_vload(grp)))
+}
+
+fn map_alloc(mut m: RtHashMap, ng0: i64) {
+    var ng = ng0
+    if ng < 1 { ng = 1 }
+    let cap = ng * 16
+    let ctrl_bytes = (cap + 63) & (63 ^ -1)
+    let total_bytes = ctrl_bytes + cap * 16
+    let mem = __tas_alloc(total_bytes)
+    __tas_memset(mem, 0x80, cap)
+    m.ctrl = mem
+    m.slots = mem + ctrl_bytes
+    m.num_groups = ng
+    m.len = 0
+    var gl = (cap * 7) / 8
+    if gl <= 0 { gl = 1 }
+    m.growth_left = gl
+}
+
+pub fn __tas_map_new() -> RtHashMap {
+    RtHashMap { ctrl: 0, slots: 0, num_groups: 0, len: 0, growth_left: 0 }
+}
+
+pub fn __tas_map_with_capacity(n: i64) -> RtHashMap {
+    var m = RtHashMap { ctrl: 0, slots: 0, num_groups: 0, len: 0, growth_left: 0 }
+    if n <= 0 { return m }
+    let need = (n * 8 + 6) / 7
+    let ng = (need + 15) / 16
+    map_alloc(mut m, ng)
+    m
+}
+
+pub fn __tas_map_free(mut m: RtHashMap) {
+    if m.ctrl != 0 { __tas_free(m.ctrl) }
+    m.ctrl = 0
+    m.slots = 0
+    m.num_groups = 0
+    m.len = 0
+    m.growth_left = 0
+}
+
+pub fn __tas_map_clone(src: RtHashMap) -> RtHashMap {
+    if src.num_groups == 0 { return __tas_map_new() }
+    var dst = __tas_map_new()
+    map_alloc(mut dst, src.num_groups)
+    let cap = src.num_groups * 16
+    __tas_memcpy(dst.ctrl, src.ctrl, cap)
+    __tas_memcpy(dst.slots, src.slots, cap * 16)
+    dst.len = src.len
+    dst.growth_left = src.growth_left
+    dst
+}
+
+fn map_rehash(mut m: RtHashMap, new_ng: i64) {
+    var nm = __tas_map_new()
+    map_alloc(mut nm, new_ng)
+    let old_cap = m.num_groups * 16
+    for i in 0..old_cap {
+        if (__tas_load_u8(m.ctrl + i) & 0x80) == 0 {
+            let sp = m.slots + i * 16
+            let k = __tas_load_i64(sp)
+            let v = __tas_load_i64(sp + 8)
+            let h = map_hash(k)
+            let h2 = h & 0x7F
+            var g = map_group_idx(h, new_ng)
+            while true {
+                let em = map_match_byte(nm.ctrl + g * 16, 0x80)
+                if em != 0 {
+                    let idx = g * 16 + ushr(ctz(em), 2)
+                    __tas_store_u8(nm.ctrl + idx, h2)
+                    let dsp = nm.slots + idx * 16
+                    __tas_store_i64(dsp, k)
+                    __tas_store_i64(dsp + 8, v)
+                    nm.len += 1
+                    nm.growth_left -= 1
+                    break
+                }
+                g += 1
+                if g == new_ng { g = 0 }
+            }
+        }
+    }
+    if m.ctrl != 0 { __tas_free(m.ctrl) }
+    m.ctrl = nm.ctrl
+    m.slots = nm.slots
+    m.num_groups = nm.num_groups
+    m.len = nm.len
+    m.growth_left = nm.growth_left
+}
+
+pub fn __tas_map_insert(mut m: RtHashMap, k: i64, v: i64) {
+    if m.growth_left == 0 {
+        let cap = m.num_groups * 16
+        var ng: i64 = 2
+        if m.num_groups != 0 {
+            if m.len * 2 < cap { ng = m.num_groups } else { ng = m.num_groups * 2 }
+        }
+        map_rehash(mut m, ng)
+    }
+    let h = map_hash(k)
+    let h2 = h & 0x7F
+    let ng = m.num_groups
+    var g = map_group_idx(h, ng)
+    var first_avail: i64 = -1
+    while true {
+        let grp = m.ctrl + g * 16
+        var eq = map_match_byte(grp, h2)
+        while eq != 0 {
+            let tz = ctz(eq)
+            let idx = g * 16 + ushr(tz, 2)
+            let sp = m.slots + idx * 16
+            if __tas_load_i64(sp) == k {
+                __tas_store_i64(sp + 8, v)
+                return
+            }
+            eq = eq & ((15 << tz) ^ -1)
+        }
+        if first_avail < 0 {
+            let av = map_match_empty_or_del(grp)
+            if av != 0 {
+                first_avail = g * 16 + ushr(ctz(av), 2)
+            }
+        }
+        let em = map_match_byte(grp, 0x80)
+        if em != 0 {
+            var idx = first_avail
+            if idx < 0 { idx = g * 16 + ushr(ctz(em), 2) }
+            if __tas_load_u8(m.ctrl + idx) == 0x80 { m.growth_left -= 1 }
+            __tas_store_u8(m.ctrl + idx, h2)
+            let sp = m.slots + idx * 16
+            __tas_store_i64(sp, k)
+            __tas_store_i64(sp + 8, v)
+            m.len += 1
+            return
+        }
+        g += 1
+        if g == ng { g = 0 }
+    }
+}
+
+pub fn __tas_map_get_or(m: RtHashMap, k: i64, def: i64) -> i64 {
+    if m.num_groups == 0 { return def }
+    let h = map_hash(k)
+    let h2 = h & 0x7F
+    let ng = m.num_groups
+    var g = map_group_idx(h, ng)
+    while true {
+        let grp = m.ctrl + g * 16
+        var eq = map_match_byte(grp, h2)
+        while eq != 0 {
+            let tz = ctz(eq)
+            let idx = g * 16 + ushr(tz, 2)
+            let sp = m.slots + idx * 16
+            if __tas_load_i64(sp) == k {
+                return __tas_load_i64(sp + 8)
+            }
+            eq = eq & ((15 << tz) ^ -1)
+        }
+        if map_match_byte(grp, 0x80) != 0 { return def }
+        g += 1
+        if g == ng { g = 0 }
+    }
+    def
+}
+
+pub fn __tas_map_get(m: RtHashMap, k: i64) -> i64 {
+    __tas_map_get_or(m, k, 0)
+}
+
+pub fn __tas_map_contains(m: RtHashMap, k: i64) -> bool {
+    if m.num_groups == 0 { return false }
+    let h = map_hash(k)
+    let h2 = h & 0x7F
+    let ng = m.num_groups
+    var g = map_group_idx(h, ng)
+    while true {
+        let grp = m.ctrl + g * 16
+        var eq = map_match_byte(grp, h2)
+        while eq != 0 {
+            let tz = ctz(eq)
+            let idx = g * 16 + ushr(tz, 2)
+            if __tas_load_i64(m.slots + idx * 16) == k {
+                return true
+            }
+            eq = eq & ((15 << tz) ^ -1)
+        }
+        if map_match_byte(grp, 0x80) != 0 { return false }
+        g += 1
+        if g == ng { g = 0 }
+    }
+    false
+}
+
+pub fn __tas_map_has(m: RtHashMap, k: i64) -> bool {
+    __tas_map_contains(m, k)
+}
+
+pub fn __tas_map_remove(mut m: RtHashMap, k: i64) -> bool {
+    if m.num_groups == 0 { return false }
+    let h = map_hash(k)
+    let h2 = h & 0x7F
+    let ng = m.num_groups
+    var g = map_group_idx(h, ng)
+    while true {
+        let grp = m.ctrl + g * 16
+        var eq = map_match_byte(grp, h2)
+        while eq != 0 {
+            let tz = ctz(eq)
+            let idx = g * 16 + ushr(tz, 2)
+            if __tas_load_i64(m.slots + idx * 16) == k {
+                if map_match_byte(grp, 0x80) != 0 {
+                    __tas_store_u8(m.ctrl + idx, 0x80)
+                    m.growth_left += 1
+                } else {
+                    __tas_store_u8(m.ctrl + idx, 0xFE)
+                }
+                m.len -= 1
+                return true
+            }
+            eq = eq & ((15 << tz) ^ -1)
+        }
+        if map_match_byte(grp, 0x80) != 0 { return false }
+        g += 1
+        if g == ng { g = 0 }
+    }
+    false
+}
+
+pub fn __tas_map_len(m: RtHashMap) -> i64 {
+    m.len
+}

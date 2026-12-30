@@ -1,0 +1,443 @@
+// TAS Route B — Zero-Libc Linux AArch64 Two-Tier Allocator & Fast Memory Ops
+//
+// BSS layout (__tas_rt_bss(), 16 KiB zero-initialized, 64B-aligned):
+//   [24]       arena_top: i64
+//   [40]       bump_cur: i64
+//   [48]       bump_end: i64
+//   [56]       large_evict_rr: i64
+//   [64..160)  slab_free[12]: 12 x 8B free-list heads (classes 16B .. 32KiB)
+//   [160..480) large_cache[8]: 8 x 40B reuse slots {ptr, cap, raw_base, raw_bytes, kind}
+//
+// Allocation header at [p - 16]:
+//   [p - 16] = (kind << 60) | cap_bytes
+//              kind 0: slab class (16B .. 32KiB)
+//              kind 1: direct mmap (raw_base = p - 16, [p - 8] = raw_bytes)
+//              kind 2: aligned mmap ([p - 8] = raw_base, [raw_base] = raw_bytes)
+//   [p - 8]  = aux (next free ptr when freed in slab; raw_bytes for kind 1; raw_base for kind 2)
+
+// ---- Linux AArch64 mmap/munmap/mremap/madvise/exit_group raw helpers ----
+
+fn rt_alloc_trap() {
+    // Write "tas: out of memory\n" to stderr (fd=2) and exit_group(1)
+    let msg = "tas: out of memory\n"
+    __tas_syscall3(64, 2, __tas_str_data(msg), msg.len())
+    __tas_syscall1(94, 1)
+}
+
+fn rt_sys_mmap(len: i64) -> i64 {
+    // mmap(NULL, len, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=34, -1, 0)
+    let r = __tas_syscall6(222, 0, len, 3, 34, -1, 0)
+    if ugt(r, -4096) {
+        rt_alloc_trap()
+    }
+    r
+}
+
+fn rt_sys_munmap(addr: i64, len: i64) {
+    if addr != 0 && len > 0 {
+        __tas_syscall2(215, addr, len)
+    }
+}
+
+fn rt_sys_mremap(old_addr: i64, old_len: i64, new_len: i64) -> i64 {
+    // mremap(old_addr, old_len, new_len, MREMAP_MAYMOVE=1, 0)
+    __tas_syscall5(216, old_addr, old_len, new_len, 1, 0)
+}
+
+fn rt_hint_hugepage(addr: i64, bytes: i64) {
+    // MADV_HUGEPAGE = 14 on 2 MiB-aligned interior spans
+    let two_mb: i64 = 2097152
+    if addr == 0 || bytes < two_mb { return }
+    let mask: i64 = (two_mb - 1) ^ -1
+    let a = (addr + two_mb - 1) & mask
+    let e = (addr + bytes) & mask
+    if ugt(e, a) {
+        __tas_syscall3(233, a, e - a, 14)
+    }
+}
+
+// ---- Fast NEON Bulk Memory Primitives ----
+
+pub fn __tas_memcpy(dst: i64, src: i64, len: i64) {
+    if len <= 0 || dst == src { return }
+    var d = dst
+    var s = src
+    var n = len
+    while n >= 64 {
+        let v0 = __tas_vload(s)
+        let v1 = __tas_vload(s + 16)
+        let v2 = __tas_vload(s + 32)
+        let v3 = __tas_vload(s + 48)
+        __tas_vstore(d, v0)
+        __tas_vstore(d + 16, v1)
+        __tas_vstore(d + 32, v2)
+        __tas_vstore(d + 48, v3)
+        d += 64
+        s += 64
+        n -= 64
+    }
+    while n >= 16 {
+        __tas_vstore(d, __tas_vload(s))
+        d += 16
+        s += 16
+        n -= 16
+    }
+    while n >= 8 {
+        __tas_store_i64(d, __tas_load_i64(s))
+        d += 8
+        s += 8
+        n -= 8
+    }
+    while n > 0 {
+        __tas_store_u8(d, __tas_load_u8(s))
+        d += 1
+        s += 1
+        n -= 1
+    }
+}
+
+pub fn __tas_memmove(dst: i64, src: i64, len: i64) {
+    if len <= 0 || dst == src { return }
+    if ult(dst, src) || uge(dst, src + len) {
+        __tas_memcpy(dst, src, len)
+        return
+    }
+    var d = dst + len
+    var s = src + len
+    var n = len
+    while n >= 64 {
+        d -= 64
+        s -= 64
+        let v3 = __tas_vload(s + 48)
+        let v2 = __tas_vload(s + 32)
+        let v1 = __tas_vload(s + 16)
+        let v0 = __tas_vload(s)
+        __tas_vstore(d + 48, v3)
+        __tas_vstore(d + 32, v2)
+        __tas_vstore(d + 16, v1)
+        __tas_vstore(d, v0)
+        n -= 64
+    }
+    while n >= 16 {
+        d -= 16
+        s -= 16
+        __tas_vstore(d, __tas_vload(s))
+        n -= 16
+    }
+    while n >= 8 {
+        d -= 8
+        s -= 8
+        __tas_store_i64(d, __tas_load_i64(s))
+        n -= 8
+    }
+    while n > 0 {
+        d -= 1
+        s -= 1
+        __tas_store_u8(d, __tas_load_u8(s))
+        n -= 1
+    }
+}
+
+pub fn __tas_memset(dst: i64, byte_val: i64, len: i64) {
+    if len <= 0 { return }
+    let b = byte_val & 255
+    var d = dst
+    var n = len
+    if n >= 16 {
+        let v = __tas_vdup_16b(b)
+        while n >= 64 {
+            __tas_vstore(d, v)
+            __tas_vstore(d + 16, v)
+            __tas_vstore(d + 32, v)
+            __tas_vstore(d + 48, v)
+            d += 64
+            n -= 64
+        }
+        while n >= 16 {
+            __tas_vstore(d, v)
+            d += 16
+            n -= 16
+        }
+    }
+    if n >= 8 {
+        let w = b * 0x0101010101010101
+        __tas_store_i64(d, w)
+        d += 8
+        n -= 8
+    }
+    while n > 0 {
+        __tas_store_u8(d, b)
+        d += 1
+        n -= 1
+    }
+}
+
+pub fn __tas_memzero(dst: i64, len: i64) {
+    __tas_memset(dst, 0, len)
+}
+
+// ---- Slab Class Helpers ----
+
+fn rt_slab_class(bytes: i64) -> i64 {
+    if bytes <= 16 { return 0 }
+    // ceil_log2(bytes) - 4 for bytes in 17..32768
+    let bits = 64 - clz(bytes - 1)
+    bits - 4
+}
+
+fn rt_slab_alloc_class(cls: i64) -> i64 {
+    let bss = __tas_rt_bss()
+    let head_addr = bss + 64 + cls * 8
+    let head = __tas_load_i64(head_addr)
+    if head != 0 {
+        let next = __tas_load_i64(head - 8)
+        __tas_store_i64(head_addr, next)
+        return head
+    }
+    let payload: i64 = 16 << cls
+    let stride = payload + 16
+    var cur = __tas_load_i64(bss + 40)
+    var end = __tas_load_i64(bss + 48)
+    if cur == 0 || cur + stride > end {
+        // Carve fresh 256 KiB anonymous chunk
+        let chunk_sz: i64 = 262144
+        cur = rt_sys_mmap(chunk_sz)
+        end = cur + chunk_sz
+        __tas_store_i64(bss + 48, end)
+    }
+    __tas_store_i64(bss + 40, cur + stride)
+    let p = cur + 16
+    // kind = 0 (slab), cap_bytes = payload
+    __tas_store_i64(p - 16, payload)
+    __tas_store_i64(p - 8, 0)
+    p
+}
+
+// ---- Large-Buffer Reuse Cache (8 slots x 40B at bss + 160) ----
+
+fn rt_large_cache_try_pop(bytes: i64) -> i64 {
+    let bss = __tas_rt_bss()
+    let base = bss + 160
+    let max_cap = bytes * 2
+    var best_slot: i64 = -1
+    var best_cap: i64 = 0
+    for i in 0..8 {
+        let slot = base + i * 40
+        let ptr = __tas_load_i64(slot)
+        if ptr != 0 {
+            let cap = __tas_load_i64(slot + 8)
+            if cap >= bytes && cap <= max_cap {
+                if best_slot < 0 || cap < best_cap {
+                    best_slot = i
+                    best_cap = cap
+                }
+            }
+        }
+    }
+    if best_slot < 0 { return 0 }
+    let slot = base + best_slot * 40
+    let ptr = __tas_load_i64(slot)
+    __tas_store_i64(slot, 0)
+    __tas_store_i64(slot + 8, 0)
+    ptr
+}
+
+fn rt_large_cache_push(p: i64, cap: i64, raw_base: i64, raw_bytes: i64, kind: i64) -> bool {
+    // Only cache buffers up to 128 MiB
+    if cap <= 32768 || cap > 134217728 { return false }
+    let bss = __tas_rt_bss()
+    let base = bss + 160
+    var dst_slot: i64 = -1
+    for i in 0..8 {
+        let slot = base + i * 40
+        if __tas_load_i64(slot) == 0 {
+            dst_slot = i
+            break
+        }
+    }
+    if dst_slot < 0 {
+        // Evict round-robin slot via munmap
+        let rr = __tas_load_i64(bss + 56) & 7
+        __tas_store_i64(bss + 56, rr + 1)
+        let ev_slot = base + rr * 40
+        let ev_raw = __tas_load_i64(ev_slot + 16)
+        let ev_len = __tas_load_i64(ev_slot + 24)
+        rt_sys_munmap(ev_raw, ev_len)
+        dst_slot = rr
+    }
+    let slot = base + dst_slot * 40
+    __tas_store_i64(slot, p)
+    __tas_store_i64(slot + 8, cap)
+    __tas_store_i64(slot + 16, raw_base)
+    __tas_store_i64(slot + 24, raw_bytes)
+    __tas_store_i64(slot + 32, kind)
+    true
+}
+
+// ---- Core Allocator Public API ----
+
+pub fn __tas_alloc_aligned(bytes: i64, align: i64) -> i64 {
+    if bytes <= 0 { return 0 }
+    var a = align
+    if a < 16 { a = 16 }
+    // Ensure power-of-two alignment >= 16
+    let total_need = bytes + a + 32
+    let raw_bytes = (total_need + 4095) & (4095 ^ -1)
+    let raw_base = rt_sys_mmap(raw_bytes)
+    let p = (raw_base + 24 + a - 1) & ((a - 1) ^ -1)
+    let usable = (raw_base + raw_bytes) - p
+    let two_mb: i64 = 2097152
+    if bytes >= two_mb {
+        rt_hint_hugepage(p, usable)
+    }
+    __tas_store_i64(raw_base, raw_bytes)
+    // kind = 2 (aligned mmap)
+    let meta = (2 << 60) | usable
+    __tas_store_i64(p - 16, meta)
+    __tas_store_i64(p - 8, raw_base)
+    p
+}
+
+pub fn __tas_alloc(bytes: i64) -> i64 {
+    if bytes <= 0 { return 0 }
+    if bytes <= 32768 {
+        let cls = rt_slab_class(bytes)
+        return rt_slab_alloc_class(cls)
+    }
+    // Check 8-slot large-buffer reuse cache first (zero faults, zero syscalls!)
+    let cached = rt_large_cache_try_pop(bytes)
+    if cached != 0 { return cached }
+    let two_mb: i64 = 2097152
+    if bytes >= two_mb {
+        return __tas_alloc_aligned(bytes, two_mb)
+    }
+    let raw_bytes = (bytes + 16 + 4095) & (4095 ^ -1)
+    let raw_base = rt_sys_mmap(raw_bytes)
+    let p = raw_base + 16
+    let usable = raw_bytes - 16
+    // kind = 1 (direct mmap)
+    __tas_store_i64(p - 16, (1 << 60) | usable)
+    __tas_store_i64(p - 8, raw_bytes)
+    p
+}
+
+pub fn __tas_alloc_zeroed(bytes: i64) -> i64 {
+    if bytes <= 0 { return 0 }
+    let two_mb: i64 = 2097152
+    if bytes >= two_mb {
+        // Fresh anonymous mmap is kernel demand-zeroed: 0 cycles memset!
+        return __tas_alloc_aligned(bytes, two_mb)
+    }
+    let p = __tas_alloc(bytes)
+    __tas_memzero(p, bytes)
+    p
+}
+
+pub fn __tas_free(p: i64) {
+    if p == 0 { return }
+    let meta = __tas_load_i64(p - 16)
+    let kind = ushr(meta, 60)
+    let cap = meta & 0x0FFFFFFFFFFFFFFF
+    if kind == 0 {
+        let cls = rt_slab_class(cap)
+        let bss = __tas_rt_bss()
+        let head_addr = bss + 64 + cls * 8
+        let old_head = __tas_load_i64(head_addr)
+        __tas_store_i64(p - 8, old_head)
+        __tas_store_i64(head_addr, p)
+        return
+    }
+    if kind == 1 {
+        let raw_base = p - 16
+        let raw_bytes = __tas_load_i64(p - 8)
+        if !rt_large_cache_push(p, cap, raw_base, raw_bytes, 1) {
+            rt_sys_munmap(raw_base, raw_bytes)
+        }
+        return
+    }
+    if kind == 2 {
+        let raw_base = __tas_load_i64(p - 8)
+        let raw_bytes = __tas_load_i64(raw_base)
+        if !rt_large_cache_push(p, cap, raw_base, raw_bytes, 2) {
+            rt_sys_munmap(raw_base, raw_bytes)
+        }
+    }
+}
+
+pub fn __tas_realloc(p: i64, new_bytes: i64) -> i64 {
+    if p == 0 { return __tas_alloc(new_bytes) }
+    if new_bytes <= 0 {
+        __tas_free(p)
+        return 0
+    }
+    let meta = __tas_load_i64(p - 16)
+    let kind = ushr(meta, 60)
+    let old_cap = meta & 0x0FFFFFFFFFFFFFFF
+    if old_cap >= new_bytes { return p }
+    if kind == 1 && new_bytes > 32768 {
+        let raw_base = p - 16
+        let old_raw = __tas_load_i64(p - 8)
+        let new_raw = (new_bytes + 16 + 4095) & (4095 ^ -1)
+        let nr = rt_sys_mremap(raw_base, old_raw, new_raw)
+        if !ugt(nr, -4096) {
+            let np = nr + 16
+            let usable = new_raw - 16
+            __tas_store_i64(np - 16, (1 << 60) | usable)
+            __tas_store_i64(np - 8, new_raw)
+            return np
+        }
+    }
+    let np = __tas_alloc(new_bytes)
+    __tas_memcpy(np, p, old_cap)
+    __tas_free(p)
+    np
+}
+
+// ---- Scoped Bump Arena (`with Arena.new()`) ----
+// Arena node (16B): { prev: +0, head: +8 }
+// Chunk header (24B): { next: +0, used: +8, cap: +16, data... }
+
+pub fn __tas_arena_push() -> i64 {
+    let bss = __tas_rt_bss()
+    let prev = __tas_load_i64(bss + 24)
+    let node = __tas_alloc(16)
+    __tas_store_i64(node, prev)
+    __tas_store_i64(node + 8, 0)
+    __tas_store_i64(bss + 24, node)
+    node
+}
+
+pub fn __tas_arena_pop(arena_ptr: i64) {
+    if arena_ptr == 0 { return }
+    let bss = __tas_rt_bss()
+    var chunk = __tas_load_i64(arena_ptr + 8)
+    while chunk != 0 {
+        let nx = __tas_load_i64(chunk)
+        __tas_free(chunk)
+        chunk = nx
+    }
+    let prev = __tas_load_i64(arena_ptr)
+    __tas_store_i64(bss + 24, prev)
+    __tas_free(arena_ptr)
+}
+
+pub fn __tas_arena_alloc(sz: i64) -> i64 {
+    let bss = __tas_rt_bss()
+    let arena = __tas_load_i64(bss + 24)
+    if arena == 0 { return __tas_alloc(sz) }
+    let need = (sz + 7) & (7 ^ -1)
+    var chunk = __tas_load_i64(arena + 8)
+    if chunk == 0 || __tas_load_i64(chunk + 8) + need > __tas_load_i64(chunk + 16) {
+        var cap: i64 = 1048576
+        if need > cap { cap = need }
+        let nc = __tas_alloc(24 + cap)
+        __tas_store_i64(nc, chunk)
+        __tas_store_i64(nc + 8, 0)
+        __tas_store_i64(nc + 16, cap)
+        __tas_store_i64(arena + 8, nc)
+        chunk = nc
+    }
+    let used = __tas_load_i64(chunk + 8)
+    __tas_store_i64(chunk + 8, used + need)
+    chunk + 24 + used
+}

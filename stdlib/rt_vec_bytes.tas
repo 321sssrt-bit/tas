@@ -1,0 +1,593 @@
+// TAS Route B — Zero-Libc Containers: Vec[i64], Bytes, StrVec, StrMap
+//
+// Exact ABI-identical layouts matching docs/NATIVE_BACKEND_SPEC.md:
+//   RtVec / RtBytes / RtStrVec : 24B { data, len, cap }
+//   RtStrMap                   : 40B { ctrl, slots, num_groups, len, growth_left }
+
+use "rt_alloc.tas"
+use "rt_str_io.tas"
+
+pub struct RtVec {
+    data: i64,
+    len: i64,
+    cap: i64,
+}
+
+pub struct RtBytes {
+    data: i64,
+    len: i64,
+    cap: i64,
+}
+
+pub struct RtStrVec {
+    data: i64,
+    len: i64,
+    cap: i64,
+}
+
+pub struct RtStrMap {
+    ctrl: i64,
+    slots: i64,
+    num_groups: i64,
+    len: i64,
+    growth_left: i64,
+}
+
+// ---- Vec[i64] ----
+
+pub fn __tas_vec_new() -> RtVec {
+    RtVec { data: 0, len: 0, cap: 0 }
+}
+
+pub fn __tas_vec_with_capacity(cap: i64) -> RtVec {
+    if cap <= 0 {
+        return RtVec { data: 0, len: 0, cap: 0 }
+    }
+    let d = __tas_alloc(cap * 8)
+    RtVec { data: d, len: 0, cap: cap }
+}
+
+pub fn __tas_vec_zeroed(n: i64) -> RtVec {
+    if n <= 0 {
+        return RtVec { data: 0, len: 0, cap: 0 }
+    }
+    let d = __tas_alloc_zeroed(n * 8)
+    RtVec { data: d, len: n, cap: n }
+}
+
+pub fn __tas_vec_clone(src: RtVec) -> RtVec {
+    if src.len <= 0 {
+        return RtVec { data: 0, len: 0, cap: 0 }
+    }
+    let bytes = src.len * 8
+    let d = __tas_alloc(bytes)
+    __tas_memcpy(d, src.data, bytes)
+    RtVec { data: d, len: src.len, cap: src.len }
+}
+
+pub fn __tas_vec_grow(mut v: RtVec, need: i64) {
+    var nc = v.cap
+    if nc <= 0 { nc = 16 }
+    while nc < need {
+        nc *= 2
+    }
+    let nd = __tas_realloc(v.data, nc * 8)
+    v.data = nd
+    v.cap = nc
+}
+
+pub fn __tas_vec_reserve(mut v: RtVec, need: i64) {
+    if need > v.cap {
+        __tas_vec_grow(mut v, need)
+    }
+}
+
+pub fn __tas_vec_push(mut v: RtVec, x: i64) {
+    if v.len == v.cap {
+        var need: i64 = 16
+        if v.cap > 0 { need = v.cap + 1 }
+        __tas_vec_grow(mut v, need)
+    }
+    __tas_store_i64(v.data + v.len * 8, x)
+    v.len += 1
+}
+
+pub fn __tas_vec_pop(mut v: RtVec) -> i64 {
+    if v.len <= 0 { return 0 }
+    v.len -= 1
+    __tas_load_i64(v.data + v.len * 8)
+}
+
+pub fn __tas_vec_clear(mut v: RtVec) {
+    v.len = 0
+}
+
+pub fn __tas_vec_len(v: RtVec) -> i64 {
+    v.len
+}
+
+pub fn __tas_vec_get(v: RtVec, idx: i64) -> i64 {
+    __tas_load_i64(v.data + idx * 8)
+}
+
+pub fn __tas_vec_set(mut v: RtVec, idx: i64, val: i64) {
+    __tas_store_i64(v.data + idx * 8, val)
+}
+
+pub fn __tas_vec_free(mut v: RtVec) {
+    if v.data != 0 {
+        __tas_free(v.data)
+    }
+    v.data = 0
+    v.len = 0
+    v.cap = 0
+}
+
+// ---- Bytes (Vec[u8]) ----
+
+pub fn __tas_bytes_new() -> RtBytes {
+    RtBytes { data: 0, len: 0, cap: 0 }
+}
+
+pub fn __tas_bytes_with_capacity(cap: i64) -> RtBytes {
+    if cap <= 0 {
+        return RtBytes { data: 0, len: 0, cap: 0 }
+    }
+    let d = __tas_alloc(cap)
+    RtBytes { data: d, len: 0, cap: cap }
+}
+
+pub fn __tas_bytes_zeroed(n: i64) -> RtBytes {
+    if n <= 0 {
+        return RtBytes { data: 0, len: 0, cap: 0 }
+    }
+    // Uses kernel demand-zero mmap for >= 2 MiB: zero memset cost!
+    let d = __tas_alloc_zeroed(n)
+    RtBytes { data: d, len: n, cap: n }
+}
+
+pub fn __tas_bytes_clone(src: RtBytes) -> RtBytes {
+    if src.len <= 0 {
+        return RtBytes { data: 0, len: 0, cap: 0 }
+    }
+    let d = __tas_alloc(src.len)
+    __tas_memcpy(d, src.data, src.len)
+    RtBytes { data: d, len: src.len, cap: src.len }
+}
+
+pub fn __tas_bytes_grow(mut b: RtBytes, need: i64) {
+    var nc = b.cap
+    if nc <= 0 { nc = 16 }
+    while nc < need {
+        nc *= 2
+    }
+    let nd = __tas_realloc(b.data, nc)
+    b.data = nd
+    b.cap = nc
+}
+
+pub fn __tas_bytes_reserve(mut b: RtBytes, need: i64) {
+    if need > b.cap {
+        __tas_bytes_grow(mut b, need)
+    }
+}
+
+pub fn __tas_bytes_push(mut b: RtBytes, x: i64) {
+    if b.len == b.cap {
+        __tas_bytes_grow(mut b, b.len + 1)
+    }
+    __tas_store_u8(b.data + b.len, x & 255)
+    b.len += 1
+}
+
+pub fn __tas_bytes_push_u32_le(mut b: RtBytes, v: i64) {
+    let need = b.len + 4
+    if need > b.cap {
+        __tas_bytes_grow(mut b, need)
+    }
+    __tas_store_u32(b.data + b.len, v)
+    b.len = need
+}
+
+pub fn __tas_bytes_push_u64_le(mut b: RtBytes, v: i64) {
+    let need = b.len + 8
+    if need > b.cap {
+        __tas_bytes_grow(mut b, need)
+    }
+    __tas_store_i64(b.data + b.len, v)
+    b.len = need
+}
+
+pub fn __tas_bytes_push_bytes(mut b: RtBytes, other: RtBytes) {
+    if other.len <= 0 { return }
+    let need = b.len + other.len
+    if need > b.cap {
+        __tas_bytes_grow(mut b, need)
+    }
+    __tas_memcpy(b.data + b.len, other.data, other.len)
+    b.len = need
+}
+
+pub fn __tas_bytes_push_str(mut b: RtBytes, s: str) {
+    let slen = s.len()
+    if slen <= 0 { return }
+    let need = b.len + slen
+    if need > b.cap {
+        __tas_bytes_grow(mut b, need)
+    }
+    __tas_memcpy(b.data + b.len, __tas_str_data(s), slen)
+    b.len = need
+}
+
+pub fn __tas_bytes_set_u32_le(mut b: RtBytes, off: i64, v: i64) {
+    if off < 0 || off + 4 > b.len { return }
+    __tas_store_u32(b.data + off, v)
+}
+
+pub fn __tas_bytes_set_u64_le(mut b: RtBytes, off: i64, v: i64) {
+    if off < 0 || off + 8 > b.len { return }
+    __tas_store_i64(b.data + off, v)
+}
+
+pub fn __tas_bytes_len(b: RtBytes) -> i64 {
+    b.len
+}
+
+pub fn __tas_bytes_get(b: RtBytes, idx: i64) -> i64 {
+    __tas_load_u8(b.data + idx)
+}
+
+pub fn __tas_bytes_set(mut b: RtBytes, idx: i64, val: i64) {
+    __tas_store_u8(b.data + idx, val & 255)
+}
+
+pub fn __tas_bytes_free(mut b: RtBytes) {
+    if b.data != 0 {
+        __tas_free(b.data)
+    }
+    b.data = 0
+    b.len = 0
+    b.cap = 0
+}
+
+pub fn __tas_str_from_bytes(b: RtBytes) -> str {
+    __tas_str_from_raw(b.data, b.len)
+}
+
+// ---- StrVec (Vec[str], each element is 16B { data, len }) ----
+
+pub fn __tas_strvec_new() -> RtStrVec {
+    RtStrVec { data: 0, len: 0, cap: 0 }
+}
+
+pub fn __tas_strvec_with_capacity(cap: i64) -> RtStrVec {
+    if cap <= 0 {
+        return RtStrVec { data: 0, len: 0, cap: 0 }
+    }
+    let d = __tas_alloc(cap * 16)
+    RtStrVec { data: d, len: 0, cap: cap }
+}
+
+pub fn __tas_strvec_clone(src: RtStrVec) -> RtStrVec {
+    if src.len <= 0 {
+        return RtStrVec { data: 0, len: 0, cap: 0 }
+    }
+    let bytes = src.len * 16
+    let d = __tas_alloc(bytes)
+    __tas_memcpy(d, src.data, bytes)
+    RtStrVec { data: d, len: src.len, cap: src.len }
+}
+
+pub fn __tas_strvec_grow(mut sv: RtStrVec, need: i64) {
+    var nc = sv.cap
+    if nc <= 0 { nc = 16 }
+    while nc < need {
+        nc *= 2
+    }
+    let nd = __tas_realloc(sv.data, nc * 16)
+    sv.data = nd
+    sv.cap = nc
+}
+
+pub fn __tas_strvec_push(mut sv: RtStrVec, s: str) {
+    if sv.len == sv.cap {
+        __tas_strvec_grow(mut sv, sv.len + 1)
+    }
+    let dst = sv.data + sv.len * 16
+    __tas_store_i64(dst, __tas_str_data(s))
+    __tas_store_i64(dst + 8, s.len())
+    sv.len += 1
+}
+
+pub fn __tas_strvec_pop(mut sv: RtStrVec) -> str {
+    if sv.len <= 0 {
+        return ""
+    }
+    sv.len -= 1
+    let src = sv.data + sv.len * 16
+    __tas_str_make(__tas_load_i64(src), __tas_load_i64(src + 8))
+}
+
+pub fn __tas_strvec_clear(mut sv: RtStrVec) {
+    sv.len = 0
+}
+
+pub fn __tas_strvec_len(sv: RtStrVec) -> i64 {
+    sv.len
+}
+
+pub fn __tas_strvec_get(sv: RtStrVec, idx: i64) -> str {
+    let src = sv.data + idx * 16
+    __tas_str_make(__tas_load_i64(src), __tas_load_i64(src + 8))
+}
+
+pub fn __tas_strvec_set(mut sv: RtStrVec, idx: i64, s: str) {
+    let dst = sv.data + idx * 16
+    __tas_store_i64(dst, __tas_str_data(s))
+    __tas_store_i64(dst + 8, s.len())
+}
+
+pub fn __tas_strvec_free(mut sv: RtStrVec) {
+    if sv.data != 0 {
+        __tas_free(sv.data)
+    }
+    sv.data = 0
+    sv.len = 0
+    sv.cap = 0
+}
+
+// ---- StrMap (str -> i64, 16B NEON SwissTable, slot = 24B {key_ptr, key_len, val}) ----
+
+fn rt_strmap_hash(ptr: i64, len: i64) -> i64 {
+    var h: i64 = 0xCBF29CE484222325 ^ len
+    var i: i64 = 0
+    while i + 8 <= len {
+        let w = __tas_load_i64(ptr + i)
+        h = (h ^ w) * 0x100000001B3
+        i += 8
+    }
+    while i < len {
+        h = (h ^ __tas_load_u8(ptr + i)) * 0x100000001B3
+        i += 1
+    }
+    h = h ^ ushr(h, 30)
+    h = h * 0xBF58476D1CE4E5B9
+    h = h ^ ushr(h, 27)
+    h
+}
+
+fn rt_strmap_group_idx(h: i64, ng: i64) -> i64 {
+    ushr((ushr(h, 32) & 0xFFFFFFFF) * ng, 32)
+}
+
+fn rt_strmap_match_byte(grp: i64, tag: i64) -> i64 {
+    __tas_vshrn4_u64(__tas_vcmeq_16b(__tas_vload(grp), __tas_vdup_16b(tag)))
+}
+
+fn rt_strmap_match_empty_or_del(grp: i64) -> i64 {
+    __tas_vshrn4_u64(__tas_vcmlt0_16b(__tas_vload(grp)))
+}
+
+fn rt_strmap_bytes_eq(p1: i64, p2: i64, len: i64) -> bool {
+    if p1 == p2 { return true }
+    var i: i64 = 0
+    while i + 8 <= len {
+        if __tas_load_i64(p1 + i) != __tas_load_i64(p2 + i) { return false }
+        i += 8
+    }
+    while i < len {
+        if __tas_load_u8(p1 + i) != __tas_load_u8(p2 + i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn rt_strmap_alloc(mut m: RtStrMap, ng0: i64) {
+    var ng = ng0
+    if ng < 1 { ng = 1 }
+    let cap = ng * 16
+    let ctrl_bytes = (cap + 63) & (63 ^ -1)
+    let total_bytes = ctrl_bytes + cap * 24
+    let mem = __tas_alloc(total_bytes)
+    __tas_memset(mem, 0x80, cap)
+    m.ctrl = mem
+    m.slots = mem + ctrl_bytes
+    m.num_groups = ng
+    m.len = 0
+    var gl = (cap * 7) / 8
+    if gl <= 0 { gl = 1 }
+    m.growth_left = gl
+}
+
+pub fn __tas_strmap_new() -> RtStrMap {
+    RtStrMap { ctrl: 0, slots: 0, num_groups: 0, len: 0, growth_left: 0 }
+}
+
+pub fn __tas_strmap_with_capacity(n: i64) -> RtStrMap {
+    var m = RtStrMap { ctrl: 0, slots: 0, num_groups: 0, len: 0, growth_left: 0 }
+    if n <= 0 { return m }
+    let need = (n * 8 + 6) / 7
+    let ng = (need + 15) / 16
+    rt_strmap_alloc(mut m, ng)
+    m
+}
+
+pub fn __tas_strmap_free(mut m: RtStrMap) {
+    if m.ctrl != 0 { __tas_free(m.ctrl) }
+    m.ctrl = 0
+    m.slots = 0
+    m.num_groups = 0
+    m.len = 0
+    m.growth_left = 0
+}
+
+pub fn __tas_strmap_clone(src: RtStrMap) -> RtStrMap {
+    if src.num_groups == 0 { return __tas_strmap_new() }
+    var dst = __tas_strmap_new()
+    rt_strmap_alloc(mut dst, src.num_groups)
+    let cap = src.num_groups * 16
+    __tas_memcpy(dst.ctrl, src.ctrl, cap)
+    __tas_memcpy(dst.slots, src.slots, cap * 24)
+    dst.len = src.len
+    dst.growth_left = src.growth_left
+    dst
+}
+
+fn rt_strmap_rehash(mut m: RtStrMap, new_ng: i64) {
+    var nm = __tas_strmap_new()
+    rt_strmap_alloc(mut nm, new_ng)
+    let old_cap = m.num_groups * 16
+    for i in 0..old_cap {
+        let cb = __tas_load_u8(m.ctrl + i)
+        if (cb & 0x80) == 0 {
+            let sp = m.slots + i * 24
+            let kp = __tas_load_i64(sp)
+            let kl = __tas_load_i64(sp + 8)
+            let v = __tas_load_i64(sp + 16)
+            let h = rt_strmap_hash(kp, kl)
+            let h2 = h & 0x7F
+            var g = rt_strmap_group_idx(h, new_ng)
+            while true {
+                let em = rt_strmap_match_byte(nm.ctrl + g * 16, 0x80)
+                if em != 0 {
+                    let idx = g * 16 + ushr(ctz(em), 2)
+                    __tas_store_u8(nm.ctrl + idx, h2)
+                    let dsp = nm.slots + idx * 24
+                    __tas_store_i64(dsp, kp)
+                    __tas_store_i64(dsp + 8, kl)
+                    __tas_store_i64(dsp + 16, v)
+                    nm.len += 1
+                    nm.growth_left -= 1
+                    break
+                }
+                g += 1
+                if g == new_ng { g = 0 }
+            }
+        }
+    }
+    if m.ctrl != 0 { __tas_free(m.ctrl) }
+    m.ctrl = nm.ctrl
+    m.slots = nm.slots
+    m.num_groups = nm.num_groups
+    m.len = nm.len
+    m.growth_left = nm.growth_left
+}
+
+pub fn __tas_strmap_insert(mut m: RtStrMap, key: str, val: i64) {
+    if m.growth_left == 0 {
+        let cap = m.num_groups * 16
+        var ng: i64 = 2
+        if m.num_groups != 0 {
+            if m.len * 2 < cap { ng = m.num_groups } else { ng = m.num_groups * 2 }
+        }
+        rt_strmap_rehash(mut m, ng)
+    }
+    let kp = __tas_str_data(key)
+    let kl = key.len()
+    let h = rt_strmap_hash(kp, kl)
+    let h2 = h & 0x7F
+    let ng = m.num_groups
+    var g = rt_strmap_group_idx(h, ng)
+    var first_avail: i64 = -1
+    while true {
+        let grp = m.ctrl + g * 16
+        var eq = rt_strmap_match_byte(grp, h2)
+        while eq != 0 {
+            let tz = ctz(eq)
+            let idx = g * 16 + ushr(tz, 2)
+            let sp = m.slots + idx * 24
+            if __tas_load_i64(sp + 8) == kl && rt_strmap_bytes_eq(__tas_load_i64(sp), kp, kl) {
+                __tas_store_i64(sp + 16, val)
+                return
+            }
+            eq = eq & ((15 << tz) ^ -1)
+        }
+        if first_avail < 0 {
+            let av = rt_strmap_match_empty_or_del(grp)
+            if av != 0 {
+                first_avail = g * 16 + ushr(ctz(av), 2)
+            }
+        }
+        let em = rt_strmap_match_byte(grp, 0x80)
+        if em != 0 {
+            var idx = first_avail
+            if idx < 0 { idx = g * 16 + ushr(ctz(em), 2) }
+            if __tas_load_u8(m.ctrl + idx) == 0x80 { m.growth_left -= 1 }
+            __tas_store_u8(m.ctrl + idx, h2)
+            let sp = m.slots + idx * 24
+            __tas_store_i64(sp, kp)
+            __tas_store_i64(sp + 8, kl)
+            __tas_store_i64(sp + 16, val)
+            m.len += 1
+            return
+        }
+        g += 1
+        if g == ng { g = 0 }
+    }
+}
+
+pub fn __tas_strmap_get_or(m: RtStrMap, key: str, def: i64) -> i64 {
+    if m.num_groups == 0 { return def }
+    let kp = __tas_str_data(key)
+    let kl = key.len()
+    let h = rt_strmap_hash(kp, kl)
+    let h2 = h & 0x7F
+    let ng = m.num_groups
+    var g = rt_strmap_group_idx(h, ng)
+    while true {
+        let grp = m.ctrl + g * 16
+        var eq = rt_strmap_match_byte(grp, h2)
+        while eq != 0 {
+            let tz = ctz(eq)
+            let idx = g * 16 + ushr(tz, 2)
+            let sp = m.slots + idx * 24
+            if __tas_load_i64(sp + 8) == kl && rt_strmap_bytes_eq(__tas_load_i64(sp), kp, kl) {
+                return __tas_load_i64(sp + 16)
+            }
+            eq = eq & ((15 << tz) ^ -1)
+        }
+        if rt_strmap_match_byte(grp, 0x80) != 0 { return def }
+        g += 1
+        if g == ng { g = 0 }
+    }
+    def
+}
+
+pub fn __tas_strmap_get(m: RtStrMap, key: str) -> i64 {
+    __tas_strmap_get_or(m, key, 0)
+}
+
+pub fn __tas_strmap_has(m: RtStrMap, key: str) -> bool {
+    if m.num_groups == 0 { return false }
+    let kp = __tas_str_data(key)
+    let kl = key.len()
+    let h = rt_strmap_hash(kp, kl)
+    let h2 = h & 0x7F
+    let ng = m.num_groups
+    var g = rt_strmap_group_idx(h, ng)
+    while true {
+        let grp = m.ctrl + g * 16
+        var eq = rt_strmap_match_byte(grp, h2)
+        while eq != 0 {
+            let tz = ctz(eq)
+            let idx = g * 16 + ushr(tz, 2)
+            let sp = m.slots + idx * 24
+            if __tas_load_i64(sp + 8) == kl && rt_strmap_bytes_eq(__tas_load_i64(sp), kp, kl) {
+                return true
+            }
+            eq = eq & ((15 << tz) ^ -1)
+        }
+        if rt_strmap_match_byte(grp, 0x80) != 0 { return false }
+        g += 1
+        if g == ng { g = 0 }
+    }
+    false
+}
+
+pub fn __tas_strmap_contains(m: RtStrMap, key: str) -> bool {
+    __tas_strmap_has(m, key)
+}
+
+pub fn __tas_strmap_len(m: RtStrMap) -> i64 {
+    m.len
+}

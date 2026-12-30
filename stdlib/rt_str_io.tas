@@ -1,0 +1,297 @@
+// TAS Route B — Zero-Libc String Runtime & Buffered Stdout/Stderr I/O
+//
+// BSS offsets used:
+//   [32]        str_slab_head: i64 (linked list of 64 KiB bump slabs)
+//   [480]       stdout_used: i64
+//   [512..4608) stdout_buf[4096]
+
+use "rt_alloc.tas"
+
+// ---- String Bump Slab Allocator ----
+// Slab header (24B): { next: +0, used: +8, cap: +16, data... }
+
+pub fn __tas_str_alloc(bytes: i64) -> i64 {
+    var need = bytes
+    if need < 1 { need = 1 }
+    if need > 16384 {
+        return __tas_alloc(need)
+    }
+    let bss = __tas_rt_bss()
+    var slab = __tas_load_i64(bss + 32)
+    if slab == 0 || __tas_load_i64(slab + 8) + need > __tas_load_i64(slab + 16) {
+        let cap: i64 = 65536
+        let ns = __tas_alloc(24 + cap)
+        __tas_store_i64(ns, slab)
+        __tas_store_i64(ns + 8, 0)
+        __tas_store_i64(ns + 16, cap)
+        __tas_store_i64(bss + 32, ns)
+        slab = ns
+    }
+    let used = __tas_load_i64(slab + 8)
+    __tas_store_i64(slab + 8, used + need)
+    slab + 24 + used
+}
+
+// ---- C-string length helper (for argv strings) ----
+
+pub fn __tas_cstr_len(ptr: i64) -> i64 {
+    if ptr == 0 { return 0 }
+    var n: i64 = 0
+    while __tas_load_u8(ptr + n) != 0 {
+        n += 1
+    }
+    n
+}
+
+// ---- str Operations (`str = { data, len }`, NUL-terminated at data[len]) ----
+
+pub fn __tas_str_len(s: str) -> i64 {
+    // Fallback if called directly; compiler projects str.len in O(1) from {data, len}
+    __tas_cstr_len(__tas_str_data(s))
+}
+
+pub fn __tas_str_byte_at(s: str, idx: i64) -> i64 {
+    if idx < 0 || idx >= s.len() {
+        let msg = "tas: str.byte_at out of bounds\n"
+        __tas_syscall3(64, 2, __tas_str_data(msg), msg.len())
+        __tas_syscall1(94, 1)
+    }
+    __tas_load_u8(__tas_str_data(s) + idx)
+}
+
+pub fn __tas_str_eq(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    if la != lb { return false }
+    let pa = __tas_str_data(a)
+    let pb = __tas_str_data(b)
+    if pa == pb { return true }
+    var i: i64 = 0
+    while i + 8 <= la {
+        if __tas_load_i64(pa + i) != __tas_load_i64(pb + i) { return false }
+        i += 8
+    }
+    while i < la {
+        if __tas_load_u8(pa + i) != __tas_load_u8(pb + i) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn __tas_str_slice(s: str, lo0: i64, hi0: i64) -> str {
+    let slen = s.len()
+    var lo = lo0
+    var hi = hi0
+    if lo < 0 { lo = 0 }
+    if hi > slen { hi = slen }
+    if lo >= hi {
+        let p = __tas_str_alloc(1)
+        __tas_store_u8(p, 0)
+        return __tas_str_make(p, 0)
+    }
+    let n = hi - lo
+    let p = __tas_str_alloc(n + 1)
+    __tas_memcpy(p, __tas_str_data(s) + lo, n)
+    __tas_store_u8(p + n, 0)
+    __tas_str_make(p, n)
+}
+
+pub fn __tas_str_concat(a: str, b: str) -> str {
+    let la = a.len()
+    let lb = b.len()
+    let n = la + lb
+    let p = __tas_str_alloc(n + 1)
+    if la > 0 { __tas_memcpy(p, __tas_str_data(a), la) }
+    if lb > 0 { __tas_memcpy(p + la, __tas_str_data(b), lb) }
+    __tas_store_u8(p + n, 0)
+    __tas_str_make(p, n)
+}
+
+pub fn __tas_str_from_raw(ptr: i64, len: i64) -> str {
+    var n = len
+    if n < 0 { n = 0 }
+    let p = __tas_str_alloc(n + 1)
+    if n > 0 && ptr != 0 { __tas_memcpy(p, ptr, n) }
+    __tas_store_u8(p + n, 0)
+    __tas_str_make(p, n)
+}
+
+pub fn __tas_str_starts_with(s: str, prefix: str) -> bool {
+    let ls = s.len()
+    let lp = prefix.len()
+    if lp > ls { return false }
+    let ps = __tas_str_data(s)
+    let pp = __tas_str_data(prefix)
+    var i: i64 = 0
+    while i < lp {
+        if __tas_load_u8(ps + i) != __tas_load_u8(pp + i) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn __tas_str_ends_with(s: str, suffix: str) -> bool {
+    let ls = s.len()
+    let lq = suffix.len()
+    if lq > ls { return false }
+    let ps = __tas_str_data(s) + (ls - lq)
+    let pq = __tas_str_data(suffix)
+    var i: i64 = 0
+    while i < lq {
+        if __tas_load_u8(ps + i) != __tas_load_u8(pq + i) { return false }
+        i += 1
+    }
+    true
+}
+
+// ---- Fast i64 -> decimal formatter (into caller buffer of >= 24 bytes) ----
+
+pub fn __tas_fmt_i64(buf: i64, x: i64) -> i64 {
+    let tmp = __tas_alloca(32)
+    var neg = false
+    var u: i64 = x
+    if x < 0 {
+        neg = true
+        // Two's complement negate handles INT64_MIN cleanly when treated unsigned
+        u = 0 - x
+    }
+    var n: i64 = 0
+    if u == 0 {
+        __tas_store_u8(tmp, 48)
+        n = 1
+    } else {
+        while u != 0 {
+            let q = udiv(u, 10)
+            let r = u - q * 10
+            __tas_store_u8(tmp + n, 48 + r)
+            n += 1
+            u = q
+        }
+    }
+    var out: i64 = 0
+    if neg {
+        __tas_store_u8(buf, 45)
+        out = 1
+    }
+    var i = n - 1
+    while i >= 0 {
+        __tas_store_u8(buf + out, __tas_load_u8(tmp + i))
+        out += 1
+        i -= 1
+    }
+    out
+}
+
+pub fn __tas_str_from_i64(x: i64) -> str {
+    let tmp = __tas_alloca(32)
+    let n = __tas_fmt_i64(tmp, x)
+    let p = __tas_str_alloc(n + 1)
+    __tas_memcpy(p, tmp, n)
+    __tas_store_u8(p + n, 0)
+    __tas_str_make(p, n)
+}
+
+// ---- Buffered Stdout & Unbuffered Stderr Writers ----
+
+fn rt_write_all_fd(fd: i64, ptr: i64, len: i64) -> bool {
+    var off: i64 = 0
+    while off < len {
+        let r = __tas_syscall3(64, fd, ptr + off, len - off)
+        if r == -4 { continue } // EINTR
+        if r <= 0 { return false }
+        off += r
+    }
+    true
+}
+
+pub fn __tas_io_flush() {
+    let bss = __tas_rt_bss()
+    let used = __tas_load_i64(bss + 480)
+    if used > 0 {
+        rt_write_all_fd(1, bss + 512, used)
+        __tas_store_i64(bss + 480, 0)
+    }
+}
+
+fn rt_stdout_append(ptr: i64, len: i64) {
+    if len <= 0 { return }
+    let bss = __tas_rt_bss()
+    let used = __tas_load_i64(bss + 480)
+    if used + len <= 4096 {
+        __tas_memcpy(bss + 512 + used, ptr, len)
+        __tas_store_i64(bss + 480, used + len)
+        return
+    }
+    if used > 0 {
+        rt_write_all_fd(1, bss + 512, used)
+        __tas_store_i64(bss + 480, 0)
+    }
+    if len >= 4096 {
+        rt_write_all_fd(1, ptr, len)
+    } else {
+        __tas_memcpy(bss + 512, ptr, len)
+        __tas_store_i64(bss + 480, len)
+    }
+}
+
+fn rt_stdout_push_byte(b: i64) {
+    let bss = __tas_rt_bss()
+    var used = __tas_load_i64(bss + 480)
+    if used >= 4096 {
+        rt_write_all_fd(1, bss + 512, used)
+        used = 0
+    }
+    __tas_store_u8(bss + 512 + used, b)
+    __tas_store_i64(bss + 480, used + 1)
+}
+
+pub fn __tas_print_str(s: str) {
+    rt_stdout_append(__tas_str_data(s), s.len())
+}
+
+pub fn __tas_print_i64(x: i64) {
+    let buf = __tas_alloca(32)
+    let n = __tas_fmt_i64(buf, x)
+    rt_stdout_append(buf, n)
+}
+
+pub fn __tas_println_empty() {
+    rt_stdout_push_byte(10)
+    __tas_io_flush()
+}
+
+pub fn __tas_println_str(s: str) {
+    rt_stdout_append(__tas_str_data(s), s.len())
+    rt_stdout_push_byte(10)
+    __tas_io_flush()
+}
+
+pub fn __tas_println_i64(x: i64) {
+    let buf = __tas_alloca(32)
+    let n = __tas_fmt_i64(buf, x)
+    __tas_store_u8(buf + n, 10)
+    rt_stdout_append(buf, n + 1)
+    __tas_io_flush()
+}
+
+pub fn __tas_println_bool(b: bool) {
+    if b {
+        __tas_println_str("true")
+    } else {
+        __tas_println_str("false")
+    }
+}
+
+pub fn __tas_eprintln_str(s: str) {
+    rt_write_all_fd(2, __tas_str_data(s), s.len())
+    let nl = __tas_alloca(16)
+    __tas_store_u8(nl, 10)
+    rt_write_all_fd(2, nl, 1)
+}
+
+pub fn __tas_eprintln_i64(x: i64) {
+    let buf = __tas_alloca(32)
+    let n = __tas_fmt_i64(buf, x)
+    __tas_store_u8(buf + n, 10)
+    rt_write_all_fd(2, buf, n + 1)
+}

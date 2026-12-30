@@ -1,0 +1,284 @@
+// TAS Route B — std.encoding.base64 (Strict RFC 4648 §3.5, ARM64 NEON ld3/tbl/st4 & ld4/3-LUT/st3)
+//
+// BSS offsets used:
+//   [488]        tables_inited bitmask (bit 1 = Base64 tables initialized)
+//   [4864..5120) B64_DEC[256] (0xFF = invalid, 0..63 = valid)
+//   [5632..5648) OFF_LUT[16]  (encode 1-reg TBL offset table)
+//   [5648..5664) LO_LUT[16]   (decode strict RFC 4648 low-nibble validation table)
+//   [5664..5680) HI_LUT[16]   (decode strict RFC 4648 high-nibble validation table)
+//   [5680..5696) ROLL_LUT[16] (decode offset table)
+//   [5696..5760) B64_ENC[64]  (scalar encode alphabet)
+
+use "rt_alloc.tas"
+use "rt_vec_bytes.tas"
+
+fn b64_init_tables() {
+    let bss = __tas_rt_bss()
+    let flags = __tas_load_i64(bss + 488)
+    if (flags & 2) != 0 { return }
+
+    // Scalar encode alphabet (64B at bss + 5696)
+    let enc = bss + 5696
+    for i in 0..26 { __tas_store_u8(enc + i, 65 + i) }
+    for i in 0..26 { __tas_store_u8(enc + 26 + i, 97 + i) }
+    for i in 0..10 { __tas_store_u8(enc + 52 + i, 48 + i) }
+    __tas_store_u8(enc + 62, 43) // '+'
+    __tas_store_u8(enc + 63, 47) // '/'
+
+    // Scalar decode table (256B at bss + 4864), 255 = invalid
+    let dec = bss + 4864
+    __tas_memset(dec, 255, 256)
+    for i in 0..26 { __tas_store_u8(dec + 65 + i, i) }
+    for i in 0..26 { __tas_store_u8(dec + 97 + i, 26 + i) }
+    for i in 0..10 { __tas_store_u8(dec + 48 + i, 52 + i) }
+    __tas_store_u8(dec + 43, 62) // '+'
+    __tas_store_u8(dec + 47, 63) // '/'
+
+    // NEON OFF_LUT[16] at bss + 5632: { 65, 71, -4 x 10, -19, -16, 0, 0 }
+    let off = bss + 5632
+    __tas_store_u8(off + 0, 65)
+    __tas_store_u8(off + 1, 71)
+    for i in 2..12 { __tas_store_u8(off + i, 252) }
+    __tas_store_u8(off + 12, 237)
+    __tas_store_u8(off + 13, 240)
+    __tas_store_u8(off + 14, 0)
+    __tas_store_u8(off + 15, 0)
+
+    // NEON LO_LUT[16] at bss + 5648
+    let lo = bss + 5648
+    __tas_store_u8(lo + 0, 0x15)
+    for i in 1..10 { __tas_store_u8(lo + i, 0x11) }
+    __tas_store_u8(lo + 10, 0x13)
+    __tas_store_u8(lo + 11, 0x1A)
+    __tas_store_u8(lo + 12, 0x1B)
+    __tas_store_u8(lo + 13, 0x1B)
+    __tas_store_u8(lo + 14, 0x1B)
+    __tas_store_u8(lo + 15, 0x1A)
+
+    // NEON HI_LUT[16] at bss + 5664
+    let hi = bss + 5664
+    __tas_store_u8(hi + 0, 0x10); __tas_store_u8(hi + 1, 0x10)
+    __tas_store_u8(hi + 2, 0x01); __tas_store_u8(hi + 3, 0x02)
+    __tas_store_u8(hi + 4, 0x04); __tas_store_u8(hi + 5, 0x08)
+    __tas_store_u8(hi + 6, 0x04); __tas_store_u8(hi + 7, 0x08)
+    for i in 8..16 { __tas_store_u8(hi + i, 0x10) }
+
+    // NEON ROLL_LUT[16] at bss + 5680: { 0, 16, 19, 4, -65, -65, -71, -71, 0..0 }
+    let rl = bss + 5680
+    __tas_memzero(rl, 16)
+    __tas_store_u8(rl + 1, 16)
+    __tas_store_u8(rl + 2, 19)
+    __tas_store_u8(rl + 3, 4)
+    __tas_store_u8(rl + 4, 191)
+    __tas_store_u8(rl + 5, 191)
+    __tas_store_u8(rl + 6, 185)
+    __tas_store_u8(rl + 7, 185)
+
+    __tas_store_i64(bss + 488, flags | 2)
+}
+
+fn b64_enc_map1(x: v128, v51: v128, v25: v128, off_lut: v128) -> v128 {
+    // x in 0..63: (x > 25) unsigned is identical to (x >= 26)
+    let idx = __tas_vsub_16b(__tas_vqsub_16b(x, v51), __tas_vcmhi_16b(x, v25))
+    __tas_vadd_16b(x, __tas_vtbl1(off_lut, idx))
+}
+
+fn b64_dec_map1(v: v128, lo_lut: v128, hi_lut: v128, roll_lut: v128,
+                v0f: v128, v2f: v128, mut err_acc: v128) -> v128 {
+    let hi = __tas_vushr_16b(v, 4)
+    let lo = __tas_vand(v, v0f)
+    let bad = __tas_vand(__tas_vtbl1(lo_lut, lo), __tas_vtbl1(hi_lut, hi))
+    err_acc = __tas_vorr(err_acc, bad)
+    let idx = __tas_vadd_16b(hi, __tas_vcmeq_16b(v, v2f))
+    __tas_vadd_16b(v, __tas_vtbl1(roll_lut, idx))
+}
+
+pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
+    let len = b.len
+    if b.data == 0 || len <= 0 {
+        return RtBytes { data: 0, len: 0, cap: 0 }
+    }
+    b64_init_tables()
+    let bss = __tas_rt_bss()
+    let enc_tbl = bss + 5696
+    let olen = ((len + 2) / 3) * 4
+    let dst = __tas_alloc(olen + 32)
+    let src = b.data
+    var i: i64 = 0
+    var j: i64 = 0
+
+    // NEON 48B -> 64B loop (vld3 -> 1-reg vtbl1 -> vst4)
+    let off_lut = __tas_vload(bss + 5632)
+    let v51 = __tas_vdup_16b(51)
+    let v25 = __tas_vdup_16b(25)
+    let m3f = __tas_vdup_16b(0x3F)
+    var in0 = __tas_vdup_16b(0)
+    var in1 = __tas_vdup_16b(0)
+    var in2 = __tas_vdup_16b(0)
+    while i + 48 <= len {
+        __tas_vld3(src + i, mut in0, mut in1, mut in2)
+        let e0 = __tas_vushr_16b(in0, 2)
+        let e1 = __tas_vand(__tas_vorr(__tas_vshl_16b(in0, 4), __tas_vushr_16b(in1, 4)), m3f)
+        let e2 = __tas_vand(__tas_vorr(__tas_vshl_16b(in1, 2), __tas_vushr_16b(in2, 6)), m3f)
+        let e3 = __tas_vand(in2, m3f)
+        let o0 = b64_enc_map1(e0, v51, v25, off_lut)
+        let o1 = b64_enc_map1(e1, v51, v25, off_lut)
+        let o2 = b64_enc_map1(e2, v51, v25, off_lut)
+        let o3 = b64_enc_map1(e3, v51, v25, off_lut)
+        __tas_vst4(dst + j, o0, o1, o2, o3)
+        i += 48
+        j += 64
+    }
+
+    // Scalar 3B -> 4B tail
+    while i + 3 <= len {
+        let v = ((__tas_load_u8(src + i) << 16) |
+                 (__tas_load_u8(src + i + 1) << 8) |
+                 __tas_load_u8(src + i + 2))
+        __tas_store_u8(dst + j,     __tas_load_u8(enc_tbl + (ushr(v, 18) & 63)))
+        __tas_store_u8(dst + j + 1, __tas_load_u8(enc_tbl + (ushr(v, 12) & 63)))
+        __tas_store_u8(dst + j + 2, __tas_load_u8(enc_tbl + (ushr(v, 6)  & 63)))
+        __tas_store_u8(dst + j + 3, __tas_load_u8(enc_tbl + (v & 63)))
+        i += 3
+        j += 4
+    }
+    if i < len {
+        var v = __tas_load_u8(src + i) << 16
+        let has2 = i + 1 < len
+        if has2 { v = v | (__tas_load_u8(src + i + 1) << 8) }
+        __tas_store_u8(dst + j,     __tas_load_u8(enc_tbl + (ushr(v, 18) & 63)))
+        __tas_store_u8(dst + j + 1, __tas_load_u8(enc_tbl + (ushr(v, 12) & 63)))
+        if has2 {
+            __tas_store_u8(dst + j + 2, __tas_load_u8(enc_tbl + (ushr(v, 6) & 63)))
+        } else {
+            __tas_store_u8(dst + j + 2, 61) // '='
+        }
+        __tas_store_u8(dst + j + 3, 61) // '='
+        j += 4
+    }
+    RtBytes { data: dst, len: j, cap: olen + 32 }
+}
+
+pub fn __tas_base64_decode(b: RtBytes) -> RtBytes {
+    let len = b.len
+    if b.data == 0 || len <= 0 || (len & 3) != 0 {
+        return RtBytes { data: 0, len: 0, cap: 0 }
+    }
+    let src = b.data
+    var pad: i64 = 0
+    if __tas_load_u8(src + len - 1) == 61 {
+        pad = 1
+        if len >= 2 && __tas_load_u8(src + len - 2) == 61 {
+            pad = 2
+        }
+    } else if len >= 2 && __tas_load_u8(src + len - 2) == 61 {
+        return RtBytes { data: 0, len: 0, cap: 0 }
+    }
+
+    b64_init_tables()
+    let bss = __tas_rt_bss()
+    let dec_tbl = bss + 4864
+    let olen = (len / 4) * 3 - pad
+    let dst = __tas_alloc(olen + 32)
+    var full_end = len
+    if pad > 0 { full_end = len - 4 }
+    var i: i64 = 0
+    var j: i64 = 0
+
+    // NEON 256B (4x64B) & 64B strict RFC 4648 decode loop
+    let lo_lut = __tas_vload(bss + 5648)
+    let hi_lut = __tas_vload(bss + 5664)
+    let roll_lut = __tas_vload(bss + 5680)
+    let v0f = __tas_vdup_16b(0x0F)
+    let v2f = __tas_vdup_16b(0x2F)
+    var err_acc = __tas_vdup_16b(0)
+    var c0 = __tas_vdup_16b(0)
+    var c1 = __tas_vdup_16b(0)
+    var c2 = __tas_vdup_16b(0)
+    var c3 = __tas_vdup_16b(0)
+
+    while i + 256 <= full_end {
+        for _ in 0..4 {
+            __tas_vld4(src + i, mut c0, mut c1, mut c2, mut c3)
+            let d0 = b64_dec_map1(c0, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+            let d1 = b64_dec_map1(c1, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+            let d2 = b64_dec_map1(c2, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+            let d3 = b64_dec_map1(c3, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+            let o0 = __tas_vorr(__tas_vshl_16b(d0, 2), __tas_vushr_16b(d1, 4))
+            let o1 = __tas_vorr(__tas_vshl_16b(d1, 4), __tas_vushr_16b(d2, 2))
+            let o2 = __tas_vorr(__tas_vshl_16b(d2, 6), d3)
+            __tas_vst3(dst + j, o0, o1, o2)
+            i += 64
+            j += 48
+        }
+        if __tas_vumaxv_16b(err_acc) != 0 {
+            __tas_free(dst)
+            return RtBytes { data: 0, len: 0, cap: 0 }
+        }
+    }
+    while i + 64 <= full_end {
+        __tas_vld4(src + i, mut c0, mut c1, mut c2, mut c3)
+        let d0 = b64_dec_map1(c0, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+        let d1 = b64_dec_map1(c1, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+        let d2 = b64_dec_map1(c2, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+        let d3 = b64_dec_map1(c3, lo_lut, hi_lut, roll_lut, v0f, v2f, mut err_acc)
+        let o0 = __tas_vorr(__tas_vshl_16b(d0, 2), __tas_vushr_16b(d1, 4))
+        let o1 = __tas_vorr(__tas_vshl_16b(d1, 4), __tas_vushr_16b(d2, 2))
+        let o2 = __tas_vorr(__tas_vshl_16b(d2, 6), d3)
+        __tas_vst3(dst + j, o0, o1, o2)
+        i += 64
+        j += 48
+    }
+    if __tas_vumaxv_16b(err_acc) != 0 {
+        __tas_free(dst)
+        return RtBytes { data: 0, len: 0, cap: 0 }
+    }
+
+    // Scalar 4B -> 3B tail
+    while i < full_end {
+        let a  = __tas_load_u8(dec_tbl + __tas_load_u8(src + i))
+        let b1 = __tas_load_u8(dec_tbl + __tas_load_u8(src + i + 1))
+        let c  = __tas_load_u8(dec_tbl + __tas_load_u8(src + i + 2))
+        let d  = __tas_load_u8(dec_tbl + __tas_load_u8(src + i + 3))
+        if ((a | b1 | c | d) & 0x80) != 0 {
+            __tas_free(dst)
+            return RtBytes { data: 0, len: 0, cap: 0 }
+        }
+        let v = (a << 18) | (b1 << 12) | (c << 6) | d
+        __tas_store_u8(dst + j,     ushr(v, 16) & 255)
+        __tas_store_u8(dst + j + 1, ushr(v, 8)  & 255)
+        __tas_store_u8(dst + j + 2, v & 255)
+        i += 4
+        j += 3
+    }
+
+    // Strict RFC 4648 §3.5 padded final quad (rejects non-zero trailing pad bits)
+    if pad > 0 {
+        let a  = __tas_load_u8(dec_tbl + __tas_load_u8(src + full_end))
+        let b1 = __tas_load_u8(dec_tbl + __tas_load_u8(src + full_end + 1))
+        if ((a | b1) & 0x80) != 0 {
+            __tas_free(dst)
+            return RtBytes { data: 0, len: 0, cap: 0 }
+        }
+        if pad == 2 {
+            if (b1 & 0x0F) != 0 {
+                __tas_free(dst)
+                return RtBytes { data: 0, len: 0, cap: 0 }
+            }
+            let v = (a << 18) | (b1 << 12)
+            __tas_store_u8(dst + j, ushr(v, 16) & 255)
+            j += 1
+        } else {
+            let c = __tas_load_u8(dec_tbl + __tas_load_u8(src + full_end + 2))
+            if (c & 0x80) != 0 || (c & 0x03) != 0 {
+                __tas_free(dst)
+                return RtBytes { data: 0, len: 0, cap: 0 }
+            }
+            let v = (a << 18) | (b1 << 12) | (c << 6)
+            __tas_store_u8(dst + j,     ushr(v, 16) & 255)
+            __tas_store_u8(dst + j + 1, ushr(v, 8)  & 255)
+            j += 2
+        }
+    }
+    RtBytes { data: dst, len: j, cap: olen + 32 }
+}

@@ -1,0 +1,361 @@
+// TAS Route B — std.sort.i64 (L1 IPS4o 7+12+12 + General 64-bit Signed MSD/LSD Radix Sort)
+
+use "rt_alloc.tas"
+use "rt_vec_bytes.tas"
+
+fn sort_isort_i64(a: i64, n: i64) {
+    var i: i64 = 1
+    while i < n {
+        let x = __tas_load_i64(a + i * 8)
+        var j = i
+        while j > 0 {
+            let prev = __tas_load_i64(a + (j - 1) * 8)
+            if prev <= x { break }
+            __tas_store_i64(a + j * 8, prev)
+            j -= 1
+        }
+        __tas_store_i64(a + j * 8, x)
+        i += 1
+    }
+}
+
+fn sort_lsd_12_12(a: i64, n: i64, tmp: i64) {
+    if n <= 32 {
+        sort_isort_i64(a, n)
+        return
+    }
+    // Two 4096-entry u32 histogram tables on stack (32 KiB total, L1-resident)
+    let c0 = __tas_alloca(16384)
+    let c1 = __tas_alloca(16384)
+    __tas_memzero(c0, 16384)
+    __tas_memzero(c1, 16384)
+    for i in 0..n {
+        let u = __tas_load_i64(a + i * 8)
+        let b0 = (u & 4095) * 4
+        let b1 = (ushr(u, 12) & 4095) * 4
+        __tas_store_u32(c0 + b0, __tas_load_u32(c0 + b0) + 1)
+        __tas_store_u32(c1 + b1, __tas_load_u32(c1 + b1) + 1)
+    }
+    var p0: i64 = 0
+    var p1: i64 = 0
+    for k in 0..4096 {
+        let off = k * 4
+        let t0 = __tas_load_u32(c0 + off)
+        __tas_store_u32(c0 + off, p0)
+        p0 += t0
+        let t1 = __tas_load_u32(c1 + off)
+        __tas_store_u32(c1 + off, p1)
+        p1 += t1
+    }
+    for i in 0..n {
+        let x = __tas_load_i64(a + i * 8)
+        let off = (x & 4095) * 4
+        let pos = __tas_load_u32(c0 + off)
+        __tas_store_u32(c0 + off, pos + 1)
+        __tas_store_i64(tmp + pos * 8, x)
+    }
+    for i in 0..n {
+        let x = __tas_load_i64(tmp + i * 8)
+        let off = (ushr(x, 12) & 4095) * 4
+        let pos = __tas_load_u32(c1 + off)
+        __tas_store_u32(c1 + off, pos + 1)
+        __tas_store_i64(a + pos * 8, x)
+    }
+}
+
+fn sort_lsd_i64(a: i64, tmp: i64, n: i64, max_byte: i64) {
+    if n <= 32 {
+        sort_isort_i64(a, n)
+        return
+    }
+    let first = __tas_load_i64(a)
+    var diff: i64 = 0
+    for i in 1..n {
+        diff = diff | (__tas_load_i64(a + i * 8) ^ first)
+    }
+    if diff == 0 { return }
+    if max_byte <= 2 && ushr(diff, 24) == 0 {
+        sort_lsd_12_12(a, n, tmp)
+        return
+    }
+    let cnt = __tas_alloca(1024) // 256 x u32
+    var src = a
+    var dst = tmp
+    var b: i64 = 0
+    while b <= max_byte {
+        let sh = b * 8
+        if (ushr(diff, sh) & 255) == 0 {
+            b += 1
+            continue
+        }
+        var xorm: i64 = 0
+        if b == 7 { xorm = 0x80 }
+        __tas_memzero(cnt, 1024)
+        for i in 0..n {
+            let dig = ((ushr(__tas_load_i64(src + i * 8), sh) & 255) ^ xorm) * 4
+            __tas_store_u32(cnt + dig, __tas_load_u32(cnt + dig) + 1)
+        }
+        var pos: i64 = 0
+        for k in 0..256 {
+            let off = k * 4
+            let c = __tas_load_u32(cnt + off)
+            __tas_store_u32(cnt + off, pos)
+            pos += c
+        }
+        for i in 0..n {
+            let v = __tas_load_i64(src + i * 8)
+            let off = ((ushr(v, sh) & 255) ^ xorm) * 4
+            let p = __tas_load_u32(cnt + off)
+            __tas_store_u32(cnt + off, p + 1)
+            __tas_store_i64(dst + p * 8, v)
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        b += 1
+    }
+    if src != a {
+        __tas_memcpy(a, src, n * 8)
+    }
+}
+
+fn sort_msd_i64(a: i64, n: i64, byte_idx0: i64, scratch: i64, scratch_cap: i64) {
+    var byte_idx = byte_idx0
+    while byte_idx >= 0 {
+        if n <= 32 {
+            sort_isort_i64(a, n)
+            return
+        }
+        if n <= scratch_cap {
+            sort_lsd_i64(a, scratch, n, byte_idx)
+            return
+        }
+        let sh = byte_idx * 8
+        var xorm: i64 = 0
+        if byte_idx == 7 { xorm = 0x80 }
+
+        let cnt = __tas_alloca(2048) // 256 x i64
+        __tas_memzero(cnt, 2048)
+        for i in 0..n {
+            let d = (ushr(__tas_load_i64(a + i * 8), sh) & 255) ^ xorm
+            __tas_store_i64(cnt + d * 8, __tas_load_i64(cnt + d * 8) + 1)
+        }
+        var non_empty: i64 = 0
+        for k in 0..256 {
+            if __tas_load_i64(cnt + k * 8) != 0 { non_empty += 1 }
+        }
+        if non_empty <= 1 {
+            byte_idx -= 1
+            continue
+        }
+        let off = __tas_alloca(2048)
+        let cur = __tas_alloca(2048)
+        let end = __tas_alloca(2048)
+        var p: i64 = 0
+        for k in 0..256 {
+            let ko = k * 8
+            __tas_store_i64(off + ko, p)
+            __tas_store_i64(cur + ko, p)
+            p += __tas_load_i64(cnt + ko)
+            __tas_store_i64(end + ko, p)
+        }
+        for k in 0..256 {
+            let ko = k * 8
+            let ek = __tas_load_i64(end + ko)
+            while __tas_load_i64(cur + ko) < ek {
+                let ck = __tas_load_i64(cur + ko)
+                var v = __tas_load_i64(a + ck * 8)
+                var b = (ushr(v, sh) & 255) ^ xorm
+                if b == k {
+                    __tas_store_i64(cur + ko, ck + 1)
+                } else {
+                    while b != k {
+                        let bo = b * 8
+                        let cb = __tas_load_i64(cur + bo)
+                        let t = __tas_load_i64(a + cb * 8)
+                        __tas_store_i64(a + cb * 8, v)
+                        __tas_store_i64(cur + bo, cb + 1)
+                        v = t
+                        b = (ushr(v, sh) & 255) ^ xorm
+                    }
+                    __tas_store_i64(a + ck * 8, v)
+                    __tas_store_i64(cur + ko, ck + 1)
+                }
+            }
+        }
+        if byte_idx > 0 {
+            for k in 0..256 {
+                let ko = k * 8
+                let ck = __tas_load_i64(cnt + ko)
+                if ck > 1 {
+                    let ok = __tas_load_i64(off + ko)
+                    sort_msd_i64(a + ok * 8, ck, byte_idx - 1, scratch, scratch_cap)
+                }
+            }
+        }
+        return
+    }
+}
+
+// L1-resident 128-way IPS4o (buf[128][32] = 32 KiB) + 2-pass 12+12 LSD for <=31 varying bits
+fn sort_ips4o_128_31bit(a: i64, n: i64) {
+    let buf = __tas_alloca(32768)        // 128 x 32 x 8B
+    let bcnt = __tas_alloca(128)         // 128 x u8
+    let out_blk_cnt = __tas_alloca(512)  // 128 x u32
+    __tas_memzero(bcnt, 128)
+    __tas_memzero(out_blk_cnt, 512)
+
+    var max_blks = ushr(n, 5)
+    if max_blks < 1 { max_blks = 1 }
+    let owner = __tas_alloc(max_blks)
+    var wblk: i64 = 0
+
+    for i in 0..n {
+        let x = __tas_load_i64(a + i * 8)
+        let d = ushr(x, 24) & 0x7F
+        var c = __tas_load_u8(bcnt + d)
+        let dst_buf = buf + d * 256
+        __tas_store_i64(dst_buf + c * 8, x)
+        c += 1
+        if c == 32 {
+            __tas_memcpy(a + (wblk << 8), dst_buf, 256)
+            __tas_store_u8(owner + wblk, d)
+            wblk += 1
+            let ob = __tas_load_u32(out_blk_cnt + d * 4)
+            __tas_store_u32(out_blk_cnt + d * 4, ob + 1)
+            c = 0
+        }
+        __tas_store_u8(bcnt + d, c)
+    }
+
+    let bstart = __tas_alloca(1024) // 128 x i64
+    let bend   = __tas_alloca(1024)
+    let bcur   = __tas_alloca(1024)
+    var boff: i64 = 0
+    for d in 0..128 {
+        let doff = d * 8
+        __tas_store_i64(bstart + doff, boff)
+        __tas_store_i64(bcur + doff, boff)
+        boff += __tas_load_u32(out_blk_cnt + d * 4)
+        __tas_store_i64(bend + doff, boff)
+    }
+
+    // In-place cycle permutation of 32-element (256B) blocks
+    let ba = __tas_alloca(256)
+    let bb = __tas_alloca(256)
+    for d in 0..128 {
+        let doff = d * 8
+        let ed = __tas_load_i64(bend + doff)
+        while __tas_load_i64(bcur + doff) < ed {
+            let pos = __tas_load_i64(bcur + doff)
+            var dst = __tas_load_u8(owner + pos)
+            if dst == d {
+                __tas_store_i64(bcur + doff, pos + 1)
+                continue
+            }
+            var cp = ba
+            var np = bb
+            __tas_memcpy(cp, a + (pos << 8), 256)
+            while true {
+                let dsto = dst * 8
+                let tgt = __tas_load_i64(bcur + dsto)
+                __tas_store_i64(bcur + dsto, tgt + 1)
+                let ndst = __tas_load_u8(owner + tgt)
+                __tas_memcpy(np, a + (tgt << 8), 256)
+                __tas_memcpy(a + (tgt << 8), cp, 256)
+                __tas_store_u8(owner + tgt, dst)
+                let sw = cp
+                cp = np
+                np = sw
+                dst = ndst
+                if dst == d { break }
+            }
+            __tas_memcpy(a + (pos << 8), cp, 256)
+            __tas_store_u8(owner + pos, d)
+            __tas_store_i64(bcur + doff, pos + 1)
+        }
+    }
+    __tas_free(owner)
+
+    // Scatter partial tail buffers into exact bucket boundaries
+    let fstart = __tas_alloca(1024)
+    let fcnt   = __tas_alloca(1024)
+    var foff: i64 = 0
+    var max_b: i64 = 0
+    for d in 0..128 {
+        let doff = d * 8
+        __tas_store_i64(fstart + doff, foff)
+        let sz = (__tas_load_u32(out_blk_cnt + d * 4) << 5) + __tas_load_u8(bcnt + d)
+        __tas_store_i64(fcnt + doff, sz)
+        if sz > max_b { max_b = sz }
+        foff += sz
+    }
+    var d: i64 = 127
+    while d >= 0 {
+        let doff = d * 8
+        let full = __tas_load_u32(out_blk_cnt + d * 4) << 5
+        let soff = __tas_load_i64(bstart + doff) << 5
+        let fs = __tas_load_i64(fstart + doff)
+        if full > 0 && fs != soff {
+            __tas_memmove(a + fs * 8, a + soff * 8, full * 8)
+        }
+        let rem = __tas_load_u8(bcnt + d)
+        if rem > 0 {
+            __tas_memcpy(a + (fs + full) * 8, buf + d * 256, rem * 8)
+        }
+        d -= 1
+    }
+
+    var scap = max_b
+    if scap > 65536 { scap = 65536 }
+    if scap < 1 { scap = 1 }
+    let scratch = __tas_alloc(scap * 8)
+    for k in 0..128 {
+        let ko = k * 8
+        let sz = __tas_load_i64(fcnt + ko)
+        if sz <= 1 { continue }
+        let base = a + __tas_load_i64(fstart + ko) * 8
+        if sz <= 65536 {
+            sort_lsd_12_12(base, sz, scratch)
+        } else {
+            sort_msd_i64(base, sz, 2, scratch, scap)
+        }
+    }
+    __tas_free(scratch)
+}
+
+pub fn __tas_sort_i64(mut v: RtVec) {
+    if v.data == 0 || v.len <= 1 { return }
+    let n = v.len
+    let a = v.data
+    if n <= 32 {
+        sort_isort_i64(a, n)
+        return
+    }
+    let first = __tas_load_i64(a)
+    var diff: i64 = 0
+    var sorted = true
+    var prev = first
+    for i in 1..n {
+        let cur = __tas_load_i64(a + i * 8)
+        if cur < prev { sorted = false }
+        prev = cur
+        diff = diff | (cur ^ first)
+    }
+    if sorted || diff == 0 { return }
+
+    if ushr(diff, 31) == 0 && n > 65536 {
+        sort_ips4o_128_31bit(a, n)
+        return
+    }
+
+    var top_byte: i64 = 7
+    while top_byte > 0 && (ushr(diff, top_byte * 8) & 255) == 0 {
+        top_byte -= 1
+    }
+    var scap = n
+    if scap > 65536 { scap = 65536 }
+    let scratch = __tas_alloc(scap * 8)
+    sort_msd_i64(a, n, top_byte, scratch, scap)
+    __tas_free(scratch)
+}
