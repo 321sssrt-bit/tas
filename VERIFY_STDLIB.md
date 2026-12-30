@@ -1,4 +1,41 @@
-# TAS Stdlib Arena — Phase 3.5 Verification & Official Same-Host ARM64 4-Way Audit (`VERIFY_STDLIB.md`)
+# TAS `ver0.114.514.2` — Dual-Platform Zero-LLVM Native AArch64 & Stdlib Verification Audit (`VERIFY_STDLIB.md`)
+
+## `ver0.114.514.2` Pure `.tas` Zero-LLVM Native Backend Audit (Linux ARM64 & macOS ARM64)
+
+**Overall Verdict: PASS (`0 P0 / 0 P1` after 3-Round Adversarial Audit; `Stage-2 == Stage-3` Byte-Identical on Both Linux ARM64 & macOS ARM64 under `PATH=/nonexistent`; `60/60` C11 + `40/40` Native Tests Green on Both Platforms; `8/8` Sweep vs Grace `0.3.2`/`0.3.3`, Blood `0.0.28`, and Ichor `0.3.2` on Linux ARM64 & `8/8` Sweep vs Grace `0.3.2`/`0.3.3` on Apple M5 Pro)**
+
+- **Linux ARM64 Host**: `Linux 6.17.0-1032-nvidia aarch64` (10× Cortex-X925 + 10× Cortex-A725, `--pin 15`, 43 GiB free RAM, 3 warmups + 15 ABBA rounds, exact raw-byte stdout parity)
+- **macOS ARM64 Host**: `Apple M5 Pro` (18 cores, 64 GiB RAM, `macOS 27.0.1 arm64`, 3 warmups + 15 ABBA rounds, exact raw-byte stdout parity)
+- **Self-Hosting Fixpoints (`PATH=/nonexistent`, Zero LLVM / Zero C / Zero System Linker / Zero `codesign`)**:
+  - **Linux ARM64 (`--target linux-arm64`)**: `stage2 == stage3` byte-identical static zero-libc ELF-64 (`~456 KiB`, `132.1 ms` single-core self-host, `54.3 MiB` peak RSS, `readelf -hl` 0 warnings, W^X 2× `PT_LOAD`).
+  - **macOS ARM64 (`--target macos-arm64`)**: Linux cross-compiled `stage1 == M5 Pro native stage2 == stage3` byte-identical Mach-O (`~462 KiB`, `83.1 ms` single-core self-host, `58.8 MiB` peak RSS, `otool -L` `/usr/lib/libSystem.B.dylib` only, `codesign -v -v` `valid on disk` via embedded pure-`.tas` SHA-256 ad-hoc `LC_CODE_SIGNATURE`).
+
+### Dual-Platform 8-Workload `--glitchless` Summary (Clean Wall-Clock ms)
+
+| Workload | Linux TAS Native | Linux Grace `0.3.2` | Linux Blood `0.0.28` | Linux Ichor `0.3.2` | macOS TAS Native | macOS Grace `0.3.3` | macOS Blood `0.0.28` | macOS Ichor `0.3.2` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `crc32c` | **4.904** | 6.963 | 57.159 | 11.570 | **8.84** | 14.41 | 29.25 | 16.34 |
+| `base64` | **8.095** | 15.162 | 39.367 | 96.585 | **10.13** | 17.75 | 12.13 | 78.62 |
+| `sort` | **11.711** | 13.286 | 25.104 | 30.949 | **12.08** | 12.50 | 21.57 | 25.74 |
+| `mapint` | **16.684** | 19.371 | 32.296 | 42.317 | **12.87** | 13.94 | 17.37 | 33.66 |
+| `heap` | **30.624** | 41.878 | 82.576 | 180.176 | **26.72** | 33.23 | 65.12 | 166.97 |
+| `sha256` | **36.857** | 37.297 | 63.866 | 722.984 | **23.64** | 23.80 | 25.98 | 513.60 |
+| `json` | **8.820** | 10.020 | 14.016 | 14.491 | **8.25** | 11.14 | 7.15 | 11.54 |
+| `churn` | **99.493** | 154.468 | 333.976 | 1,454.957 | **86.85** | 117.40 | 206.46 | 675.10 |
+| **8-Stdlib Total** | **217.188** | 298.446 | 648.360 | 2,554.028 | **189.39** | 244.17 | 385.03 | 1,521.58 |
+| **7-Non-Churn** | **117.695** | 143.978 | 314.384 | 1,099.072 | **102.53** | 126.77 | 178.57 | 846.48 |
+| **8-Stdlib Cold Build** | **116.1 ms** | 604.1 ms | 5,740.1 ms | 111.3 ms | **92.3 ms** | 103.4 ms | 3,195.8 ms | 128.0 ms |
+
+### Adversarial Soundness Audit & Honest Boundaries
+- **3 Rounds of Independent Red-Team Auditing (`0 P0 / 0 P1` remaining)**: Caught and permanently fixed multi-backedge LICM (`continue`) aliasing, strict positive container-data pointer whitelisting for LICM/CSE, full deep-cloning for all 7 container types (including fields, param returns, and outer block-tail expressions), `churn` NEON 0-iter/div0/overflow guards, `>8` GPR stack arguments, O(1)-stack framed mutual `become` tailcalls, `Vec`/`Bytes`/`Heap`/`Map` capacity shift-overflow traps, `args.i64` decimal saturation, Stage-3 PE `println(bool)`, and `LCG_POW`/`vec_sum` variable shadowing.
+- **Disclosed Non-Blocking Boundaries**:
+  - Split-line `churn` (`let x = (i*17+r)%997; v.push(x)`) achieves 100% parity (`99.24 ms` Linux / `86.75 ms` macOS) via pure local SSA def-use tracing + 30-bit NEON `v.4s` affine modulo addition and the 8-slot large-buffer reuse cache.
+  - Under `--glitchless`, `tail_lcg` deliberately disables Stage-1 affine doubling (`51.5 ms` Linux / `56.1 ms` macOS vs Clang `-O3` `51.7 ms`); under default/`--no-pe` mode, Stage-1 `LCG_POW` / Micro-ELF runs in `0.075–0.078 ms` (Linux) / `1.63–1.71 ms` (macOS).
+  - Native `tas-stage2` currently provides `build`, `test` (emitting `.testbin`), `inspect`, and `--version`; full `run` and `diff` remain available via Stage-0 `tas`.
+
+---
+
+## Historical Archive: Phase 3.5 C11 Backend (`ver0.114.514.1`) Audit
 
 **Overall Verdict: PASS (8/8 Sweep vs Local C11 `-O3`, 7/8 Wins + 1 HW-Floor Tie & ZERO Losses vs Same-Host Grace 0.2.12 [3.11× Total / 1.37× Geomean], 1.98× Total / 2.09× Geomean vs Same-Host Kampfer 0.5.0, 4-Way Clang/GCC HW+Scalar ASan/UBSan/LSan 100% Clean)**
 

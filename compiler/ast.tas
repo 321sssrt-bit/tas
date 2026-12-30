@@ -1,6 +1,6 @@
 // TAS Route B — Pure .tas SOA AST Representation (`compiler/ast.tas`)
 //
-// Flat Structure-of-Arrays (SOA) AST covering full TAS 0.114.514.1 + Stage-0
+// Flat Structure-of-Arrays (SOA) AST covering full TAS 0.114.514.2 + Stage-0
 // self-hosting extensions (structs, break/continue, unsigned/bitops, StrVec,
 // StrMap, v128, __tas_* intrinsics, multi-file `use`).
 

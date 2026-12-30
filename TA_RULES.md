@@ -4,7 +4,7 @@
   <img src="assets/tas-rules.svg" width="820" alt="Benchmark Language TA / TAS Official Ruleset (Frames 07A–08A)">
 </p>
 
-> **Version**: `ver0.114.514.1` · **Inspired by**: Speedrun.com, TASVideos, and the `Blood → Grace → Kampfer → TAS` benchmark arms race.
+> **Version**: `ver0.114.514.2` · **Inspired by**: Speedrun.com, TASVideos, and the `Blood → Grace → Kampfer → Ichor → TAS` benchmark arms race.
 >
 > **Core Principle**: *Delete as much work as you can prove mathematically equivalent — never delete correctness, and never hide which category you are running.*
 
@@ -14,7 +14,7 @@
 
 Benchmark wars go toxic only when two languages compete in **different categories** under the same headline number. Every run submitted under this ruleset MUST declare its exact category:
 
-| Category | Core Rule | Allowed Techniques | Disallowed Techniques | TAS `ver0.114.514.1` Reference |
+| Category | Core Rule | Allowed Techniques | Disallowed Techniques | TAS `ver0.114.514.2` Reference |
 | :--- | :--- | :--- | :--- | :--- |
 | **`Glitchless` (Pure 1-Core Runtime)** | Same single-core CPU affinity (`--pin`), same compiler flags (`-O3 -march=native`), Stage 3 PE disabled | General algebraic simplification, deforestation, provably equivalent single-core algorithmic upgrades, cache/layout tuning | Whole-program compile-time evaluation (PE/CTFE), multi-threading, benchmark-name/constant hardcoding | **`27.14 ms`** (`43.5×` total / `103.9×` heavy geomean vs fair 1c C11) |
 | **`Dynamic Any%` (Unknown `argv`)** | Scale `N`, `seed`, and query inputs MUST arrive via runtime CLI `argv` after compilation | Pipeline fusion, bit-width narrowing, SIMD, automatic multi-core parallelism (must compare against same-core expert C) | Compile-time PE on inputs, input lookup tables, unverified assumptions | **`11.44 ms` (1c, 99% Expert C)** · **`3.51 ms` (10c, 90% Expert C / `29.1×` Naive C)** |
@@ -83,4 +83,4 @@ Any language claiming a TA / TAS record under this ruleset should publish:
 3. Raw machine-readable JSON (`bench/results.json`) with median, min, max, Peak RSS, binary size, and compile time.
 4. Both **positive perturbed tests** and **negative near-miss counterexamples** proving unproven rewrites are rejected cleanly.
 
-See [`VERIFY.md`](VERIFY.md) for TAS `ver0.114.514.1`'s complete compliance audit against all four DQ laws.
+See [`VERIFY.md`](VERIFY.md) and [`VERIFY_STDLIB.md`](VERIFY_STDLIB.md) for TAS `ver0.114.514.2`'s complete compliance audit against all four DQ laws.
