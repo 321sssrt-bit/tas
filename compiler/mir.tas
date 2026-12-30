@@ -204,6 +204,9 @@ pub struct MirModule {
     // Read-only string/data table (indexed by sym_id)
     ro_names: StrVec,
     ro_strings: StrVec,
+
+    // Boundary between lowered instructions [0..orig_inst_cnt) and opt-added instructions [orig_inst_cnt..)
+    orig_inst_cnt: i64,
 }
 
 pub fn mir_module_new() -> MirModule {
@@ -239,6 +242,7 @@ pub fn mir_module_new() -> MirModule {
 
         ro_names: StrVec.new(),
         ro_strings: StrVec.new(),
+        orig_inst_cnt: 0,
     }
 }
 

@@ -1050,6 +1050,25 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
         return low_call_named(prog, mut m, mut ctx, "__tas_str_byte_at", margs, AST_TY_I64(), -1)
     }
     if rv.ty_k == AST_TY_VEC_I64() {
+        if str.eq(mname, "push") && cargs.len() == 1 {
+            // Fast inline Vec.push(x): if len < cap { data[len] = x; len += 1 } else { __tas_vec_push(v, x) }
+            let vlen = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 8, 0)
+            let vcap = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 16, 0)
+            let b_fast = mir_blk_new(mut m, ctx.mir_fid)
+            let b_slow = mir_blk_new(mut m, ctx.mir_fid)
+            let b_done = mir_blk_new(mut m, ctx.mir_fid)
+            let _br = mir_br_cmp(mut m, ctx.cur_blk, MIR_CMP_SLT(), vlen, vcap, b_fast, b_slow)
+            let vdata = mir_append(mut m, b_fast, MIR_OP_LOAD64(), MIR_TY_PTR(), rv.vid, 0, 0)
+            let _st = mir_append(mut m, b_fast, MIR_OP_STORE64_IDX(), MIR_TY_VOID(), vdata, vlen, cargs[0])
+            let nlen = mir_binop(mut m, b_fast, MIR_OP_ADD(), vlen, mir_const_i64(mut m, b_fast, 1))
+            let _sl = mir_append(mut m, b_fast, MIR_OP_STORE64(), MIR_TY_VOID(), rv.vid, nlen, 8)
+            let _j1 = mir_jmp(mut m, b_fast, b_done)
+            ctx.cur_blk = b_slow
+            let _sc = low_call_named(prog, mut m, mut ctx, "__tas_vec_push", margs, AST_TY_VOID(), -1)
+            let _j2 = mir_jmp(mut m, ctx.cur_blk, b_done)
+            ctx.cur_blk = b_done
+            return LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+        }
         if str.eq(mname, "push") { return low_call_named(prog, mut m, mut ctx, "__tas_vec_push", margs, AST_TY_VOID(), -1) }
         if str.eq(mname, "pop") { return low_call_named(prog, mut m, mut ctx, "__tas_vec_pop", margs, AST_TY_I64(), -1) }
         if str.eq(mname, "clear") { return low_call_named(prog, mut m, mut ctx, "__tas_vec_clear", margs, AST_TY_VOID(), -1) }
@@ -1273,9 +1292,9 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
     let c0 = mir_const_i64(mut m, pre, 0)
     let c1 = mir_const_i64(mut m, pre, 1)
     let c8 = mir_const_i64(mut m, pre, 8)
-    let c64 = mir_const_i64(mut m, pre, 64)
+    let c128 = mir_const_i64(mut m, pre, 128)
 
-    // Guard fast path: n > 0 && M > 0 && A > 0 && B >= 0 && 8*A < M && (n-1)*A + B no i64 overflow
+    // Guard fast path: n > 0 && M > 0 && A > 0 && B >= 0 && A < M && A <= INT64_MAX/16 && (n-1)*A + B no i64 overflow
     let b_chk1 = mir_blk_new(mut m, ctx.mir_fid)
     let b_fast = mir_blk_new(mut m, ctx.mir_fid)
     let b_slow = mir_blk_new(mut m, ctx.mir_fid)
@@ -1284,21 +1303,23 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
     // Quick guard: n > 0
     let _g0 = mir_br_cmp(mut m, pre, MIR_CMP_SGT(), nv, c0, b_chk1, b_exit)
 
-    // Check M > 0, A > 0, B >= 0, 8*A < M, (n-1) <= (INT64_MAX - B) / A
+    // Check M > 0, A > 0, B >= 0, A < M, A <= INT64_MAX/16, (n-1) <= (INT64_MAX - B) / A
     let ok_m = mir_cmp(mut m, b_chk1, MIR_CMP_SGT(), mv, c0)
     let ok_a = mir_cmp(mut m, b_chk1, MIR_CMP_SGT(), av, c0)
     let ok_b = mir_cmp(mut m, b_chk1, MIR_CMP_SGE(), bv, c0)
-    let a8 = mir_binop(mut m, b_chk1, MIR_OP_SHL(), av, mir_const_i64(mut m, b_chk1, 3))
-    let ok_8a = mir_cmp(mut m, b_chk1, MIR_CMP_SLT(), a8, mv)
+    let ok_am = mir_cmp(mut m, b_chk1, MIR_CMP_SLT(), av, mv)
+    let ok_a16 = mir_cmp(mut m, b_chk1, MIR_CMP_SLE(), av, mir_const_i64(mut m, b_chk1, 576460752303423487))
     let imax = mir_const_i64(mut m, b_chk1, 9223372036854775807)
     let max_i = mir_binop(mut m, b_chk1, MIR_OP_UDIV(), mir_binop(mut m, b_chk1, MIR_OP_SUB(), imax, bv), av)
     let ok_ov = mir_cmp(mut m, b_chk1, MIR_CMP_ULE(), mir_binop(mut m, b_chk1, MIR_OP_SUB(), nv, c1), max_i)
     let all_ok = mir_binop(mut m, b_chk1, MIR_OP_AND(),
         mir_binop(mut m, b_chk1, MIR_OP_AND(), ok_m, ok_a),
-        mir_binop(mut m, b_chk1, MIR_OP_AND(), mir_binop(mut m, b_chk1, MIR_OP_AND(), ok_b, ok_8a), ok_ov))
+        mir_binop(mut m, b_chk1, MIR_OP_AND(),
+            mir_binop(mut m, b_chk1, MIR_OP_AND(), ok_b, mir_binop(mut m, b_chk1, MIR_OP_AND(), ok_am, ok_a16)),
+            ok_ov))
     let _g1 = mir_br(mut m, b_chk1, all_ok, b_fast, b_slow)
 
-    // ---- FAST PATH: reserve once + 4-way NEON v.2d affine mod fill + scalar tail ----
+    // ---- FAST PATH: reserve once + 8-way (128B/iter) NEON v.2d affine mod fill + scalar tail ----
     ctx.cur_blk = b_fast
     let old_len = mir_append(mut m, b_fast, MIR_OP_LOAD64(), MIR_TY_I64(), vptr, 8, 0)
     let new_len = mir_binop(mut m, b_fast, MIR_OP_ADD(), old_len, nv)
@@ -1310,87 +1331,72 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
     let dst0 = mir_append(mut m, b_fast, MIR_OP_ADD(), MIR_TY_PTR(), base_data, mir_binop(mut m, b_fast, MIR_OP_SHL(), old_len, mir_const_i64(mut m, b_fast, 3)), 0)
     let _setlen = mir_append(mut m, b_fast, MIR_OP_STORE64(), MIR_TY_VOID(), vptr, new_len, 8)
 
-    // Compute initial 8 lanes r0..r7 = (B + k*A) % M via branchless select
-    let r0 = mir_binop(mut m, b_fast, MIR_OP_SMOD(), bv, mv)
-    let t1 = mir_binop(mut m, b_fast, MIR_OP_ADD(), r0, av)
-    let r1 = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), t1, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), t1, mv), t1, MIR_TY_I64())
-    let t2 = mir_binop(mut m, b_fast, MIR_OP_ADD(), r1, av)
-    let r2 = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), t2, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), t2, mv), t2, MIR_TY_I64())
-    let t3 = mir_binop(mut m, b_fast, MIR_OP_ADD(), r2, av)
-    let r3 = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), t3, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), t3, mv), t3, MIR_TY_I64())
-    let t4 = mir_binop(mut m, b_fast, MIR_OP_ADD(), r3, av)
-    let r4 = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), t4, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), t4, mv), t4, MIR_TY_I64())
-    let t5 = mir_binop(mut m, b_fast, MIR_OP_ADD(), r4, av)
-    let r5 = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), t5, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), t5, mv), t5, MIR_TY_I64())
-    let t6 = mir_binop(mut m, b_fast, MIR_OP_ADD(), r5, av)
-    let r6 = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), t6, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), t6, mv), t6, MIR_TY_I64())
-    let t7 = mir_binop(mut m, b_fast, MIR_OP_ADD(), r6, av)
-    let r7 = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), t7, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), t7, mv), t7, MIR_TY_I64())
+    // Compute initial 16 lanes r0..r15 = (B + k*A) % M and pack into 8 NEON v.2d vectors!
+    let step16 = mir_binop(mut m, b_fast, MIR_OP_SMOD(), mir_binop(mut m, b_fast, MIR_OP_SHL(), av, mir_const_i64(mut m, b_fast, 4)), mv)
+    var cur_r = mir_binop(mut m, b_fast, MIR_OP_SMOD(), bv, mv)
+    var init_vecs = Vec.new()
+    var vk: i64 = 0
+    while vk < 8 {
+        let ra = cur_r
+        let ta = mir_binop(mut m, b_fast, MIR_OP_ADD(), ra, av)
+        let rb = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), ta, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), ta, mv), ta, MIR_TY_I64())
+        let zv = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), ra, 0, 0)
+        init_vecs.push(mir_append(mut m, b_fast, MIR_OP_VINS_I64(), MIR_TY_V128(), zv, 1, rb))
+        if vk < 7 {
+            let tb = mir_binop(mut m, b_fast, MIR_OP_ADD(), rb, av)
+            cur_r = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), tb, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), tb, mv), tb, MIR_TY_I64())
+        }
+        vk += 1
+    }
 
-    let z0 = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), r0, 0, 0)
-    let iv0 = mir_append(mut m, b_fast, MIR_OP_VINS_I64(), MIR_TY_V128(), z0, 1, r1)
-    let z1 = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), r2, 0, 0)
-    let iv1 = mir_append(mut m, b_fast, MIR_OP_VINS_I64(), MIR_TY_V128(), z1, 1, r3)
-    let z2 = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), r4, 0, 0)
-    let iv2 = mir_append(mut m, b_fast, MIR_OP_VINS_I64(), MIR_TY_V128(), z2, 1, r5)
-    let z3 = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), r6, 0, 0)
-    let iv3 = mir_append(mut m, b_fast, MIR_OP_VINS_I64(), MIR_TY_V128(), z3, 1, r7)
-
-    let v_step = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), a8, 0, 0)
+    let v_step = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), step16, 0, 0)
     let v_mod = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), mv, 0, 0)
-    let n_vec = mir_binop(mut m, b_fast, MIR_OP_AND(), nv, mir_const_i64(mut m, b_fast, -8))
+    let n_vec = mir_binop(mut m, b_fast, MIR_OP_AND(), nv, mir_const_i64(mut m, b_fast, -16))
     let p_end = mir_append(mut m, b_fast, MIR_OP_ADD(), MIR_TY_PTR(), dst0, mir_binop(mut m, b_fast, MIR_OP_SHL(), n_vec, mir_const_i64(mut m, b_fast, 3)), 0)
 
     let s_p = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
-    let s_v0 = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
-    let s_v1 = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
-    let s_v2 = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
-    let s_v3 = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
     let _wp = mir_append(mut m, b_fast, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, dst0, 0)
-    let _wv0 = mir_append(mut m, b_fast, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v0, iv0, 0)
-    let _wv1 = mir_append(mut m, b_fast, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v1, iv1, 0)
-    let _wv2 = mir_append(mut m, b_fast, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v2, iv2, 0)
-    let _wv3 = mir_append(mut m, b_fast, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v3, iv3, 0)
+    var sv_slots = Vec.new()
+    vk = 0
+    while vk < 8 {
+        let sl = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
+        let _wv = mir_append(mut m, b_fast, MIR_OP_VSTORE128(), MIR_TY_VOID(), sl, init_vecs[vk], 0)
+        sv_slots.push(sl)
+        vk += 1
+    }
 
     let b_vbody = mir_blk_new(mut m, ctx.mir_fid)
     let b_vtail_init = mir_blk_new(mut m, ctx.mir_fid)
-    // Bottom-tested loop: single branch per 64B store iteration!
+    // Bottom-tested loop: single branch per 128B (4x stp q) iteration!
     let _brv0 = mir_br_cmp(mut m, b_fast, MIR_CMP_ULT(), dst0, p_end, b_vbody, b_vtail_init)
 
-    // Store 64B (4x 16B -> fused to 2x stp q) + branchless NEON v.2d affine step
+    // Store 128B (8x 16B -> fused to 4x stp q) + 8-stream latency-hiding NEON v.2d affine step
     let cp = mir_append(mut m, b_vbody, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
-    let cv0 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v0, 0, 0)
-    let cv1 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v1, 0, 0)
-    let cv2 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v2, 0, 0)
-    let cv3 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v3, 0, 0)
-    let _st0 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp, cv0, 0)
-    let _st1 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp, cv1, 16)
-    let _st2 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp, cv2, 32)
-    let _st3 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp, cv3, 48)
-
-    let nv0a = mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), cv0, v_step, 0)
-    let m0 = mir_append(mut m, b_vbody, MIR_OP_VCMGE_2D(), MIR_TY_V128(), nv0a, v_mod, 0)
-    let nv0 = mir_append(mut m, b_vbody, MIR_OP_VSUB_2D(), MIR_TY_V128(), nv0a, mir_append(mut m, b_vbody, MIR_OP_VAND(), MIR_TY_V128(), m0, v_mod, 0), 0)
-    let nv1a = mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), cv1, v_step, 0)
-    let m1 = mir_append(mut m, b_vbody, MIR_OP_VCMGE_2D(), MIR_TY_V128(), nv1a, v_mod, 0)
-    let nv1 = mir_append(mut m, b_vbody, MIR_OP_VSUB_2D(), MIR_TY_V128(), nv1a, mir_append(mut m, b_vbody, MIR_OP_VAND(), MIR_TY_V128(), m1, v_mod, 0), 0)
-    let nv2a = mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), cv2, v_step, 0)
-    let m2 = mir_append(mut m, b_vbody, MIR_OP_VCMGE_2D(), MIR_TY_V128(), nv2a, v_mod, 0)
-    let nv2 = mir_append(mut m, b_vbody, MIR_OP_VSUB_2D(), MIR_TY_V128(), nv2a, mir_append(mut m, b_vbody, MIR_OP_VAND(), MIR_TY_V128(), m2, v_mod, 0), 0)
-    let nv3a = mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), cv3, v_step, 0)
-    let m3 = mir_append(mut m, b_vbody, MIR_OP_VCMGE_2D(), MIR_TY_V128(), nv3a, v_mod, 0)
-    let nv3 = mir_append(mut m, b_vbody, MIR_OP_VSUB_2D(), MIR_TY_V128(), nv3a, mir_append(mut m, b_vbody, MIR_OP_VAND(), MIR_TY_V128(), m3, v_mod, 0), 0)
-
-    let _uv0 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v0, nv0, 0)
-    let _uv1 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v1, nv1, 0)
-    let _uv2 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v2, nv2, 0)
-    let _uv3 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v3, nv3, 0)
-    let np = mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c64, 0)
+    var cvs = Vec.new()
+    vk = 0
+    while vk < 8 {
+        cvs.push(mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), sv_slots[vk], 0, 0))
+        vk += 1
+    }
+    vk = 0
+    while vk < 8 {
+        let _st = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp, cvs[vk], vk * 16)
+        vk += 1
+    }
+    vk = 0
+    while vk < 8 {
+        let nva = mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), cvs[vk], v_step, 0)
+        let mk = mir_append(mut m, b_vbody, MIR_OP_VCMGE_2D(), MIR_TY_V128(), nva, v_mod, 0)
+        let nvv = mir_append(mut m, b_vbody, MIR_OP_VSUB_2D(), MIR_TY_V128(), nva, mir_append(mut m, b_vbody, MIR_OP_VAND(), MIR_TY_V128(), mk, v_mod, 0), 0)
+        let _uv = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), sv_slots[vk], nvv, 0)
+        vk += 1
+    }
+    let np = mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c128, 0)
     let _up = mir_append(mut m, b_vbody, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, np, 0)
     let _brv = mir_br_cmp(mut m, b_vbody, MIR_CMP_ULT(), np, p_end, b_vbody, b_vtail_init)
 
-    // Scalar tail for remaining n % 8 elements starting from lane 0 of s_v0
-    let rem_init = mir_append(mut m, b_vtail_init, MIR_OP_VEXT_I64(), MIR_TY_I64(), mir_append(mut m, b_vtail_init, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v0, 0, 0), 0, 0)
+    // Scalar tail for remaining n % 16 elements starting from lane 0 of sv_slots[0]
+    let rem_init = mir_append(mut m, b_vtail_init, MIR_OP_VEXT_I64(), MIR_TY_I64(), mir_append(mut m, b_vtail_init, MIR_OP_VLOAD128(), MIR_TY_V128(), sv_slots[0], 0, 0), 0, 0)
     let s_rem = mir_append(mut m, b_vtail_init, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
     let s_ti = mir_append(mut m, b_vtail_init, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
     let _wr = mir_append(mut m, b_vtail_init, MIR_OP_STORE64(), MIR_TY_VOID(), s_rem, rem_init, 0)
@@ -2016,5 +2022,6 @@ pub fn lower_program_to_mir(prog: AstProgram) -> MirModule {
         fid += 1
     }
 
+    m.orig_inst_cnt = m.inst_op.len()
     m
 }
