@@ -23,7 +23,7 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="TA_RULES.md">TA Rules</a> ·
   <a href="VERIFY_STDLIB.md">Audit Report</a> ·
-  <a href="docs/index.html">Interactive Showcase</a>
+  <a href="https://tas.monouma.com">Interactive Showcase</a>
 </p>
 
 ---
