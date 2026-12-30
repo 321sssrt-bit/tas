@@ -1,0 +1,29 @@
+// bench/tas_codegen/mandelbrot.tas — 2000x2000 Mandelbrot set (max_iter=200, IEEE-754 f64)
+
+pub fn main() -> i64 {
+    let size: i64 = 2000
+    let max_iter: i64 = 200
+    let inv = 2.0 / (size as f64)
+    var total_iters: i64 = 0
+    for y in 0..size {
+        let ci = ((y as f64) * inv) - 1.0
+        for x in 0..size {
+            let cr = ((x as f64) * inv) - 1.5
+            var zr: f64 = 0.0
+            var zi: f64 = 0.0
+            var it: i64 = 0
+            while it < max_iter {
+                let zr2 = zr * zr
+                let zi2 = zi * zi
+                if zr2 + zi2 > 4.0 { break }
+                let t = zr * zi
+                zi = (t + t) + ci
+                zr = zr2 - zi2 + cr
+                it += 1
+            }
+            total_iters += it
+        }
+    }
+    println(total_iters)
+    0
+}

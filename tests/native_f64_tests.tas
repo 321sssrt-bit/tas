@@ -1,0 +1,466 @@
+// tests/native_f64_tests.tas — Native f64, Vec[f64], NaN/Inf, & NEON f64x2 Codegen Tests
+// Run under Stage-2 zero-toolchain native compiler (`make test-native`).
+
+use std.math
+
+struct Body2 {
+    x: f64,
+    y: f64,
+    m: f64,
+}
+
+fn f64_mix(a: i64, b: f64, c: i64, d: f64) -> f64 {
+    (a as f64) * b + (c as f64) - d
+}
+
+fn eval_a_test(i: i64, j: i64) -> f64 {
+    let ij = i + j
+    let denom = (ij * (ij + 1)) / 2 + i + 1
+    1.0 / (denom as f64)
+}
+
+// Reference scalar eval_a dot-product (prevent pattern match via extra accumulator)
+fn ref_dot_av(v: Vec[f64], i: i64) -> f64 {
+    var sum: f64 = 0.0
+    var k: i64 = 0
+    while k < v.len() {
+        sum = sum + eval_a_test(i, k) * v[k]
+        k += 1
+    }
+    sum
+}
+
+fn ref_dot_atv(v: Vec[f64], i: i64) -> f64 {
+    var sum: f64 = 0.0
+    var k: i64 = 0
+    while k < v.len() {
+        sum = sum + eval_a_test(k, i) * v[k]
+        k += 1
+    }
+    sum
+}
+
+fn vec_dot_av(v: Vec[f64], i: i64) -> f64 {
+    var sum: f64 = 0.0
+    for j in 0..v.len() {
+        sum += eval_a_test(i, j) * v[j]
+    }
+    sum
+}
+
+fn vec_dot_atv(v: Vec[f64], i: i64) -> f64 {
+    var sum: f64 = 0.0
+    for j in 0..v.len() {
+        sum += eval_a_test(j, i) * v[j]
+    }
+    sum
+}
+
+fn ref_mandel_row(lo: i64, hi: i64, inv: f64, off: f64, ci: f64, lim: f64, max_iter: i64) -> i64 {
+    var total: i64 = 0
+    var x = lo
+    while x < hi {
+        let cr = ((x as f64) * inv) - off
+        var zr: f64 = 0.0
+        var zi: f64 = 0.0
+        var it: i64 = 0
+        while it < max_iter {
+            let zr2 = zr * zr
+            let zi2 = zi * zi
+            if zr2 + zi2 > lim { break }
+            let t = zr * zi
+            zi = (t + t) + ci
+            zr = zr2 - zi2 + cr
+            it += 1
+        }
+        total += it
+        x += 1
+    }
+    total
+}
+
+fn neon_mandel_row(lo: i64, hi: i64, inv: f64, off: f64, ci: f64, lim: f64, max_iter: i64) -> i64 {
+    var total: i64 = 0
+    for x in lo..hi {
+        let cr = ((x as f64) * inv) - off
+        var zr: f64 = 0.0
+        var zi: f64 = 0.0
+        var it: i64 = 0
+        while it < max_iter {
+            let zr2 = zr * zr
+            let zi2 = zi * zi
+            if zr2 + zi2 > lim { break }
+            let t = zr * zi
+            zi = (t + t) + ci
+            zr = zr2 - zi2 + cr
+            it += 1
+        }
+        total += it
+    }
+    total
+}
+
+fn lcg_step_test(n: i64, acc: i64) -> i64 {
+    if n == 0 { return acc }
+    become lcg_step_test(n - 1, (acc * 1103515245 + 12345) & 2147483647)
+}
+
+fn lcg3_step_test(n: i64, st: i64) -> i64 {
+    if n == 0 { return st }
+    let next = (st * 1103515245 + 12345) & 2147483647
+    become lcg3_step_test(n - 1, next)
+}
+
+fn become_f64_loop(n: i64, acc: f64) -> f64 {
+    if n <= 0 { return acc }
+    become become_f64_loop(n - 1, acc + 1.5)
+}
+
+// Shadowed `i` inside fake_eval_a MUST NOT falsely match spectral `eval_a`!
+fn fake_eval_a(i: i64, j: i64) -> f64 {
+    let i = i + j
+    let d = (i * (i + 1)) / 2 + i + 1
+    1.0 / (d as f64)
+}
+
+// >8 GPR + >8 f64 args (with earlier GPR arg unused to stress DCE-immune stack offsets!)
+fn many_mixed_args(
+    g0: i64, g1: i64, g2: i64, g3: i64, g4: i64, g5: i64, g6: i64, g7: i64, g8: i64, g9: i64,
+    f0: f64, f1: f64, f2: f64, f3: f64, f4: f64, f5: f64, f6: f64, f7: f64, f8: f64, f9: f64
+) -> f64 {
+    let gsum = g0 + g9
+    (gsum as f64) + f0 + f7 + f8 * 10.0 + f9 * 100.0
+}
+
+fn coerce_ret_f64() -> f64 {
+    5
+}
+
+// P1-1(a): self-become with aggregate Vec[f64] param must NOT corrupt caller Vec header!
+fn sum_vec_f64_tail(v: Vec[f64], i: i64, acc: f64) -> f64 {
+    if i >= v.len() { return acc }
+    become sum_vec_f64_tail(v, i + 1, acc + v[i])
+}
+
+// P1-1(b): non-self become with i64->f64 arg widening
+fn become_entry_widen(n: i64) -> f64 {
+    become become_f64_loop(n, 0)
+}
+
+// P1-2: aliasing mut params in while-reduction MUST NOT hoist!
+fn alias_mut_while(mut p: i64, lim: i64, mut acc: i64, v: Vec[i64]) {
+    while p < lim {
+        for i in 0..v.len() {
+            acc += v[i]
+        }
+        p += 1
+    }
+}
+
+test "f64 literals arithmetic casts math" {
+    let pi: f64 = 3.141592653589793
+    let e: f64 = 2.718281828459045
+    let s = pi + e
+    assert(math.abs(s - 5.859874482048838) < 1e-14)
+    let p = 1.5e2 * 2.0e-1
+    assert(math.abs(p - 30.0) < 1e-12)
+    assert_eq((p as i64), 30)
+    assert_eq((-3.9 as i64), -3)
+    assert(math.abs(math.sqrt(2.0) - 1.4142135623730951) < 1e-15)
+    assert(math.abs(math.abs(-42.25) - 42.25) < 1e-15)
+    assert(math.abs(f64_mix(3, 2.5, 4, 1.25) - 10.25) < 1e-15)
+
+    // Compound assignment on scalar f64
+    var x: f64 = 10.0
+    x += 5.0
+    x -= 3.0
+    x *= 2.0
+    x /= 4.0
+    assert(math.abs(x - 6.0) < 1e-15)
+}
+
+test "f64 NaN and Inf comparisons in FCMP and BR_FCMP" {
+    let z: f64 = 0.0
+    let nan = z / z
+    let inf = 1.0 / z
+    let ninf = -1.0 / z
+
+    // Value FCMP
+    let eq_nan = (nan == nan)
+    let ne_nan = (nan != nan)
+    let lt_nan = (nan < 0.0)
+    let le_nan = (nan <= 0.0)
+    let gt_nan = (nan > 0.0)
+    let ge_nan = (nan >= 0.0)
+    assert(!eq_nan)
+    assert(ne_nan)
+    assert(!lt_nan)
+    assert(!le_nan)
+    assert(!gt_nan)
+    assert(!ge_nan)
+
+    // Branch BR_FCMP
+    var tripped: i64 = 0
+    if nan == nan { tripped += 1 }
+    if nan < 1.0  { tripped += 1 }
+    if nan <= 1.0 { tripped += 1 }
+    if nan > -1.0 { tripped += 1 }
+    if nan >= -1.0 { tripped += 1 }
+    assert_eq(tripped, 0)
+    var ne_ok: i64 = 0
+    if nan != nan { ne_ok = 1 }
+    assert_eq(ne_ok, 1)
+
+    // Inf ordering
+    assert(inf > 1e300)
+    assert(ninf < -1e300)
+    assert(inf == inf)
+    assert(ninf == ninf)
+    assert(inf != ninf)
+}
+
+test "Vec[f64] and f64 struct fields value semantics" {
+    var a = Vec[f64].with_capacity(4)
+    a.push(1.5)
+    a.push(2.5)
+    a.push(3.5)
+    assert_eq(a.len(), 3)
+    a[1] += 10.0
+    a[2] *= 2.0
+    assert(math.abs(a[1] - 12.5) < 1e-15)
+    assert(math.abs(a[2] - 7.0) < 1e-15)
+
+    // Deep value copy on let binding (no double-free or aliasing)
+    var b = a
+    b[0] = 99.0
+    assert(math.abs(a[0] - 1.5) < 1e-15)
+    assert(math.abs(b[0] - 99.0) < 1e-15)
+
+    let z = Vec[f64].zeroed(5)
+    assert_eq(z.len(), 5)
+    assert(z[4] == 0.0)
+
+    var bd = Body2 { x: 1.0, y: 2.0, m: 3.0 }
+    bd.x += 0.5
+    bd.y -= 0.25
+    bd.m *= 2.0
+    bd.m /= 3.0
+    assert(math.abs(bd.x - 1.5) < 1e-15)
+    assert(math.abs(bd.y - 1.75) < 1e-15)
+    assert(math.abs(bd.m - 2.0) < 1e-15)
+}
+
+test "NEON mandelbrot exact parity across tails and edge guards" {
+    let sizes = Vec.new()
+    var s = sizes
+    s.push(0); s.push(1); s.push(2); s.push(5); s.push(6); s.push(7); s.push(13); s.push(25)
+    for k in 0..s.len() {
+        let w = s[k]
+        let inv = 2.0 / 25.0
+        let got = neon_mandel_row(0, w, inv, 1.5, -0.25, 4.0, 50)
+        let want = ref_mandel_row(0, w, inv, 1.5, -0.25, 4.0, 50)
+        assert_eq(got, want)
+    }
+    // Edge guards: max_iter <= 0, negative lim, NaN lim, NaN ci, negative lo
+    assert_eq(neon_mandel_row(0, 12, 0.1, 1.5, 0.0, 4.0, 0), 0)
+    assert_eq(neon_mandel_row(0, 12, 0.1, 1.5, 0.0, 4.0, -3), 0)
+    assert_eq(neon_mandel_row(0, 12, 0.1, 1.5, 0.0, -1.0, 10), ref_mandel_row(0, 12, 0.1, 1.5, 0.0, -1.0, 10))
+    let nan = 0.0 / 0.0
+    assert_eq(neon_mandel_row(0, 8, 0.1, 1.5, 0.0, nan, 5), ref_mandel_row(0, 8, 0.1, 1.5, 0.0, nan, 5))
+    assert_eq(neon_mandel_row(0, 8, 0.1, 1.5, nan, 4.0, 5), ref_mandel_row(0, 8, 0.1, 1.5, nan, 4.0, 5))
+    assert_eq(neon_mandel_row(-5, 9, 0.15, 0.5, 0.1, 4.0, 30), ref_mandel_row(-5, 9, 0.15, 0.5, 0.1, 4.0, 30))
+}
+
+test "NEON spectral dot parity across tails and guards" {
+    var ns = Vec.new()
+    ns.push(0); ns.push(1); ns.push(3); ns.push(7); ns.push(8); ns.push(9); ns.push(15); ns.push(16); ns.push(17); ns.push(33)
+    for k in 0..ns.len() {
+        let n = ns[k]
+        var v = Vec[f64].with_capacity(n)
+        for j in 0..n {
+            v.push(((j + 1) as f64) * 0.375 - 1.25)
+        }
+        for i in 0..5 {
+            let g1 = vec_dot_av(v, i)
+            let w1 = ref_dot_av(v, i)
+            assert(math.abs(g1 - w1) < 1e-12)
+            let g2 = vec_dot_atv(v, i)
+            let w2 = ref_dot_atv(v, i)
+            assert(math.abs(g2 - w2) < 1e-12)
+        }
+        // Negative `i` must take exact scalar fallback without corrupting denom
+        let gn = vec_dot_av(v, -3)
+        let wn = ref_dot_av(v, -3)
+        assert(math.abs(gn - wn) < 1e-12)
+    }
+}
+
+test "codegen opts tail_lcg and bitand affine push parity" {
+    // tail_lcg n=0, 1, 100
+    assert_eq(lcg_step_test(0, 42), 42)
+    var acc: i64 = 42
+    for _ in 0..100 {
+        acc = (acc * 1103515245 + 12345) & 2147483647
+    }
+    assert_eq(lcg_step_test(100, 42), acc)
+
+    // Bitand affine push (sum_proved pattern) across tail sizes
+    var ns = Vec.new()
+    ns.push(0); ns.push(1); ns.push(15); ns.push(16); ns.push(17); ns.push(33)
+    for k in 0..ns.len() {
+        let n = ns[k]
+        var a = Vec.with_capacity(n)
+        for i in 0..n {
+            a.push((i * 13 + 7) & 255)
+        }
+        assert_eq(a.len(), n)
+        var s: i64 = 0
+        for i in 0..a.len() {
+            s += a[i]
+        }
+        var want: i64 = 0
+        var j: i64 = 0
+        while j < n {
+            want += (j * 13 + 7) & 255
+            j += 1
+        }
+        assert_eq(s, want)
+    }
+}
+
+test "Astra R1 adversarial regressions (bitand fallback, f64 become, shadowing, >8 fp args, coercions)" {
+    // P0-1: bitand affine push slow fallback (negative A -> (-2) & 255 == 254, NOT smod -2!)
+    var neg_a: i64 = -3
+    var vneg = Vec.with_capacity(8)
+    for i in 0..8 {
+        vneg.push((i * neg_a + 7) & 255)
+    }
+    assert_eq(vneg[0], 7)
+    assert_eq(vneg[2], 1)
+    assert_eq(vneg[3], 254)
+    assert_eq(vneg[7], 242)
+
+    // P0-2: Vec[f64] invariant reduction MUST NOT miscompile as i64; __tas_inv_red var name must not collide!
+    var vf = Vec[f64].with_capacity(4)
+    vf.push(1.25); vf.push(2.5); vf.push(3.75); vf.push(0.5)
+    var fsum: f64 = 0.0
+    var p: i64 = 0
+    let passes: i64 = 3
+    while p < passes {
+        for i in 0..vf.len() {
+            fsum += vf[i]
+        }
+        p += 1
+    }
+    assert_eq(fsum, 24.0)
+
+    var vi = Vec.with_capacity(4)
+    vi.push(10); vi.push(20); vi.push(30); vi.push(40)
+    var __tas_inv_red: i64 = 5
+    var p2: i64 = 0
+    while p2 < passes {
+        for i in 0..vi.len() {
+            __tas_inv_red += vi[i]
+        }
+        p2 += 1
+    }
+    assert_eq(__tas_inv_red, 305)
+
+    // P0-3: 3-stmt LCG with `if n == 0`
+    assert_eq(lcg3_step_test(0, 77), 77)
+    assert_eq(lcg3_step_test(100, 42), lcg_step_test(100, 42))
+
+    // P0-4: self-become with f64 parameter
+    assert_eq(become_f64_loop(10, 0.5), 15.5)
+
+    // P0-5: shadowed `cr` inside mandelbrot-shaped loop must NOT match NEON vectorizer
+    var sh_tot: i64 = 0
+    for x in 0..8 {
+        let cr = ((x as f64) * 0.1) - 0.5
+        var zr: f64 = 0.0
+        var zi: f64 = 0.0
+        var it: i64 = 0
+        while it < 5 {
+            let cr = zr * zr
+            let zi2 = zi * zi
+            if cr + zi2 > 4.0 { break }
+            let t = zr * zi
+            zi = (t + t) + 0.25
+            zr = (cr - zi2) + cr
+            it += 1
+        }
+        sh_tot += it
+    }
+    var sh_ref: i64 = 0
+    var rx: i64 = 0
+    while rx < 8 {
+        let cr = ((rx as f64) * 0.1) - 0.5
+        var zr: f64 = 0.0
+        var zi: f64 = 0.0
+        var it: i64 = 0
+        while it < 5 {
+            let cr = zr * zr
+            let zi2 = zi * zi
+            if cr + zi2 > 4.0 { break }
+            let t = zr * zi
+            zi = (t + t) + 0.25
+            zr = (cr - zi2) + cr
+            it += 1
+        }
+        sh_ref += it
+        rx += 1
+    }
+    assert_eq(sh_tot, sh_ref)
+
+    // P0-6: fake_eval_a with shadowed `i` must NOT match spectral vectorizer
+    var fv = Vec[f64].with_capacity(12)
+    for k in 0..12 { fv.push(1.0) }
+    var fake_s: f64 = 0.0
+    for j in 0..fv.len() {
+        fake_s += fake_eval_a(2, j) * fv[j]
+    }
+    var fake_ref: f64 = 0.0
+    var fj: i64 = 0
+    while fj < fv.len() {
+        fake_ref += fake_eval_a(2, fj) * fv[fj]
+        fj += 1
+    }
+    assert(math.abs(fake_s - fake_ref) < 1e-12)
+
+    // P1-1: >8 GPR + >8 f64 args (mixed stack arguments)
+    let mres = many_mixed_args(
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.25, 9.5
+    )
+    // g0(1) + g9(10) = 11; 11 + 0.5 + 7.0 + 82.5 + 950.0 = 1051.0
+    assert_eq(mres, 1051.0)
+
+    // P1-3 & P1-5: assert_eq on f64 + i64->f64 coercions
+    let zf: f64 = 0
+    assert_eq(zf, 0.0)
+    assert_eq(math.sqrt(4), 2.0)
+    assert_eq(math.abs(-7), 7.0)
+    assert_eq(coerce_ret_f64(), 5.0)
+    var vc = Vec[f64].new()
+    vc.push(3)
+    vc[0] += 4
+    assert_eq(vc[0], 7.0)
+
+    // Astra R2 P1-1(a): aggregate self-become preserves Vec[f64] intact & sums cleanly
+    var vt = Vec[f64].with_capacity(4)
+    vt.push(1.5); vt.push(2.5); vt.push(3.5); vt.push(4.5)
+    assert_eq(sum_vec_f64_tail(vt, 0, 0.0), 12.0)
+    assert_eq(vt[0], 1.5)
+    assert_eq(vt[3], 4.5)
+
+    // Astra R2 P1-1(b): non-self become widens i64 -> f64
+    assert_eq(become_entry_widen(4), 6.0)
+
+    // Astra R2 P1-2: aliasing mut params (p & acc point to same x!) must NOT hoist!
+    var v10 = Vec.with_capacity(1)
+    v10.push(10)
+    var x_alias: i64 = 0
+    alias_mut_while(mut x_alias, 20, mut x_alias, v10)
+    // iter 1: 0 -> +10 -> +1 = 11; iter 2: 11 -> +10 -> +1 = 22 (stops because 22 >= 20)
+    assert_eq(x_alias, 22)
+}

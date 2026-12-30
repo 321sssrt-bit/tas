@@ -70,7 +70,7 @@ run_native_tests() {
     TMPDIR="$(mktemp -d /tmp/tas_native_tests_XXXXXX)"
     trap 'rm -rf "$TMPDIR"' EXIT
 
-    echo "=== Running all 5 native test suites + backend smoke test under PATH=/nonexistent ==="
+    echo "=== Running all 6 native test suites + backend smoke test under PATH=/nonexistent ==="
 
     local suites=(
         "tests/core_tests.tas"
@@ -78,6 +78,7 @@ run_native_tests() {
         "tests/adversarial_tests.tas"
         "tests/stdlib_tests.tas"
         "tests/stage0_ext_tests.tas"
+        "tests/native_f64_tests.tas"
     )
 
     for suite in "${suites[@]}"; do

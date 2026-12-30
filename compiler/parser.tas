@@ -127,6 +127,9 @@ pub fn par_parse_type(mut p: Parser, prog: AstProgram) -> ParsedType {
         if inner.kind == AST_TY_STR() {
             return ParsedType { kind: AST_TY_STRVEC(), id: -1 }
         }
+        if inner.kind == AST_TY_F64() {
+            return ParsedType { kind: AST_TY_VEC_F64(), id: -1 }
+        }
         return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
     }
 
@@ -169,6 +172,7 @@ pub fn par_parse_type(mut p: Parser, prog: AstProgram) -> ParsedType {
     }
 
     if str.eq(name, "i64") { return ParsedType { kind: AST_TY_I64(), id: -1 } }
+    if str.eq(name, "f64") { return ParsedType { kind: AST_TY_F64(), id: -1 } }
     if str.eq(name, "bool") { return ParsedType { kind: AST_TY_BOOL(), id: -1 } }
     if str.eq(name, "str") { return ParsedType { kind: AST_TY_STR(), id: -1 } }
     if str.eq(name, "void") { return ParsedType { kind: AST_TY_VOID(), id: -1 } }
@@ -182,6 +186,9 @@ pub fn par_parse_type(mut p: Parser, prog: AstProgram) -> ParsedType {
     if str.eq(name, "Vec") {
         if elem_kind == AST_TY_STR() {
             return ParsedType { kind: AST_TY_STRVEC(), id: -1 }
+        }
+        if elem_kind == AST_TY_F64() {
+            return ParsedType { kind: AST_TY_VEC_F64(), id: -1 }
         }
         return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
     }
@@ -208,6 +215,9 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
         let _ok = par_expect(mut p, TOK_RBRACKET(), "]")
         if inner.kind == AST_TY_STR() {
             return ParsedType { kind: AST_TY_STRVEC(), id: -1 }
+        }
+        if inner.kind == AST_TY_F64() {
+            return ParsedType { kind: AST_TY_VEC_F64(), id: -1 }
         }
         return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
     }
@@ -245,6 +255,7 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
         let _ok = par_expect(mut p, TOK_GT(), ">")
     }
     if str.eq(name, "i64") { return ParsedType { kind: AST_TY_I64(), id: -1 } }
+    if str.eq(name, "f64") { return ParsedType { kind: AST_TY_F64(), id: -1 } }
     if str.eq(name, "bool") { return ParsedType { kind: AST_TY_BOOL(), id: -1 } }
     if str.eq(name, "str") { return ParsedType { kind: AST_TY_STR(), id: -1 } }
     if str.eq(name, "void") { return ParsedType { kind: AST_TY_VOID(), id: -1 } }
@@ -257,6 +268,7 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
     if str.eq(name, "v128") { return ParsedType { kind: AST_TY_V128(), id: -1 } }
     if str.eq(name, "Vec") {
         if elem_kind == AST_TY_STR() { return ParsedType { kind: AST_TY_STRVEC(), id: -1 } }
+        if elem_kind == AST_TY_F64() { return ParsedType { kind: AST_TY_VEC_F64(), id: -1 } }
         return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
     }
     let sid = ast_find_struct(prog, name)
@@ -355,6 +367,11 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
         par_advance(mut p)
         return ast_new_expr(mut prog, AST_EXPR_INT(), ln, v, is_dur, 0, 0)
     }
+    if k == TOK_FLOAT() {
+        let bits = par_int(p)
+        par_advance(mut p)
+        return ast_new_expr(mut prog, AST_EXPR_FLOAT(), ln, bits, 0, 0, 0)
+    }
     if k == TOK_TRUE() {
         par_advance(mut p)
         return ast_new_expr(mut prog, AST_EXPR_BOOL(), ln, 1, 0, 0, 0)
@@ -388,6 +405,18 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
     }
     if k == TOK_IDENT() {
         let name = par_text(p)
+        // Generic static constructor type: `Vec[f64].zeroed(5)`, `Vec[i64].with_capacity(n)`, `Vec[str].new()`
+        if str.eq(name, "Vec") && par_peek_kind(p, 1) == TOK_LBRACKET() {
+            par_advance(mut p) // consume 'Vec'
+            par_advance(mut p) // consume '['
+            let elem = par_parse_type_fwd(mut p, mut prog)
+            let _rb = par_expect(mut p, TOK_RBRACKET(), "]")
+            var gname = "Vec"
+            if elem.kind == AST_TY_F64() { gname = "Vec[f64]" }
+            else if elem.kind == AST_TY_STR() { gname = "StrVec" }
+            let gid = ast_add_str(mut prog, gname)
+            return ast_new_expr(mut prog, AST_EXPR_VAR(), ln, gid, 0, 0, 0)
+        }
         let name_id = ast_add_str(mut prog, name)
         par_advance(mut p)
 
@@ -510,6 +539,10 @@ pub fn par_parse_postfix(mut p: Parser, mut prog: AstProgram) -> i64 {
             p.allow_struct_lit = saved
             let _rb = par_expect(mut p, TOK_RBRACKET(), "]")
             expr = ast_new_expr(mut prog, AST_EXPR_INDEX(), ln, expr, idx, 0, 0)
+        } else if k == TOK_AS() {
+            par_advance(mut p)
+            let pt = par_parse_type_fwd(mut p, mut prog)
+            expr = ast_new_expr(mut prog, AST_EXPR_CAST(), ln, expr, pt.kind, pt.id, 0)
         } else {
             break
         }
@@ -680,7 +713,7 @@ pub fn par_parse_stmt(mut p: Parser, mut prog: AstProgram) -> i64 {
     let k = par_kind(p)
     let ln = par_line(p)
 
-    if k == TOK_LET() || k == TOK_VAR() {
+    if k == TOK_LET() || k == TOK_VAR() || k == TOK_CONST() {
         var is_mut: i64 = 0
         if k == TOK_VAR() { is_mut = 1 }
         par_advance(mut p)
@@ -851,11 +884,12 @@ pub fn par_parse_stmt(mut p: Parser, mut prog: AstProgram) -> i64 {
     p.allow_struct_lit = saved
 
     let nk = par_kind(p)
-    if nk == TOK_EQ() || nk == TOK_PLUSEQ() || nk == TOK_MINUSEQ() || nk == TOK_STAREQ() {
+    if nk == TOK_EQ() || nk == TOK_PLUSEQ() || nk == TOK_MINUSEQ() || nk == TOK_STAREQ() || nk == TOK_SLASHEQ() {
         var aop = AST_ASSIGN_EQ()
         if nk == TOK_PLUSEQ() { aop = AST_ASSIGN_ADD() }
         else if nk == TOK_MINUSEQ() { aop = AST_ASSIGN_SUB() }
         else if nk == TOK_STAREQ() { aop = AST_ASSIGN_MUL() }
+        else if nk == TOK_SLASHEQ() { aop = AST_ASSIGN_DIV() }
         par_advance(mut p)
         par_skip_nl(mut p)
         p.allow_struct_lit = 1

@@ -23,6 +23,20 @@ pub fn isel_cmp_to_cond(pred: i64) -> i64 {
     A64_COND_AL()
 }
 
+// NaN-safe AArch64 FP condition codes after `FCMP Dn, Dm`:
+//   EQ -> EQ (Z=1), NE -> NE (Z=0), LT -> MI (N=1), LE -> LS (C=0||Z=1),
+//   GT -> GT (Z=0 && N==V), GE -> GE (N==V). Unordered (NaN: N=0,Z=0,C=1,V=1)
+//   evaluates FALSE for ==, <, <=, >, >= and TRUE for !=.
+pub fn isel_fcmp_to_cond(pred: i64) -> i64 {
+    if pred == MIR_CMP_EQ()  { return A64_COND_EQ() }
+    if pred == MIR_CMP_NE()  { return A64_COND_NE() }
+    if pred == MIR_CMP_SLT() || pred == MIR_CMP_ULT() { return A64_COND_MI() }
+    if pred == MIR_CMP_SLE() || pred == MIR_CMP_ULE() { return A64_COND_LS() }
+    if pred == MIR_CMP_SGT() || pred == MIR_CMP_UGT() { return A64_COND_GT() }
+    if pred == MIR_CMP_SGE() || pred == MIR_CMP_UGE() { return A64_COND_GE() }
+    A64_COND_AL()
+}
+
 // ---- Frame Offset Helpers ----
 // Frame layout (from sp == x29, total = ra.frame_size):
 //   [0 .. 15]                             : saved x29, x30
@@ -445,7 +459,7 @@ pub fn isel_emit_phi_copies(mut code: Bytes, m: MirModule, ra: RegAllocResult, f
                 dst_regs.push(id)
                 src_vals.push(pv)
                 var iv: i64 = 0
-                if m.inst_ty[id] == MIR_TY_V128() { iv = 1 }
+                if mir_ty_is_fpvec(m.inst_ty[id]) { iv = 1 }
                 is_vecs.push(iv)
                 break
             }
@@ -624,10 +638,28 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                 // PHI resolved on incoming edges
             } else if op == MIR_OP_PARAM() {
                 // Move incoming ABI arg register (or stack arg >= 8) into allocated home
-                if m.inst_ty[id] == MIR_TY_V128() {
+                if mir_ty_is_fpvec(m.inst_ty[id]) {
                     let dr = isel_write_vec_reg(ra, id, 30)
-                    if a < 8 && dr != a {
-                        a64_emit(mut img.text, a64_vmov_16b(dr, a))
+                    if a < 8 {
+                        if dr != a {
+                            a64_emit(mut img.text, a64_vmov_16b(dr, a))
+                        }
+                    } else {
+                        // Incoming fp/vec stack arg #a sits at [old_sp + bb + (a - 8) * 16]
+                        // where `bb` = 16B-aligned incoming GPR stack arg bytes recorded at lowering.
+                        let soff = bb + (a - 8) * 16
+                        if fl.frame_size == 0 {
+                            if soff <= 65520 {
+                                a64_emit(mut img.text, a64_ldr_q_uoff(dr, 31, soff))
+                            } else {
+                                a64_emit(mut img.text, a64_mov_from_sp(A64_REG_IP1()))
+                                a64_emit_mov_imm64(mut img.text, A64_REG_IP2(), soff)
+                                a64_emit(mut img.text, a64_add_reg(A64_REG_IP1(), A64_REG_IP1(), A64_REG_IP2(), 0, 0))
+                                a64_emit(mut img.text, a64_ldr_q_uoff(dr, A64_REG_IP1(), 0))
+                            }
+                        } else {
+                            isel_emit_load_fp_vec(mut img.text, dr, fl.frame_size + soff)
+                        }
                     }
                     isel_commit_vec(mut img.text, ra, fl, id, dr)
                 } else {
@@ -691,7 +723,7 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                 }
                 isel_commit_gpr(mut img.text, ra, fl, id, dr)
             } else if op == MIR_OP_COPY() {
-                if m.inst_ty[id] == MIR_TY_V128() {
+                if mir_ty_is_fpvec(m.inst_ty[id]) {
                     let sr = isel_read_vec(mut img.text, ra, fl, a, 30)
                     let dr = isel_write_vec_reg(ra, id, 30)
                     if dr != sr { a64_emit(mut img.text, a64_vmov_16b(dr, sr)) }
@@ -1463,12 +1495,14 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                 var reg_gpr_args = Vec.new()
                 var stk_gpr_args = Vec.new()
                 var vec_args = Vec.new()
+                var stk_vec_args = Vec.new()
                 var has_ptr_arg = false
                 var k: i64 = 0
                 while k < cnt {
                     let av = m.extra[bb + 1 + k]
-                    if m.inst_ty[av] == MIR_TY_V128() {
+                    if mir_ty_is_fpvec(m.inst_ty[av]) {
                         if vec_args.len() < 8 { vec_args.push(av) }
+                        else { stk_vec_args.push(av) }
                     } else {
                         if m.inst_ty[av] == MIR_TY_PTR() { has_ptr_arg = true }
                         if reg_gpr_args.len() < 8 { reg_gpr_args.push(av) }
@@ -1481,6 +1515,7 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                 // True O(1)-stack tailcall (works for frame_size == 0 AND frame_size > 0!)
                 // whenever all args fit in regs and no local OP_ALLOCA address can escape.
                 let can_direct_tail = (op == MIR_OP_TAILCALL()) && (stk_gpr_args.len() == 0) &&
+                                      (stk_vec_args.len() == 0) &&
                                       (ra.alloca_bytes == 0 || !has_ptr_arg)
                 if can_direct_tail {
                     isel_move_args_gpr(mut img.text, ra, fl, reg_gpr_args)
@@ -1490,9 +1525,10 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                     a64_emit(mut img.text, a64_b(0))
                     elf_add_reloc(mut img, call_off, ELF_REL_CALL26(), csym, 0)
                 } else {
-                    var out_bytes: i64 = 0
-                    if stk_gpr_args.len() > 0 {
-                        out_bytes = ra_align16(stk_gpr_args.len() * 8)
+                    var gpr_stk_bytes: i64 = 0
+                    if stk_gpr_args.len() > 0 { gpr_stk_bytes = ra_align16(stk_gpr_args.len() * 8) }
+                    let out_bytes = gpr_stk_bytes + stk_vec_args.len() * 16
+                    if out_bytes > 0 {
                         isel_emit_sub_sp(mut img.text, out_bytes)
                         var si: i64 = 0
                         while si < stk_gpr_args.len() {
@@ -1508,6 +1544,20 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                             }
                             si += 1
                         }
+                        var vi: i64 = 0
+                        while vi < stk_vec_args.len() {
+                            let vr = isel_read_vec(mut img.text, ra, fl, stk_vec_args[vi], 28)
+                            let soff = gpr_stk_bytes + vi * 16
+                            if soff <= 65520 {
+                                a64_emit(mut img.text, a64_str_q_uoff(vr, 31, soff))
+                            } else {
+                                a64_emit(mut img.text, a64_mov_from_sp(A64_REG_IP1()))
+                                a64_emit_mov_imm64(mut img.text, A64_REG_IP2(), soff)
+                                a64_emit(mut img.text, a64_add_reg(A64_REG_IP1(), A64_REG_IP1(), A64_REG_IP2(), 0, 0))
+                                a64_emit(mut img.text, a64_str_q_uoff(vr, A64_REG_IP1(), 0))
+                            }
+                            vi += 1
+                        }
                     }
                     isel_move_args_gpr(mut img.text, ra, fl, reg_gpr_args)
                     isel_move_args_vec(mut img.text, ra, fl, vec_args)
@@ -1519,7 +1569,7 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                     }
                     if op == MIR_OP_TAILCALL() {
                         isel_emit_epilogue(mut img.text, ra, fl)
-                    } else if m.inst_ty[id] == MIR_TY_V128() {
+                    } else if mir_ty_is_fpvec(m.inst_ty[id]) {
                         let vd = isel_write_vec_reg(ra, id, 30)
                         if vd != 0 { a64_emit(mut img.text, a64_vmov_16b(vd, 0)) }
                         isel_commit_vec(mut img.text, ra, fl, id, vd)
@@ -1702,9 +1752,189 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                         a64_emit(mut img.text, a64_b(0))
                     }
                 }
+            } else if op == MIR_OP_CONST_F64() {
+                if ra_reg(ra, id) >= 0 || ra_spill(ra, id) >= 0 {
+                    let vd = isel_write_vec_reg(ra, id, 30)
+                    if a == 0 {
+                        a64_emit(mut img.text, a64_movi_d_zero(vd))
+                    } else {
+                        a64_emit_mov_imm64(mut img.text, A64_REG_IP0(), a)
+                        a64_emit(mut img.text, a64_fmov_d_x(vd, A64_REG_IP0()))
+                    }
+                    isel_commit_vec(mut img.text, ra, fl, id, vd)
+                }
+            } else if op == MIR_OP_FADD() || op == MIR_OP_FSUB() || op == MIR_OP_FMUL() || op == MIR_OP_FDIV() {
+                let dn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let dm = isel_read_vec(mut img.text, ra, fl, bb, 29)
+                let dd = isel_write_vec_reg(ra, id, 30)
+                if op == MIR_OP_FADD() { a64_emit(mut img.text, a64_fadd_d(dd, dn, dm)) }
+                else if op == MIR_OP_FSUB() { a64_emit(mut img.text, a64_fsub_d(dd, dn, dm)) }
+                else if op == MIR_OP_FMUL() { a64_emit(mut img.text, a64_fmul_d(dd, dn, dm)) }
+                else { a64_emit(mut img.text, a64_fdiv_d(dd, dn, dm)) }
+                isel_commit_vec(mut img.text, ra, fl, id, dd)
+            } else if op == MIR_OP_FNEG() || op == MIR_OP_FABS() || op == MIR_OP_FSQRT() {
+                let dn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let dd = isel_write_vec_reg(ra, id, 30)
+                if op == MIR_OP_FNEG() { a64_emit(mut img.text, a64_fneg_d(dd, dn)) }
+                else if op == MIR_OP_FABS() { a64_emit(mut img.text, a64_fabs_d(dd, dn)) }
+                else { a64_emit(mut img.text, a64_fsqrt_d(dd, dn)) }
+                isel_commit_vec(mut img.text, ra, fl, id, dd)
+            } else if op == MIR_OP_FMADD() || op == MIR_OP_FMSUB() {
+                let dn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let dm = isel_read_vec(mut img.text, ra, fl, bb, 29)
+                let da = isel_read_vec(mut img.text, ra, fl, c, 30)
+                let dd = isel_write_vec_reg(ra, id, 31)
+                if op == MIR_OP_FMADD() { a64_emit(mut img.text, a64_fmadd_d(dd, dn, dm, da)) }
+                else { a64_emit(mut img.text, a64_fmsub_d(dd, dn, dm, da)) }
+                isel_commit_vec(mut img.text, ra, fl, id, dd)
+            } else if op == MIR_OP_FCMP() {
+                let dn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let dm = isel_read_vec(mut img.text, ra, fl, bb, 29)
+                let rd = isel_write_gpr_reg(ra, id, A64_REG_IP0())
+                a64_emit(mut img.text, a64_fcmp_d(dn, dm))
+                a64_emit(mut img.text, a64_cset(rd, isel_fcmp_to_cond(c)))
+                isel_commit_gpr(mut img.text, ra, fl, id, rd)
+            } else if op == MIR_OP_FSELECT() {
+                let rc = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
+                let dt = isel_read_vec(mut img.text, ra, fl, bb, 28)
+                let df = isel_read_vec(mut img.text, ra, fl, c, 29)
+                let dd = isel_write_vec_reg(ra, id, 30)
+                a64_emit(mut img.text, a64_cmp_imm(rc, 0))
+                a64_emit(mut img.text, a64_fcsel_d(dd, dt, df, A64_COND_NE()))
+                isel_commit_vec(mut img.text, ra, fl, id, dd)
+            } else if op == MIR_OP_SCVTF() {
+                let rn = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
+                let dd = isel_write_vec_reg(ra, id, 30)
+                a64_emit(mut img.text, a64_scvtf_d_x(dd, rn))
+                isel_commit_vec(mut img.text, ra, fl, id, dd)
+            } else if op == MIR_OP_FCVTZS() {
+                let dn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let rd = isel_write_gpr_reg(ra, id, A64_REG_IP0())
+                a64_emit(mut img.text, a64_fcvtzs_x_d(rd, dn))
+                isel_commit_gpr(mut img.text, ra, fl, id, rd)
+            } else if op == MIR_OP_FBITCAST_TO_I64() {
+                let dn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let rd = isel_write_gpr_reg(ra, id, A64_REG_IP0())
+                a64_emit(mut img.text, a64_fmov_x_d(rd, dn))
+                isel_commit_gpr(mut img.text, ra, fl, id, rd)
+            } else if op == MIR_OP_I64_TO_FBITCAST() {
+                let rn = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
+                let dd = isel_write_vec_reg(ra, id, 30)
+                a64_emit(mut img.text, a64_fmov_d_x(dd, rn))
+                isel_commit_vec(mut img.text, ra, fl, id, dd)
+            } else if op == MIR_OP_FLOAD64() {
+                let rn0 = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
+                let rn = isel_prep_mem_base(mut img.text, rn0, bb, 8, A64_REG_IP2())
+                var eff_off = bb
+                if rn != rn0 { eff_off = 0 }
+                let dd = isel_write_vec_reg(ra, id, 30)
+                a64_emit(mut img.text, a64_ldr_d_uoff(dd, rn, eff_off))
+                isel_commit_vec(mut img.text, ra, fl, id, dd)
+            } else if op == MIR_OP_FSTORE64() {
+                let rn0 = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
+                let dt = isel_read_vec(mut img.text, ra, fl, bb, 28)
+                let rn = isel_prep_mem_base(mut img.text, rn0, c, 8, A64_REG_IP2())
+                var eff_off = c
+                if rn != rn0 { eff_off = 0 }
+                a64_emit(mut img.text, a64_str_d_uoff(dt, rn, eff_off))
+            } else if op == MIR_OP_FLOAD64_IDX() {
+                let rn = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
+                let rm = isel_read_gpr(mut img.text, ra, fl, bb, A64_REG_IP1())
+                let dd = isel_write_vec_reg(ra, id, 30)
+                a64_emit(mut img.text, a64_ldr_d_idx_lsl3(dd, rn, rm))
+                isel_commit_vec(mut img.text, ra, fl, id, dd)
+            } else if op == MIR_OP_FSTORE64_IDX() {
+                // Load FP value FIRST because large-frame FP reload uses IP1 as address scratch!
+                let dt = isel_read_vec(mut img.text, ra, fl, c, 28)
+                let rn = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
+                let rm = isel_read_gpr(mut img.text, ra, fl, bb, A64_REG_IP1())
+                a64_emit(mut img.text, a64_str_d_idx_lsl3(dt, rn, rm))
+            } else if op == MIR_OP_VFADD_2D() || op == MIR_OP_VFSUB_2D() ||
+                      op == MIR_OP_VFMUL_2D() || op == MIR_OP_VFDIV_2D() ||
+                      op == MIR_OP_VFCMGT_2D() || op == MIR_OP_VFCMGE_2D() {
+                let vn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let vm = isel_read_vec(mut img.text, ra, fl, bb, 29)
+                let vd = isel_write_vec_reg(ra, id, 30)
+                if op == MIR_OP_VFADD_2D() { a64_emit(mut img.text, a64_vfadd_2d(vd, vn, vm)) }
+                else if op == MIR_OP_VFSUB_2D() { a64_emit(mut img.text, a64_vfsub_2d(vd, vn, vm)) }
+                else if op == MIR_OP_VFMUL_2D() { a64_emit(mut img.text, a64_vfmul_2d(vd, vn, vm)) }
+                else if op == MIR_OP_VFDIV_2D() { a64_emit(mut img.text, a64_vfdiv_2d(vd, vn, vm)) }
+                else if op == MIR_OP_VFCMGT_2D() { a64_emit(mut img.text, a64_vfcmgt_2d(vd, vn, vm)) }
+                else { a64_emit(mut img.text, a64_vfcmge_2d(vd, vn, vm)) }
+                isel_commit_vec(mut img.text, ra, fl, id, vd)
+            } else if op == MIR_OP_VFMLA_2D() || op == MIR_OP_VFMLS_2D() {
+                let vd = isel_write_vec_reg(ra, id, 28)
+                var vn = isel_read_vec(mut img.text, ra, fl, bb, 29)
+                var vm = isel_read_vec(mut img.text, ra, fl, c, 30)
+                if vn == vd { a64_emit(mut img.text, a64_vmov_16b(29, vn)); vn = 29 }
+                if vm == vd { a64_emit(mut img.text, a64_vmov_16b(30, vm)); vm = 30 }
+                let va = isel_read_vec(mut img.text, ra, fl, a, vd)
+                if vd != va { a64_emit(mut img.text, a64_vmov_16b(vd, va)) }
+                if op == MIR_OP_VFMLA_2D() { a64_emit(mut img.text, a64_vfmla_2d(vd, vn, vm)) }
+                else { a64_emit(mut img.text, a64_vfmls_2d(vd, vn, vm)) }
+                isel_commit_vec(mut img.text, ra, fl, id, vd)
+            } else if op == MIR_OP_VFSQRT_2D() || op == MIR_OP_VDUP_F64() ||
+                      op == MIR_OP_VFADDP_D() || op == MIR_OP_VSCVTF_2D() {
+                let vn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let vd = isel_write_vec_reg(ra, id, 30)
+                if op == MIR_OP_VFSQRT_2D() { a64_emit(mut img.text, a64_vfsqrt_2d(vd, vn)) }
+                else if op == MIR_OP_VDUP_F64() { a64_emit(mut img.text, a64_vdup_2d_d0(vd, vn)) }
+                else if op == MIR_OP_VFADDP_D() { a64_emit(mut img.text, a64_vfaddp_d(vd, vn)) }
+                else { a64_emit(mut img.text, a64_vscvtf_2d(vd, vn)) }
+                isel_commit_vec(mut img.text, ra, fl, id, vd)
+            } else if op == MIR_OP_VINS_F64() {
+                let vd = isel_write_vec_reg(ra, id, 28)
+                var vc = isel_read_vec(mut img.text, ra, fl, c, 29)
+                if vc == vd { a64_emit(mut img.text, a64_vmov_16b(29, vc)); vc = 29 }
+                let va = isel_read_vec(mut img.text, ra, fl, a, vd)
+                if vd != va { a64_emit(mut img.text, a64_vmov_16b(vd, va)) }
+                a64_emit(mut img.text, a64_vins_d_d0(vd, bb, vc))
+                isel_commit_vec(mut img.text, ra, fl, id, vd)
+            } else if op == MIR_OP_VEXT_F64() {
+                let vn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let vd = isel_write_vec_reg(ra, id, 30)
+                a64_emit(mut img.text, a64_vext_d_lane(vd, vn, bb))
+                isel_commit_vec(mut img.text, ra, fl, id, vd)
+            } else if op == MIR_OP_BR_FCMP() {
+                let pred = m.extra[c]
+                let t_blk = m.extra[c + 1]
+                let f_blk = m.extra[c + 2]
+                let dn = isel_read_vec(mut img.text, ra, fl, a, 28)
+                let dm = isel_read_vec(mut img.text, ra, fl, bb, 29)
+                let cond = isel_fcmp_to_cond(pred)
+                a64_emit(mut img.text, a64_fcmp_d(dn, dm))
+                if t_blk == b + 1 && !isel_needs_phi_copies(m, ra, b, t_blk) && !isel_needs_phi_copies(m, ra, b, f_blk) {
+                    fix_off.push(img.text.len())
+                    fix_kind.push(2)
+                    fix_blk.push(f_blk)
+                    a64_emit(mut img.text, a64_bcond(a64_cond_invert(cond), 0))
+                } else {
+                    if isel_needs_phi_copies(m, ra, b, t_blk) {
+                        let skip_off = img.text.len()
+                        a64_emit(mut img.text, a64_bcond(a64_cond_invert(cond), 0))
+                        isel_emit_phi_copies(mut img.text, m, ra, fl, b, t_blk)
+                        fix_off.push(img.text.len())
+                        fix_kind.push(1)
+                        fix_blk.push(t_blk)
+                        a64_emit(mut img.text, a64_b(0))
+                        a64_patch_b19(mut img.text, skip_off, img.text.len())
+                    } else {
+                        fix_off.push(img.text.len())
+                        fix_kind.push(2)
+                        fix_blk.push(t_blk)
+                        a64_emit(mut img.text, a64_bcond(cond, 0))
+                    }
+                    isel_emit_phi_copies(mut img.text, m, ra, fl, b, f_blk)
+                    if f_blk != b + 1 {
+                        fix_off.push(img.text.len())
+                        fix_kind.push(1)
+                        fix_blk.push(f_blk)
+                        a64_emit(mut img.text, a64_b(0))
+                    }
+                }
             } else if op == MIR_OP_RET() {
                 if a >= 0 {
-                    if m.inst_ty[a] == MIR_TY_V128() {
+                    if mir_ty_is_fpvec(m.inst_ty[a]) {
                         let vs = isel_read_vec(mut img.text, ra, fl, a, 30)
                         if vs != 0 { a64_emit(mut img.text, a64_vmov_16b(0, vs)) }
                     } else {

@@ -207,8 +207,10 @@ pub fn sc_expr_is_int(prog: AstProgram, eid: i64, val: i64) -> bool {
 pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
     if prog.fn_param_cnt[fid] != 2 { return 0 }
     let poff = prog.fn_param_off[fid]
-    // Must be non-mut i64 params
-    if prog.pool[poff + 3] != 0 || prog.pool[poff + 7] != 0 { return 0 }
+    // Must be non-mut i64 params and i64 return type
+    if prog.pool[poff + 1] != AST_TY_I64() || prog.pool[poff + 3] != 0 ||
+       prog.pool[poff + 5] != AST_TY_I64() || prog.pool[poff + 7] != 0 ||
+       prog.fn_ret_ty_kind[fid] != AST_TY_I64() { return 0 }
     let p0_name = prog.str_pool[prog.pool[poff]]
     let p1_name = prog.str_pool[prog.pool[poff + 4]]
     if str.eq(p0_name, p1_name) { return 0 }
@@ -220,11 +222,13 @@ pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
     if prog.blk_tail[bid] != -1 { return 0 }
     if scnt != 2 && scnt != 3 { return 0 }
 
-    // Statement 0: `if n <= 0 { return acc }` (no else)
+    // Statement 0: `if n <= 0 { return acc }` or `if n == 0 { return acc }` (no else)
     let s0 = prog.pool[soff]
     if prog.stmt_kind[s0] != AST_STMT_IF() || prog.stmt_c[s0] != -1 { return 0 }
     let cond = prog.stmt_a[s0]
-    if prog.expr_kind[cond] != AST_EXPR_BINOP() || prog.expr_a[cond] != AST_OP_LE() { return 0 }
+    if prog.expr_kind[cond] != AST_EXPR_BINOP() { return 0 }
+    let cond_op = prog.expr_a[cond]
+    if cond_op != AST_OP_LE() && cond_op != AST_OP_EQ() { return 0 }
     if !sc_expr_is_var(prog, prog.expr_b[cond], p0_name) || !sc_expr_is_int(prog, prog.expr_c[cond], 0) {
         return 0
     }
@@ -236,6 +240,7 @@ pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
     }
 
     // Case A (2 stmts): `become f(n - 1, acc + n)` -> SUM_ARITH
+    //                OR `become f(n - 1, (acc * A + C) & M)` -> LCG_POW
     if scnt == 2 {
         let s1 = prog.pool[soff + 1]
         if prog.stmt_kind[s1] != AST_STMT_BECOME() { return 0 }
@@ -247,19 +252,68 @@ pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
         // a0 must be `n - 1`
         if prog.expr_kind[a0] != AST_EXPR_BINOP() || prog.expr_a[a0] != AST_OP_SUB() { return 0 }
         if !sc_expr_is_var(prog, prog.expr_b[a0], p0_name) || !sc_expr_is_int(prog, prog.expr_c[a0], 1) { return 0 }
-        // a1 must be `acc + n` or `n + acc`
-        if prog.expr_kind[a1] != AST_EXPR_BINOP() || prog.expr_a[a1] != AST_OP_ADD() { return 0 }
-        let ok1 = sc_expr_is_var(prog, prog.expr_b[a1], p1_name) && sc_expr_is_var(prog, prog.expr_c[a1], p0_name)
-        let ok2 = sc_expr_is_var(prog, prog.expr_b[a1], p0_name) && sc_expr_is_var(prog, prog.expr_c[a1], p1_name)
-        if !ok1 && !ok2 { return 0 }
 
-        let en = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff], 0, 0, 0)
-        let ea = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff + 4], 0, 0, 0)
-        let synth = ast_new_expr(mut prog, AST_EXPR_SUM_ARITH(), 0, en, ea, 0, 0)
-        let empty = Vec.new()
-        let new_blk = ast_new_block(mut prog, empty, synth)
-        prog.fn_body_blk[fid] = new_blk
-        return 1
+        // Subcase A1: `acc + n` or `n + acc` (requires `n <= 0` for negative-n soundness)
+        if cond_op == AST_OP_LE() && prog.expr_kind[a1] == AST_EXPR_BINOP() && prog.expr_a[a1] == AST_OP_ADD() {
+            let ok1 = sc_expr_is_var(prog, prog.expr_b[a1], p1_name) && sc_expr_is_var(prog, prog.expr_c[a1], p0_name)
+            let ok2 = sc_expr_is_var(prog, prog.expr_b[a1], p0_name) && sc_expr_is_var(prog, prog.expr_c[a1], p1_name)
+            if ok1 || ok2 {
+                let en = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff], 0, 0, 0)
+                let ea = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff + 4], 0, 0, 0)
+                let synth = ast_new_expr(mut prog, AST_EXPR_SUM_ARITH(), 0, en, ea, 0, 0)
+                let empty = Vec.new()
+                let new_blk = ast_new_block(mut prog, empty, synth)
+                prog.fn_body_blk[fid] = new_blk
+                return 1
+            }
+        }
+
+        // Subcase A2: inline `(acc * mul + inc) & mask` where mask == 2^k - 1
+        if prog.expr_kind[a1] == AST_EXPR_BINOP() && prog.expr_a[a1] == AST_OP_BITAND() {
+            let add_e = prog.expr_b[a1]
+            let mask_e = prog.expr_c[a1]
+            if prog.expr_kind[mask_e] == AST_EXPR_INT() {
+                let mask_v = prog.expr_a[mask_e]
+                if mask_v > 0 && (mask_v & (mask_v + 1)) == 0 &&
+                   prog.expr_kind[add_e] == AST_EXPR_BINOP() && prog.expr_a[add_e] == AST_OP_ADD() {
+                    let mul_e = prog.expr_b[add_e]
+                    let inc_e = prog.expr_c[add_e]
+                    if prog.expr_kind[inc_e] == AST_EXPR_INT() &&
+                       prog.expr_kind[mul_e] == AST_EXPR_BINOP() && prog.expr_a[mul_e] == AST_OP_MUL() &&
+                       sc_expr_is_var(prog, prog.expr_b[mul_e], p1_name) &&
+                       prog.expr_kind[prog.expr_c[mul_e]] == AST_EXPR_INT() {
+                        let a_const_e = prog.expr_c[mul_e]
+                        let en = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff], 0, 0, 0)
+                        let es = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff + 4], 0, 0, 0)
+                        let po = prog.pool.len()
+                        prog.pool.push(en)
+                        prog.pool.push(es)
+                        prog.pool.push(a_const_e)
+                        prog.pool.push(inc_e)
+                        prog.pool.push(mask_e)
+                        let synth = ast_new_expr(mut prog, AST_EXPR_LCG_POW(), 0, po, 0, 0, 0)
+                        if cond_op == AST_OP_LE() {
+                            let empty = Vec.new()
+                            prog.fn_body_blk[fid] = ast_new_block(mut prog, empty, synth)
+                        } else {
+                            // `if n == 0` guard: only use closed-form when n >= 0, else fall back to original become!
+                            let e_ge = ast_new_expr(mut prog, AST_EXPR_BINOP(), 0, AST_OP_GE(), en, ast_new_expr(mut prog, AST_EXPR_INT(), 0, 0, 0, 0, 0), 0)
+                            let st_ret = ast_new_stmt(mut prog, AST_STMT_RETURN(), 0, synth, 0, 0, 0, 0)
+                            var rsts = Vec.new(); rsts.push(st_ret)
+                            let fast_blk = ast_new_block(mut prog, rsts, -1)
+                            let st_if = ast_new_stmt(mut prog, AST_STMT_IF(), 0, e_ge, fast_blk, -1, 0, 0)
+                            var nsts = Vec.new()
+                            nsts.push(st_if)
+                            nsts.push(s0)
+                            nsts.push(s1)
+                            prog.fn_body_blk[fid] = ast_new_block(mut prog, nsts, -1)
+                        }
+                        return 1
+                    }
+                }
+            }
+        }
+        return 0
     }
 
     // Case B (3 stmts): `let next = (st * A + C) & M; become f(n - 1, next)` -> LCG_POW
@@ -305,9 +359,23 @@ pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
         prog.pool.push(inc_e)
         prog.pool.push(mask_e)
         let synth = ast_new_expr(mut prog, AST_EXPR_LCG_POW(), 0, po, 0, 0, 0)
-        let empty = Vec.new()
-        let new_blk = ast_new_block(mut prog, empty, synth)
-        prog.fn_body_blk[fid] = new_blk
+        if cond_op == AST_OP_LE() {
+            let empty = Vec.new()
+            prog.fn_body_blk[fid] = ast_new_block(mut prog, empty, synth)
+        } else {
+            // `if n == 0` guard: only use closed-form when n >= 0, else fall back to original become!
+            let e_ge = ast_new_expr(mut prog, AST_EXPR_BINOP(), 0, AST_OP_GE(), en, ast_new_expr(mut prog, AST_EXPR_INT(), 0, 0, 0, 0, 0), 0)
+            let st_ret = ast_new_stmt(mut prog, AST_STMT_RETURN(), 0, synth, 0, 0, 0, 0)
+            var rsts = Vec.new(); rsts.push(st_ret)
+            let fast_blk = ast_new_block(mut prog, rsts, -1)
+            let st_if = ast_new_stmt(mut prog, AST_STMT_IF(), 0, e_ge, fast_blk, -1, 0, 0)
+            var nsts = Vec.new()
+            nsts.push(st_if)
+            nsts.push(s0)
+            nsts.push(s1)
+            nsts.push(s2)
+            prog.fn_body_blk[fid] = ast_new_block(mut prog, nsts, -1)
+        }
         return 1
     }
     0

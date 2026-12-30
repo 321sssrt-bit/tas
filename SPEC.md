@@ -1,4 +1,4 @@
-# TAS 0.114.514.2 — Tool-Assisted Speedrun Systems Language Specification
+# TAS 0.114.514.3 — Tool-Assisted Speedrun Systems Language Specification
 
 > **"Zero-overhead is too slow. Skip the frames."**
 
@@ -252,7 +252,7 @@ tas --version
 - **`tas diff`**: Runs 4-way differential verification (Unoptimized AST vs Stage 1+2 AST vs Compiled `--no-pe` C11 vs Micro-ELF when closed), checking exact raw stdout bytes and exact exit codes.
 - **`tas inspect`**: Prints AST counts, Stage 1–4 pass log, complexity collapse, residualized stdout preview, and exact predicted ELF byte size for the selected `--target` and `--elf-mode`.
 - **`tas test`**: Runs all `test "name" { ... }` blocks across both interpreter and compiled C11 backend (verified in `make test`).
-- **`tas --version`**: Prints `tas 0.114.514.2 (aarch64-linux-elf / x86_64-linux-elf / c11)` (Stage-0 seed) or `TAS 0.114.514.2-native (aarch64-linux zero-libc | aarch64-macos zero-toolchain)` (self-hosted native compiler).
+- **`tas --version`**: Prints `tas 0.114.514.3 (aarch64-linux-elf / x86_64-linux-elf / c11)` (Stage-0 seed) or `TAS 0.114.514.3-native (aarch64-linux zero-libc | aarch64-macos zero-toolchain)` (self-hosted native compiler).
 
 ---
 

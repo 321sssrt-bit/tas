@@ -10,6 +10,11 @@ pub fn MIR_TY_I64() -> i64  { 1 }
 pub fn MIR_TY_PTR() -> i64  { 2 }
 pub fn MIR_TY_V128() -> i64 { 3 }
 pub fn MIR_TY_AGG() -> i64  { 4 }
+pub fn MIR_TY_F64() -> i64  { 5 }
+
+pub fn mir_ty_is_fpvec(ty: i64) -> bool {
+    ty == MIR_TY_V128() || ty == MIR_TY_F64()
+}
 
 // ---- MIR Instruction Flags (bitmask) ----
 pub fn MIR_FL_NONE() -> i64      { 0 }
@@ -174,6 +179,44 @@ pub fn MIR_OP_LCG_POW() -> i64   { 141 }
 pub fn MIR_OP_TREE_CHECK() -> i64 { 142 }
 pub fn MIR_OP_FLOOR_SUM() -> i64 { 143 }
 
+// IEEE-754 Double-Precision Scalar f64 & NEON f64x2 (160..195)
+pub fn MIR_OP_CONST_F64() -> i64   { 160 } // a = IEEE-754 f64 bits as i64
+pub fn MIR_OP_FADD() -> i64        { 161 } // a + b
+pub fn MIR_OP_FSUB() -> i64        { 162 } // a - b
+pub fn MIR_OP_FMUL() -> i64        { 163 } // a * b
+pub fn MIR_OP_FDIV() -> i64        { 164 } // a / b
+pub fn MIR_OP_FNEG() -> i64        { 165 } // -a
+pub fn MIR_OP_FABS() -> i64        { 166 } // |a|
+pub fn MIR_OP_FSQRT() -> i64       { 167 } // sqrt(a)
+pub fn MIR_OP_FMADD() -> i64       { 168 } // a * b + c
+pub fn MIR_OP_FMSUB() -> i64       { 169 } // c - a * b
+pub fn MIR_OP_FCMP() -> i64        { 170 } // fcmp(a, b, pred=c) -> i64 (0/1), NaN-safe
+pub fn MIR_OP_BR_FCMP() -> i64     { 171 } // fused fcmp(a, b) + b.cond, c=extra[pred, t_blk, f_blk]
+pub fn MIR_OP_SCVTF() -> i64       { 172 } // i64 -> f64
+pub fn MIR_OP_FCVTZS() -> i64      { 173 } // f64 -> i64 (trunc toward zero)
+pub fn MIR_OP_FLOAD64() -> i64     { 174 } // [base + off] -> f64
+pub fn MIR_OP_FSTORE64() -> i64    { 175 } // [base + off] = f64
+pub fn MIR_OP_FLOAD64_IDX() -> i64 { 176 } // [base + idx*8] -> f64
+pub fn MIR_OP_FSTORE64_IDX() -> i64 { 177 } // [base + idx*8] = f64
+pub fn MIR_OP_FBITCAST_TO_I64() -> i64 { 178 } // fmov xd, dn
+pub fn MIR_OP_I64_TO_FBITCAST() -> i64 { 179 } // fmov dd, xn
+// NEON f64x2 (2D) vector ops
+pub fn MIR_OP_VFADD_2D() -> i64    { 180 }
+pub fn MIR_OP_VFSUB_2D() -> i64    { 181 }
+pub fn MIR_OP_VFMUL_2D() -> i64    { 182 }
+pub fn MIR_OP_VFDIV_2D() -> i64    { 183 }
+pub fn MIR_OP_VFMLA_2D() -> i64    { 184 } // acc += a * b (a=acc, b=x, c=y)
+pub fn MIR_OP_VFMLS_2D() -> i64    { 185 } // acc -= a * b (a=acc, b=x, c=y)
+pub fn MIR_OP_VFSQRT_2D() -> i64   { 186 }
+pub fn MIR_OP_VFCMGT_2D() -> i64   { 187 }
+pub fn MIR_OP_VFCMGE_2D() -> i64   { 188 }
+pub fn MIR_OP_VDUP_F64() -> i64    { 189 } // dup vd.2d, vn.d[0]
+pub fn MIR_OP_VINS_F64() -> i64    { 190 } // ins vd.d[lane=b], vn.d[0] (a=vec, b=lane, c=f64)
+pub fn MIR_OP_VEXT_F64() -> i64    { 191 } // dup dd, vn.d[lane=b]
+pub fn MIR_OP_VFADDP_D() -> i64    { 192 } // faddp dd, vn.2d -> scalar f64
+pub fn MIR_OP_VSCVTF_2D() -> i64   { 193 } // scvtf vd.2d, vn.2d (2xi64 -> 2xf64)
+pub fn MIR_OP_FSELECT() -> i64     { 194 } // fcsel dd, dt, df (a=cond_i64, b=true_f64, c=false_f64)
+
 // ---- SOA MIR Module ----
 pub struct MirModule {
     // Functions (indexed by fn_id)
@@ -303,6 +346,12 @@ pub fn mir_inst_is_pure(op: i64) -> bool {
        (op >= MIR_OP_VCMGE_16B() && op <= MIR_OP_VEXT_U32()) {
         return true
     }
+    if op == MIR_OP_CONST_F64() || (op >= MIR_OP_FADD() && op <= MIR_OP_FCMP()) ||
+       op == MIR_OP_SCVTF() || op == MIR_OP_FCVTZS() ||
+       op == MIR_OP_FBITCAST_TO_I64() || op == MIR_OP_I64_TO_FBITCAST() ||
+       (op >= MIR_OP_VFADD_2D() && op <= MIR_OP_FSELECT()) {
+        return true
+    }
     if op == MIR_OP_RT_BSS() || op == MIR_OP_STR_DATA() || op == MIR_OP_STR_MAKE() {
         return true
     }
@@ -311,7 +360,7 @@ pub fn mir_inst_is_pure(op: i64) -> bool {
 
 pub fn mir_inst_is_terminator(op: i64) -> bool {
     op == MIR_OP_JMP() || op == MIR_OP_BR() || op == MIR_OP_BR_CMP() ||
-    op == MIR_OP_BR_TBZ() || op == MIR_OP_BR_TBNZ() ||
+    op == MIR_OP_BR_FCMP() || op == MIR_OP_BR_TBZ() || op == MIR_OP_BR_TBNZ() ||
     op == MIR_OP_TAILCALL() || op == MIR_OP_RET() || op == MIR_OP_TRAP()
 }
 
@@ -495,6 +544,20 @@ pub fn mir_br_cmp(mut m: MirModule, bid: i64, pred: i64, lhs: i64, rhs: i64, t_b
     m.blk_succ0[bid] = t_blk
     m.blk_succ1[bid] = f_blk
     mir_append(mut m, bid, MIR_OP_BR_CMP(), MIR_TY_VOID(), lhs, rhs, off)
+}
+
+pub fn mir_br_fcmp(mut m: MirModule, bid: i64, pred: i64, lhs: i64, rhs: i64, t_blk: i64, f_blk: i64) -> i64 {
+    let off = m.extra.len()
+    m.extra.push(pred)
+    m.extra.push(t_blk)
+    m.extra.push(f_blk)
+    m.blk_succ0[bid] = t_blk
+    m.blk_succ1[bid] = f_blk
+    mir_append(mut m, bid, MIR_OP_BR_FCMP(), MIR_TY_VOID(), lhs, rhs, off)
+}
+
+pub fn mir_const_f64(mut m: MirModule, bid: i64, bits: i64) -> i64 {
+    mir_append(mut m, bid, MIR_OP_CONST_F64(), MIR_TY_F64(), bits, 0, 0)
 }
 
 pub fn mir_ret(mut m: MirModule, bid: i64, val: i64) -> i64 {

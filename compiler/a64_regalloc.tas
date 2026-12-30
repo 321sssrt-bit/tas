@@ -81,7 +81,18 @@ pub fn ra_can_reuse_dying_src(op: i64) -> bool {
     op == MIR_OP_VSHL_16B() || op == MIR_OP_VUSHR_16B() ||
     op == MIR_OP_VCMEQ_16B() || op == MIR_OP_VCMGT_16B() || op == MIR_OP_VCMHI_16B() ||
     op == MIR_OP_VCMGE_16B() || op == MIR_OP_VCMGE_2D() || op == MIR_OP_VCMLT0_16B() ||
-    op == MIR_OP_VREV32_16B() || op == MIR_OP_VUXTL_2D() || op == MIR_OP_VUXTL2_2D()
+    op == MIR_OP_VREV32_16B() || op == MIR_OP_VUXTL_2D() || op == MIR_OP_VUXTL2_2D() ||
+    op == MIR_OP_FADD() || op == MIR_OP_FSUB() || op == MIR_OP_FMUL() || op == MIR_OP_FDIV() ||
+    op == MIR_OP_FNEG() || op == MIR_OP_FABS() || op == MIR_OP_FSQRT() ||
+    op == MIR_OP_FMADD() || op == MIR_OP_FMSUB() || op == MIR_OP_FCMP() ||
+    op == MIR_OP_SCVTF() || op == MIR_OP_FCVTZS() || op == MIR_OP_FSELECT() ||
+    op == MIR_OP_FLOAD64() || op == MIR_OP_FLOAD64_IDX() ||
+    op == MIR_OP_FBITCAST_TO_I64() || op == MIR_OP_I64_TO_FBITCAST() ||
+    op == MIR_OP_VFADD_2D() || op == MIR_OP_VFSUB_2D() || op == MIR_OP_VFMUL_2D() ||
+    op == MIR_OP_VFDIV_2D() || op == MIR_OP_VFSQRT_2D() ||
+    op == MIR_OP_VFCMGT_2D() || op == MIR_OP_VFCMGE_2D() ||
+    op == MIR_OP_VDUP_F64() || op == MIR_OP_VEXT_F64() || op == MIR_OP_VFADDP_D() ||
+    op == MIR_OP_VSCVTF_2D()
 }
 
 pub fn ra_pow10(depth: i64) -> i64 {
@@ -214,7 +225,7 @@ pub fn ra_align16(x: i64) -> i64 {
 // Conservative check: returns true if instruction `id` may read SSA value `target`.
 pub fn ra_inst_may_use(m: MirModule, id: i64, target: i64) -> bool {
     let op = m.inst_op[id]
-    if op == MIR_OP_NOP() || op == MIR_OP_CONST_I64() || op == MIR_OP_CONST_ADDR() ||
+    if op == MIR_OP_NOP() || op == MIR_OP_CONST_I64() || op == MIR_OP_CONST_F64() || op == MIR_OP_CONST_ADDR() ||
        op == MIR_OP_PARAM() || op == MIR_OP_ALLOCA() || op == MIR_OP_RT_BSS() ||
        op == MIR_OP_JMP() || op == MIR_OP_TRAP() || op == MIR_OP_YIELD() || op == MIR_OP_PHI() {
         return false
@@ -238,13 +249,20 @@ pub fn ra_inst_may_use(m: MirModule, id: i64, target: i64) -> bool {
        op != MIR_OP_VUXTL_2D() && op != MIR_OP_VUXTL2_2D() &&
        op != MIR_OP_VSHL_16B() && op != MIR_OP_VUSHR_16B() && op != MIR_OP_VCMLT0_16B() &&
        op != MIR_OP_VSHRN4_U64() && op != MIR_OP_VREV32_16B() && op != MIR_OP_VADDV_16B() &&
-       op != MIR_OP_VUMAXV_16B() && op != MIR_OP_VADDP_2D() {
+       op != MIR_OP_VUMAXV_16B() && op != MIR_OP_VADDP_2D() &&
+       op != MIR_OP_FNEG() && op != MIR_OP_FABS() && op != MIR_OP_FSQRT() &&
+       op != MIR_OP_SCVTF() && op != MIR_OP_FCVTZS() && op != MIR_OP_FLOAD64() &&
+       op != MIR_OP_FBITCAST_TO_I64() && op != MIR_OP_I64_TO_FBITCAST() &&
+       op != MIR_OP_VFSQRT_2D() && op != MIR_OP_VDUP_F64() && op != MIR_OP_VINS_F64() &&
+       op != MIR_OP_VEXT_F64() && op != MIR_OP_VFADDP_D() && op != MIR_OP_VSCVTF_2D() {
         if m.inst_b[id] == target { return true }
     }
     if op == MIR_OP_SELECT() || op == MIR_OP_MADD() || op == MIR_OP_MSUB() ||
        op == MIR_OP_STORE64_IDX() || op == MIR_OP_STORE32_IDX() || op == MIR_OP_STORE8_IDX() ||
        op == MIR_OP_CAS_I64() || op == MIR_OP_SHA256H() || op == MIR_OP_SHA256H2() ||
-       op == MIR_OP_SHA256SU1() || op == MIR_OP_VBSL() || op == MIR_OP_VINS_I64() || op == MIR_OP_VINS_U32() {
+       op == MIR_OP_SHA256SU1() || op == MIR_OP_VBSL() || op == MIR_OP_VINS_I64() || op == MIR_OP_VINS_U32() ||
+       op == MIR_OP_FMADD() || op == MIR_OP_FMSUB() || op == MIR_OP_FSTORE64_IDX() ||
+       op == MIR_OP_VFMLA_2D() || op == MIR_OP_VFMLS_2D() || op == MIR_OP_VINS_F64() || op == MIR_OP_FSELECT() {
         if m.inst_c[id] == target { return true }
     }
     false
@@ -350,7 +368,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 alloca_bytes += sz
             }
 
-            if op != MIR_OP_TAILCALL() && (ty == MIR_TY_I64() || ty == MIR_TY_PTR() || ty == MIR_TY_V128()) {
+            if op != MIR_OP_TAILCALL() && (ty == MIR_TY_I64() || ty == MIR_TY_PTR() || mir_ty_is_fpvec(ty)) {
                 iv_start[li] = pos
                 iv_end[li] = pos
                 iv_weight[li] = w
@@ -408,7 +426,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                     ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ai, pos, w)
                     if ai >= 0 && ai < span && iv_hint[ai] == -1 { iv_hint[ai] = 0 } // hint x0 / v0
                 }
-            } else if op != MIR_OP_CONST_I64() && op != MIR_OP_CONST_ADDR() &&
+            } else if op != MIR_OP_CONST_I64() && op != MIR_OP_CONST_F64() && op != MIR_OP_CONST_ADDR() &&
                       op != MIR_OP_PARAM() && op != MIR_OP_ALLOCA() &&
                       op != MIR_OP_RT_BSS() && op != MIR_OP_JMP() && op != MIR_OP_TRAP() &&
                       op != MIR_OP_YIELD() {
@@ -426,7 +444,12 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                    op != MIR_OP_VUXTL_2D() && op != MIR_OP_VUXTL2_2D() &&
                    op != MIR_OP_VSHL_16B() && op != MIR_OP_VUSHR_16B() &&
                    op != MIR_OP_VCMLT0_16B() && op != MIR_OP_VSHRN4_U64() && op != MIR_OP_VREV32_16B() &&
-                   op != MIR_OP_VADDV_16B() && op != MIR_OP_VUMAXV_16B() && op != MIR_OP_VADDP_2D() {
+                   op != MIR_OP_VADDV_16B() && op != MIR_OP_VUMAXV_16B() && op != MIR_OP_VADDP_2D() &&
+                   op != MIR_OP_FNEG() && op != MIR_OP_FABS() && op != MIR_OP_FSQRT() &&
+                   op != MIR_OP_SCVTF() && op != MIR_OP_FCVTZS() && op != MIR_OP_FLOAD64() &&
+                   op != MIR_OP_FBITCAST_TO_I64() && op != MIR_OP_I64_TO_FBITCAST() &&
+                   op != MIR_OP_VFSQRT_2D() && op != MIR_OP_VDUP_F64() && op != MIR_OP_VINS_F64() &&
+                   op != MIR_OP_VEXT_F64() && op != MIR_OP_VFADDP_D() && op != MIR_OP_VSCVTF_2D() {
                     if !ra_can_fold_imm_b(m, op, c, bb) {
                         ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, bb), pos, w)
                     }
@@ -434,7 +457,9 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 if op == MIR_OP_SELECT() || op == MIR_OP_MADD() || op == MIR_OP_MSUB() ||
                    op == MIR_OP_STORE64_IDX() || op == MIR_OP_STORE32_IDX() || op == MIR_OP_STORE8_IDX() ||
                    op == MIR_OP_CAS_I64() || op == MIR_OP_SHA256H() || op == MIR_OP_SHA256H2() ||
-                   op == MIR_OP_SHA256SU1() || op == MIR_OP_VBSL() || op == MIR_OP_VINS_I64() || op == MIR_OP_VINS_U32() {
+                   op == MIR_OP_SHA256SU1() || op == MIR_OP_VBSL() || op == MIR_OP_VINS_I64() || op == MIR_OP_VINS_U32() ||
+                   op == MIR_OP_FMADD() || op == MIR_OP_FMSUB() || op == MIR_OP_FSTORE64_IDX() ||
+                   op == MIR_OP_VFMLA_2D() || op == MIR_OP_VFMLS_2D() || op == MIR_OP_VINS_F64() || op == MIR_OP_FSELECT() {
                     ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, c), pos, w)
                 }
             }
@@ -571,7 +596,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
         }
         let s = iv_start[vl]
         let e = iv_end[vl]
-        let is_vec = (m.inst_ty[v] == MIR_TY_V128())
+        let is_vec = mir_ty_is_fpvec(m.inst_ty[v])
         let reuse_dying = ra_can_reuse_dying_src(m.inst_op[v])
 
         // Expire old active GPR intervals ending before `s` (or at `s` if safe single-dst op)

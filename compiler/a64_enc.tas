@@ -793,6 +793,157 @@ pub fn a64_vaddp_2d(vd: i64, vn: i64) -> i64 {
 }
 
 // =========================================================================
+// 5B. Scalar IEEE-754 Double (f64 / D-reg) & NEON f64x2 (2D) Encodings
+//     (Every opcode verified bit-for-bit against GNU aarch64 `as` + `objdump`)
+// =========================================================================
+
+pub fn a64_fmov_d_d(dd: i64, dn: i64) -> i64 {
+    0x1E604000 | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_movi_d_zero(dd: i64) -> i64 {
+    0x2F00E400 | (dd & 31)
+}
+
+pub fn a64_fadd_d(dd: i64, dn: i64, dm: i64) -> i64 {
+    0x1E602800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fsub_d(dd: i64, dn: i64, dm: i64) -> i64 {
+    0x1E603800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fmul_d(dd: i64, dn: i64, dm: i64) -> i64 {
+    0x1E600800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fdiv_d(dd: i64, dn: i64, dm: i64) -> i64 {
+    0x1E601800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fneg_d(dd: i64, dn: i64) -> i64 {
+    0x1E614000 | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fabs_d(dd: i64, dn: i64) -> i64 {
+    0x1E60C000 | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fsqrt_d(dd: i64, dn: i64) -> i64 {
+    0x1E61C000 | ((dn & 31) << 5) | (dd & 31)
+}
+
+// FMADD Dd, Dn, Dm, Da -> Dd = Da + Dn * Dm
+pub fn a64_fmadd_d(dd: i64, dn: i64, dm: i64, da: i64) -> i64 {
+    0x1F400000 | ((dm & 31) << 16) | ((da & 31) << 10) | ((dn & 31) << 5) | (dd & 31)
+}
+
+// FMSUB Dd, Dn, Dm, Da -> Dd = Da - Dn * Dm
+pub fn a64_fmsub_d(dd: i64, dn: i64, dm: i64, da: i64) -> i64 {
+    0x1F408000 | ((dm & 31) << 16) | ((da & 31) << 10) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fcmp_d(dn: i64, dm: i64) -> i64 {
+    0x1E602000 | ((dm & 31) << 16) | ((dn & 31) << 5)
+}
+
+pub fn a64_fcmp_d_zero(dn: i64) -> i64 {
+    0x1E602008 | ((dn & 31) << 5)
+}
+
+pub fn a64_fcsel_d(dd: i64, dn: i64, dm: i64, cond: i64) -> i64 {
+    0x1E600C00 | ((dm & 31) << 16) | ((cond & 15) << 12) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_scvtf_d_x(dd: i64, rn: i64) -> i64 {
+    0x9E620000 | ((rn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fcvtzs_x_d(rd: i64, dn: i64) -> i64 {
+    0x9E780000 | ((dn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_ldr_d_uoff(dt: i64, rn: i64, byte_off: i64) -> i64 {
+    0xFD400000 | (((byte_off >> 3) & 0xFFF) << 10) | ((rn & 31) << 5) | (dt & 31)
+}
+
+pub fn a64_str_d_uoff(dt: i64, rn: i64, byte_off: i64) -> i64 {
+    0xFD000000 | (((byte_off >> 3) & 0xFFF) << 10) | ((rn & 31) << 5) | (dt & 31)
+}
+
+pub fn a64_ldr_d_idx_lsl3(dt: i64, rn: i64, rm: i64) -> i64 {
+    0xFC607800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (dt & 31)
+}
+
+pub fn a64_str_d_idx_lsl3(dt: i64, rn: i64, rm: i64) -> i64 {
+    0xFC207800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (dt & 31)
+}
+
+// NEON f64x2 (2D)
+pub fn a64_vfadd_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E60D400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vfsub_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4EE0D400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vfmul_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E60DC00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vfdiv_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E60FC00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vfmla_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E60CC00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vfmls_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4EE0CC00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vfsqrt_2d(vd: i64, vn: i64) -> i64 {
+    0x6EE1F800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vfcmgt_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6EE0E400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vfcmge_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E60E400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+// DUP Vd.2D, Vn.D[0]
+pub fn a64_vdup_2d_d0(vd: i64, vn: i64) -> i64 {
+    0x4E080400 | ((vn & 31) << 5) | (vd & 31)
+}
+
+// INS Vd.D[lane], Vn.D[0] (lane = 0 or 1: imm5 = (lane << 4) | 8)
+pub fn a64_vins_d_d0(vd: i64, lane: i64, vn: i64) -> i64 {
+    let imm5 = ((lane & 1) << 4) | 8
+    0x6E000400 | (imm5 << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+// DUP Dd, Vn.D[lane] (lane = 0 or 1: imm5 = (lane << 4) | 8)
+pub fn a64_vext_d_lane(dd: i64, vn: i64, lane: i64) -> i64 {
+    let imm5 = ((lane & 1) << 4) | 8
+    0x5E000400 | (imm5 << 16) | ((vn & 31) << 5) | (dd & 31)
+}
+
+// FADDP Dd, Vn.2D
+pub fn a64_vfaddp_d(dd: i64, vn: i64) -> i64 {
+    0x7E70D800 | ((vn & 31) << 5) | (dd & 31)
+}
+
+// SCVTF Vd.2D, Vn.2D
+pub fn a64_vscvtf_2d(vd: i64, vn: i64) -> i64 {
+    0x4E61D800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+// =========================================================================
 // 6. In-Place Relocation Patchers
 // =========================================================================
 

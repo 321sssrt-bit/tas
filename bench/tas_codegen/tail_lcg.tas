@@ -1,0 +1,11 @@
+// bench/tas_codegen/tail_lcg.tas — 50,000,000 guaranteed constant-stack `become` tail calls
+
+fn step(n: i64, acc: i64) -> i64 {
+    if n == 0 { return acc }
+    become step(n - 1, (acc * 1103515245 + 12345) & 2147483647)
+}
+
+pub fn main() -> i64 {
+    println(step(50_000_000, 42))
+    0
+}

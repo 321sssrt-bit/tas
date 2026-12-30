@@ -1,0 +1,59 @@
+// bench/tas_codegen/spectral_norm.tas — Benchmarks Game spectral-norm (N=2000, 10 iterations, f64)
+
+use std.math
+
+fn eval_a(i: i64, j: i64) -> f64 {
+    let ij = i + j
+    let denom = (ij * (ij + 1)) / 2 + i + 1
+    1.0 / (denom as f64)
+}
+
+fn mult_av(v: Vec[f64], mut out: Vec[f64]) {
+    for i in 0..out.len() {
+        var sum: f64 = 0.0
+        for j in 0..v.len() {
+            sum += eval_a(i, j) * v[j]
+        }
+        out[i] = sum
+    }
+}
+
+fn mult_atv(v: Vec[f64], mut out: Vec[f64]) {
+    for i in 0..out.len() {
+        var sum: f64 = 0.0
+        for j in 0..v.len() {
+            sum += eval_a(j, i) * v[j]
+        }
+        out[i] = sum
+    }
+}
+
+fn mult_atav(v: Vec[f64], mut tmp: Vec[f64], mut out: Vec[f64]) {
+    mult_av(v, mut tmp)
+    mult_atv(tmp, mut out)
+}
+
+pub fn main() -> i64 {
+    let n: i64 = 2000
+    var u = Vec[f64].with_capacity(n)
+    var v = Vec[f64].with_capacity(n)
+    var tmp = Vec[f64].with_capacity(n)
+    for i in 0..n {
+        u.push(1.0)
+        v.push(0.0)
+        tmp.push(0.0)
+    }
+    for iter in 0..10 {
+        mult_atav(u, mut tmp, mut v)
+        mult_atav(v, mut tmp, mut u)
+    }
+    var vbv: f64 = 0.0
+    var vv: f64 = 0.0
+    for i in 0..u.len() {
+        vbv += u[i] * v[i]
+        vv += v[i] * v[i]
+    }
+    let ans = math.sqrt(vbv / vv)
+    println((ans * 1000000000.0) as i64)
+    0
+}

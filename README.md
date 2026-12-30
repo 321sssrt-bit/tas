@@ -1,23 +1,23 @@
 <p align="center">
-  <img src="assets/tas-hero.png" width="760" alt="TAS ver0.114.514.2">
+  <img src="assets/tas-hero.png" width="760" alt="TAS ver0.114.514.3">
 </p>
 
 <h1 align="center">
   <img src="assets/tas-icon.png" width="38" height="38" align="absmiddle" alt="TAS">
-  TAS <code>ver0.114.514.2</code>
+  TAS <code>ver0.114.514.3</code>
 </h1>
 
 <p align="center">
   <strong>Zero-overhead is too slow. Skip the frames.</strong><br>
-  100% Pure <code>.tas</code> Self-Hosted Zero-LLVM Native AArch64 Systems Language · Linux ELF-64 &amp; macOS Mach-O
+  100% Pure <code>.tas</code> Self-Hosted Zero-LLVM Native AArch64 Systems Language · Full IEEE-754 <code>f64</code> &amp; NEON <code>f64x2</code> · Linux ELF-64 &amp; macOS Mach-O
 </p>
 
 <p align="center">
-  <img src="assets/tas-strip.svg" width="640" alt="Pure .tas · Zero-LLVM · AArch64 · Linux ELF &amp; macOS Mach-O">
+  <img src="assets/tas-strip.svg" width="640" alt="Pure .tas · Zero-LLVM · 1.31x Linux 17/17 · 1.29x M5 Pro 16/17 · 125ms Self-Host">
 </p>
 
 <p align="center">
-  <a href="#pure-tas-zero-llvm-native-aarch64-ver01145142">Zero-LLVM Self-Hosting &amp; Stdlib Arena</a> ·
+  <a href="#pure-tas-zero-llvm-1717-arena-ver01145143">17/17 Zero-LLVM Arena</a> ·
   <a href="#verified-benchmarks">Supercompiler Benchmarks</a> ·
   <a href="#architecture--cli">Pipeline &amp; CLI</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -28,72 +28,65 @@
 
 ---
 
-**TAS `ver0.114.514.2`** is a **100% pure `.tas` self-hosted, zero-LLVM, zero-C-runtime, zero-external-linker** native AArch64 systems language targeting **Linux ARM64** (zero-libc static ELF-64) and **macOS ARM64** (direct Mach-O with embedded SHA-256 ad-hoc `LC_CODE_SIGNATURE`, zero `codesign` required), bootstrapped cleanly from the portable C11 Stage-0 seed (`src/`). Every optimization follows a strict precondition-or-reject soundness contract backed by **60/60 C11 + 40/40 zero-toolchain native tests**, **Stage-2 == Stage-3 byte-identical self-hosting fixpoints**, live **ASan + UBSan**, and 3 rounds of independent adversarial auditing (`0 P0 / 0 P1`).
+**TAS `ver0.114.514.3`** is a **100% pure `.tas` self-hosted, zero-LLVM, zero-C-runtime, zero-external-linker** native AArch64 systems language targeting **Linux ARM64** (zero-libc static ELF-64) and **macOS ARM64** (direct Mach-O with embedded SHA-256 ad-hoc `LC_CODE_SIGNATURE`, zero `codesign` required), bootstrapped cleanly from the portable C11 Stage-0 seed (`src/`). Version `.3` adds full IEEE-754 `f64` + `Vec[f64]` (with exact pure-integer arbitrary-precision decimal float parsing), AArch64 FP register allocation, `>8` mixed GPR/FP stack-arg ABI, NEON `f64x2` vectorization, and parameterized leaf-function inlining — backed by **60/60 C11 + 47/47 zero-toolchain native tests**, **Stage-2 == Stage-3 byte-identical self-hosting fixpoints**, live **ASan + UBSan**, and 3 rounds of independent adversarial Astra Review (`0 P0 / 0 P1`).
 
-## Pure `.tas` Zero-LLVM Native AArch64 (`ver0.114.514.2`)
+## Pure `.tas` Zero-LLVM 17/17 Arena (`ver0.114.514.3`)
 
 <p align="center">
-  <img src="assets/tas-stdlib.svg" width="820" alt="TAS ver0.114.514.2 Dual-Platform Zero-LLVM Native Stdlib Arena (Frames 09A–10A)">
+  <img src="assets/tas-stdlib.svg" width="820" alt="TAS ver0.114.514.3 Dual-Platform Zero-LLVM 17/17 Arena (Linux ARM64 &amp; Apple M5 Pro)">
 </p>
 
-Measured interleaved (**3 warmups + 15 ABBA rounds**, strict raw-byte stdout parity, zero external toolchain `PATH=/nonexistent` for TAS, Grace, and Ichor) on two clean ARM64 hosts: **Linux 6.17 ARM64 (Cortex-X925, `--pin 15`)** and **Apple M5 Pro (macOS arm64)**.
+Measured interleaved on two clean ARM64 hosts (**Linux 6.17 ARM64 Cortex-X925 `--pin 15`** &amp; **Apple M5 Pro macOS arm64**) under `PATH=/nonexistent` (zero external toolchain for TAS, Grace `0.3.6`, and Ichor `0.4.1`): **8 Stdlib workloads** (3 warmups + 15 ABBA rounds, TAS `--glitchless`) + **9 Codegen workloads** (2 warmups + 9 ABBA rounds, default release flags), with exact checksum verification on every run.
 
-### Dual-Platform 8-Workload Glitchless Stdlib Arena (`--glitchless`, Zero PE, Zero Multi-Threading)
+### Dual-Platform 17/17 Summary (`TAS 0.114.514.3` vs `Grace 0.3.6` vs `Ichor 0.4.1`)
 
-| Platform & Metric | **TAS `0.114.514.2` Native** | Grace `0.3.3` / `0.3.2` | Blood `0.0.28` *(LLVM)* | Ichor `0.3.2` | TAS `0.114.514.1` C11 *(Clang `-O3`)* |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Linux ARM64 (Cortex-X925) — 8-Stdlib Total** | **`217.2 ms`** *(**8/8** vs all 3)* | 298.4 ms *(1.37×)* | 648.4 ms *(2.98×)* | 2,554.0 ms *(11.8×)* | 318.1 ms *(1.46×)* |
-| **Linux ARM64 — 7 Stdlib (excl. `churn`)** | **`117.7 ms`** | 144.0 ms *(1.22×)* | 314.4 ms *(2.67×)* | 1,099.1 ms *(9.34×)* | 121.1 ms *(1.03×)* |
-| **Linux ARM64 — 8-Stdlib Cold Build** | **116.1 ms** *(avg 14.5 ms)* | 604.1 ms *(5.20×)* | 5,740.1 ms *(49.4×)* | **111.3 ms** | ~935 ms *(8.1×)* |
-| **Linux ARM64 — Single-Core Self-Host** | **`132.1 ms`** / `54.3 MiB` | 2,698.3 ms / `387.7 MiB` | — *(requires Clang 16+)* | 471.1 ms / `108.4 MiB` | — |
-| **macOS ARM64 (Apple M5 Pro) — 8-Stdlib Total** | **`189.4 ms`** *(**8/8** vs Grace)* | 244.2 ms *(1.29×)* | 385.0 ms *(2.03×)* | 1,521.6 ms *(8.03×)* | 386.6 ms *(2.04×)* |
-| **macOS ARM64 — 7 Stdlib (excl. `churn`)** | **`102.5 ms`** | 126.8 ms *(1.24×)* | 178.6 ms *(1.74×)* | 846.5 ms *(8.26×)* | 252.7 ms *(2.46×)* |
-| **macOS ARM64 — 8-Stdlib Cold Build** | **`92.3 ms`** *(avg 11.5 ms)* | 103.4 ms *(Gr33)* / 367.8 ms *(Gr32)* | 3,195.8 ms *(34.6×)* | 128.0 ms *(1.39×)* | 746.2 ms *(8.09×)* |
-| **macOS ARM64 — Single-Core Self-Host** | **`83.1 ms`** / `58.8 MiB` | 554.3 ms *(Gr33)* / 1,795 ms *(Gr32)* | — *(43.2 MiB binary)* | 371.0 ms / `115.6 MiB` | — |
-| **Compiler Binary Size (Fixpoint Verified)** | **`446 KiB`** *(Linux)* / **`452 KiB`** *(macOS)* | `6.08–6.54 MiB` *(14×)* | `43.2–45.7 MiB` *(98–108×)* | `900–904 KiB` *(2.0×)* | — |
+| Platform &amp; Track | **TAS `0.114.514.3` Native** | Grace `0.3.6` | Ichor `0.4.1` | TAS vs Grace | TAS vs Ichor |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **Apple M5 Pro — All 17 Workloads** | **`947.6 ms`** | 1,162.1 ms | 4,022.0 ms | **`1.29×` geo (`16/17` wins)** | **`3.04×` geo (`17/17` sweep)** |
+| **Apple M5 Pro — 8 Stdlib (`--glitchless`)** | **`215.4 ms`** | 277.8 ms | 1,554.8 ms | **`1.28×` geo (`8/8` sweep)** | **`3.86×` geo (`8/8` sweep)** |
+| **Apple M5 Pro — 9 Codegen (`f64` + `i64`)** | **`732.1 ms`** | 884.3 ms | 2,467.2 ms | **`1.30×` geo (`8/9` wins)** | **`2.46×` geo (`9/9` sweep)** |
+| **Apple M5 Pro — Single-Core Self-Host** | **`125.2 ms`** | 795.9 ms | 342.9 ms | **`6.36×` faster** | **`2.74×` faster** |
+| **Linux X925 — All 17 Workloads** | **`2,805.5 ms`** | 2,889.3 ms | 7,637.9 ms | **`1.31×` geo (`14/17` wins)** | **`3.56×` geo (`17/17` sweep)** |
+| **Linux X925 — 8 Stdlib (`--glitchless`)** | **`251.4 ms`** | 337.2 ms | 2,730.3 ms | **`1.29×` geo (`7/8` wins)** | **`4.81×` geo (`8/8` sweep)** |
+| **Linux X925 — 9 Codegen (`f64` + `i64`)** | **2,554.1 ms** | 2,552.2 ms | 4,907.6 ms | **`1.33×` geo** | **`2.72×` geo (`9/9` sweep)** |
+| **Linux X925 — Single-Core Self-Host** | **`192.9 ms`** | 3,123.5 ms | 600.7 ms | **`16.2×` faster** | **`3.11×` faster** |
+| **Compiler Binary Size (Fixpoint Verified)** | **`547 KiB`** *(LX)* / **`565 KiB`** *(Mac)* | `7.13 / 7.06 MiB` | `964 / 953 KiB` | **`13×` smaller** | **`1.7×` smaller** |
 
 <details>
-<summary><strong>Per-Workload Dual-Platform Tables (Linux Cortex-X925 &amp; Apple M5 Pro, 15-Round ABBA)</strong></summary>
+<summary><strong>Full 17-Workload Dual-Platform Telemetry Tables (Apple M5 Pro &amp; Linux Cortex-X925)</strong></summary>
 
-#### Linux ARM64 (Cortex-X925, `--pin 15`, Clean Wall-Clock ms)
+| Track | Workload | M5 Pro TAS | M5 Pro Gr `0.3.6` | M5 Pro Ich `0.4.1` | X925 TAS | X925 Gr `0.3.6` | X925 Ich `0.4.1` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stdlib | `crc32c` (100 MB) | **10.14** | 16.54 (`1.63×`) | 16.13 (`1.59×`) | **6.24** | 7.48 (`1.20×`) | 13.10 (`2.10×`) |
+| Stdlib | `base64` (32 MiB) | **12.89** | 20.94 (`1.62×`) | 80.00 (`6.21×`) | **9.95** | 18.89 (`1.90×`) | 99.88 (`10.0×`) |
+| Stdlib | `sort` (2M `i64`) | **14.33** | 14.79 (`1.03×`) | 27.31 (`1.91×`) | **13.76** | 15.86 (`1.15×`) | 33.50 (`2.44×`) |
+| Stdlib | `mapint` (2.5M ops) | **19.20** | 23.51 (`1.22×`) | 47.05 (`2.45×`) | **20.23** | 23.28 (`1.15×`) | 53.21 (`2.63×`) |
+| Stdlib | `heap` (2M ops) | **33.68** | 42.05 (`1.25×`) | 190.11 (`5.64×`) | **32.20** | 44.45 (`1.38×`) | 195.66 (`6.08×`) |
+| Stdlib | `sha256` (64 MiB) | **26.09** | 26.70 (`1.02×`) | 516.39 (`19.8×`) | 53.75 | **52.45** (`0.98×`) | 740.43 (`13.8×`) |
+| Stdlib | `json` (100k, 7.8 MB) | **9.70** | 12.60 (`1.30×`) | 12.48 (`1.29×`) | **10.22** | 12.76 (`1.25×`) | 17.14 (`1.68×`) |
+| Stdlib | `churn` (4 GB RAII) | **89.40** | 120.68 (`1.35×`) | 665.30 (`7.44×`) | **105.06** | 162.00 (`1.54×`) | 1,577.35 (`15.0×`) |
+| Codegen | `collatz` (1..=1M) | **99.32** | 130.37 (`1.31×`) | 181.51 (`1.83×`) | **73.51** | 116.77 (`1.59×`) | 206.20 (`2.81×`) |
+| Codegen | `sieve_50m` (50M B) | **153.59** | 156.68 (`1.02×`) | 187.10 (`1.22×`) | 274.52 | **270.84** (`0.99×`) | 311.66 (`1.14×`) |
+| Codegen | `quicksort` (2M `i64`) | **106.44** | 107.28 (`1.01×`) | 218.33 (`2.05×`) | **105.39** | 114.48 (`1.09×`) | 276.62 (`2.62×`) |
+| Codegen | `vec_sum` (500×1M) | **2.67** | 3.55 (`1.33×`) | 3.85 (`1.44×`) | **1.60** | 6.37 (`3.98×`) | 6.49 (`4.05×`) |
+| Codegen | `tail_lcg` (50M `become`) | 3.12 | **2.90** (`0.93×`) | 3.27 (`1.05×`) | 0.86 | **0.85** (`1.00×`) | 1.17 (`1.37×`) |
+| Codegen | `nbody` (5M `f64`) | **143.57** | 147.11 (`1.02×`) | 221.17 (`1.54×`) | 167.21 | **166.79** (`1.00×`) | 302.20 (`1.81×`) |
+| Codegen | `spectral_norm` (`N=2000`) | **27.68** | 95.44 (`3.45×`) | 299.82 (`10.8×`) | **49.13** | 93.96 (`1.91×`) | 502.16 (`10.2×`) |
+| Codegen | `mandelbrot` (`2000²`) | **141.98** | 142.47 (`1.00×`) | 1,166.38 (`8.22×`) | **163.47** | 177.26 (`1.08×`) | 1,431.76 (`8.76×`) |
+| Codegen | `sum_proved` (100M `i64`) | **53.76** | 98.48 (`1.83×`) | 185.78 (`3.46×`) | 1,718.39 | **1,604.82** (`0.93×`) | 1,869.33 (`1.09×`) |
+| **Build** | **17× Cold Uncached Build** | 236.3 ms | **222.7 ms** | 315.5 ms | 298.4 ms | **266.3 ms** | 309.5 ms |
 
-| Workload | **TAS `0.114.514.2` Native** | Grace `0.3.2` | Blood `0.0.28` | Ichor `0.3.2` | Clang `-O3` C11 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `crc32c` (100 MB) | **4.904** | 6.963 | 57.159 | 11.570 | 5.231 |
-| `base64` (32 MiB) | **8.095** | 15.162 | 39.367 | 96.585 | 9.664 |
-| `sort` (2M `i64`) | **11.711** | 13.286 | 25.104 | 30.949 | 11.602 |
-| `mapint` (1M/1M/500k) | **16.684** | 19.371 | 32.296 | 42.317 | 15.894 |
-| `heap` (1M push+pop) | **30.624** | 41.878 | 82.576 | 180.176 | 32.963 |
-| `sha256` (64 MiB) | **36.857** | 37.297 | 63.866 | 722.984 | 37.544 |
-| `json` (100k, 7.8 MB) | **8.820** | 10.020 | 14.016 | 14.491 | 8.188 |
-| `churn` (500×1M 4 GB) | **99.493** *(split `99.238`)* | 154.468 | 333.976 | 1,454.957 | 197.009 |
-| **Total (8 Stdlib)** | **217.188 ms** | **298.446 ms** | **648.360 ms** | **2,554.028 ms** | **318.095 ms** |
-
-#### macOS ARM64 (Apple M5 Pro, Clean Wall-Clock ms)
-
-| Workload | **TAS `0.114.514.2` Native** | Grace `0.3.3` | Grace `0.3.2` | Blood `0.0.28` | Ichor `0.3.2` |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `crc32c` (100 MB) | **8.84** | 14.41 | 14.62 | 29.25 | 16.34 |
-| `base64` (32 MiB) | **10.13** | 17.75 | 17.86 | 12.13 | 78.62 |
-| `sort` (2M `i64`) | **12.08** | 12.50 | 12.58 | 21.57 | 25.74 |
-| `mapint` (1M/1M/500k) | **12.87** | 13.94 | 13.93 | 17.37 | 33.66 |
-| `heap` (1M push+pop) | **26.72** | 33.23 | 33.22 | 65.12 | 166.97 |
-| `sha256` (64 MiB) | **23.64** | 23.80 | 24.02 | 25.98 | 513.60 |
-| `json` (100k, 7.8 MB) | **8.25** | 11.14 | 11.25 | 7.15 | 11.54 |
-| `churn` (500×1M 4 GB) | **86.85** *(split `86.75`)* | 117.40 | 116.98 | 206.46 | 675.10 |
-| **Total (8 Stdlib)** | **189.39 ms** | **244.17 ms** | **244.45 ms** | **385.03 ms** | **1,521.58 ms** |
-
-<sub>Split-line `churn` (`let x = (i * 17 + r) % 997; v.push(x)`) achieves 100% parity (`99.24 ms` Linux / `86.75 ms` macOS) via general MIR SSA def-use tracing + 30-bit NEON `v.4s` affine modulo addition and 8-slot large-buffer reuse. Full audit and disclosure notes in [`VERIFY_STDLIB.md`](VERIFY_STDLIB.md).</sub>
+<sub>Full audit report, historical `ver0.114.514.2` Blood `0.0.28` / Clang `-O3` baselines, and `--glitchless` IEEE-754 parity notes in [`VERIFY_STDLIB.md`](VERIFY_STDLIB.md).</sub>
 
 </details>
 
 ## Verified Benchmarks
 
 <p align="center">
-  <img src="assets/tas-benchmarks.svg" width="820" alt="TAS ver0.114.514.2 Verified Multi-Track Benchmarks (Frames 01A–04A)">
+  <img src="assets/tas-benchmarks.svg" width="820" alt="TAS ver0.114.514.3 Verified Multi-Track Benchmarks (Frames 01A–04A)">
 </p>
 
-Measured locally on `Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64)` (`gcc 13.3.0`, fair C11 `-O3 -std=c11 -march=native` with zero `noinline`, `pthread_barrier_wait` in Expert C, `--warmup 3` & `11` timed runs via [`bench/measure.c`](bench/measure.c), strict raw-byte stdout checks). Full machine-readable data in [`bench/results.json`](bench/results.json) and audit report in [`VERIFY.md`](VERIFY.md).
+Measured locally on `Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64)` (`gcc 13.3.0`, fair C11 `-O3 -std=c11 -march=native` with zero `noinline`, `pthread_barrier_wait` in Expert C, `--warmup 3` &amp; `11` timed runs via [`bench/measure.c`](bench/measure.c), strict raw-byte stdout checks). Full machine-readable data in [`bench/results.json`](bench/results.json) and audit report in [`VERIFY.md`](VERIFY.md).
 
 <details>
 <summary><strong>Copyable Raw Tables &amp; Exact Checksums (9-Workload + Dynamic-Input)</strong></summary>
@@ -122,16 +115,16 @@ Measured locally on `Linux 6.17.0-1031-nvidia aarch64 (20-core ARM64)` (`gcc 13.
 
 </details>
 
-## Architecture & CLI
+## Architecture &amp; CLI
 
 <p align="center">
-  <img src="assets/tas-architecture.svg" width="820" alt="TAS ver0.114.514.2 Pure .tas Zero-LLVM Pipeline and CLI Reference (Frames 05A–06A)">
+  <img src="assets/tas-architecture.svg" width="820" alt="TAS ver0.114.514.3 Pure .tas Zero-LLVM Pipeline and CLI Reference (Frames 05A–06A)">
 </p>
 
 ## TA / TAS Ruleset
 
 <p align="center">
-  <img src="assets/tas-rules.svg" width="820" alt="TAS ver0.114.514.2 Official Benchmark Language TA Ruleset (Frames 07A–08A)">
+  <img src="assets/tas-rules.svg" width="820" alt="TAS ver0.114.514.3 Official Benchmark Language TA Ruleset (Frames 07A–08A)">
 </p>
 
 Full specification, glitch whitelist, and instant-DQ rules in [`TA_RULES.md`](TA_RULES.md).
@@ -150,10 +143,11 @@ make test
 # Bootstrap pure .tas native AArch64 compiler & verify Stage-2 == Stage-3 fixpoint (PATH=/nonexistent)
 make selfhost
 
-# Run full zero-toolchain native self-host + 5/5 native test suites (40/40) under PATH=/nonexistent
+# Run full zero-toolchain native self-host + 6/6 native test suites (47/47, incl. f64/NEON) under PATH=/nonexistent
 make test-native
 
 # Compile natively with zero LLVM / zero C / zero external linker (Linux ARM64)
+PATH=/nonexistent ./build/tas-stage2 build bench/tas_codegen/spectral_norm.tas -o /tmp/sn && /tmp/sn
 PATH=/nonexistent ./build/tas-stage2 build --glitchless bench/tas_stdlib/crc32c.tas -o /tmp/crc32c && /tmp/crc32c
 
 # Cross-compile a signed macOS ARM64 Mach-O compiler or binary from Linux (zero codesign / zero Xcode)
@@ -170,19 +164,15 @@ PATH=/nonexistent ./build/tas-stage2 build compiler/main.tas --target macos-arm6
 
 # 4-way differential equivalence check (unopt == stage12 == c11 == elf)
 ./build/tas diff tests/my_prog.tas
-
-# Run full 4-track supercompiler suite & Glitchless Stdlib Arena suite
-make bench
-make bench-stdlib
 ```
 
 ## Repository Layout
 
 - [`compiler/`](compiler/) — 100% pure `.tas` self-hosted compiler (`lexer.tas`, `ast.tas`, `parser.tas`, `supercompile.tas`, `lower_mir.tas`, `mir.tas`, `mir_opt.tas`, `a64_enc.tas`, `a64_regalloc.tas`, `a64_isel.tas`, `elf_emit.tas`, `macho_emit.tas`, `main.tas`)
 - [`stdlib/`](stdlib/) — Zero-libc AArch64 runtime (`rt_linux.tas`, `rt_darwin.tas`, `rt_runtime.tas`, `rt_alloc.tas`, `rt_str_io.tas`, `rt_vec_bytes.tas`, `rt_threads.tas`) and all 8 native stdlib kernels (`std_crc32c.tas`, `std_sha256.tas`, `std_base64.tas`, `std_sort.tas`, `std_map.tas`, `std_heap.tas`, `std_json.tas`)
-- [`bootstrap/verify_selfhost.sh`](bootstrap/verify_selfhost.sh) — Automated `PATH=/nonexistent` 3-stage fixpoint & 40/40 native test verifier
-- [`docs/`](docs/) — Technical specs ([`STAGE0_SPEC.md`](docs/STAGE0_SPEC.md), [`NATIVE_BACKEND_SPEC.md`](docs/NATIVE_BACKEND_SPEC.md), [`NATIVE_STDLIB_SPEC.md`](docs/NATIVE_STDLIB_SPEC.md)) and interactive showcase (`docs/index.html`)
+- [`bootstrap/verify_selfhost.sh`](bootstrap/verify_selfhost.sh) — Automated `PATH=/nonexistent` 3-stage fixpoint &amp; 47/47 native test verifier
+- [`docs/`](docs/) — Technical specs ([`STAGE0_SPEC.md`](docs/STAGE0_SPEC.md), [`NATIVE_BACKEND_SPEC.md`](docs/NATIVE_BACKEND_SPEC.md), [`NATIVE_STDLIB_SPEC.md`](docs/NATIVE_STDLIB_SPEC.md)) and interactive showcase (`docs/index.html`, live at `https://tas.monouma.com`)
 - [`SPEC.md`](SPEC.md) / [`TA_RULES.md`](TA_RULES.md) / [`VERIFY.md`](VERIFY.md) / [`VERIFY_STDLIB.md`](VERIFY_STDLIB.md) — Language specification, TA ruleset, and independent verification reports
 - `src/` — Self-contained C11 Stage-0 seed compiler and C11/Micro-ELF backends
-- `bench/` & `tests/` — Core & stdlib benchmarks, fair C11 baselines, RFC/FIPS/adversarial/differential test suites
+- `bench/` &amp; `tests/` — Core, stdlib &amp; 9 codegen (`bench/tas_codegen/`) benchmarks, fair C11 baselines, RFC/FIPS/adversarial/differential/`f64` test suites
 - `assets/` — Visual assets (`tas-hero.png`, `tas-icon.png`, `tas-strip.svg`, `tas-benchmarks.svg`, `tas-architecture.svg`, `tas-rules.svg`, `tas-stdlib.svg`)

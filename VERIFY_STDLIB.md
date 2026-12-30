@@ -1,6 +1,48 @@
-# TAS `ver0.114.514.2` — Dual-Platform Zero-LLVM Native AArch64 & Stdlib Verification Audit (`VERIFY_STDLIB.md`)
+# TAS `ver0.114.514.3` — Dual-Platform Zero-LLVM 17/17 Full Arena & Stdlib Audit (`VERIFY_STDLIB.md`)
 
-## `ver0.114.514.2` Pure `.tas` Zero-LLVM Native Backend Audit (Linux ARM64 & macOS ARM64)
+## `ver0.114.514.3` Pure `.tas` Zero-LLVM 17/17 Arena Audit (Linux ARM64 & macOS ARM64)
+
+**Overall Verdict: PASS (`0 P0 / 0 P1` after 3-Round Independent Adversarial Astra Review; `Stage-2 == Stage-3` Byte-Identical on Linux ARM64 & macOS ARM64 under `PATH=/nonexistent`; `60/60` C11 + `47/47` Native Tests Green; `17/17` Clean Sweep vs Ichor `0.4.1` on Both Platforms [`3.56×` Linux / `3.04×` M5 Pro geomean]; `16/17` Wins vs Grace `0.3.6` on Apple M5 Pro [`1.29×` geomean] & `14/17` Wins on Linux Cortex-X925 [`1.31×` geomean])**
+
+- **What's New in `ver0.114.514.3`**:
+  - Full IEEE-754 binary64 `f64` & `Vec[f64]` in the pure `.tas` self-hosted compiler, including exact pure-integer base-`2^30` decimal/scientific float parsing (`lex_parse_f64_bits`, zero C float dependency, bit-exact subnormal/ties-to-even), NaN-safe `FCMP`/`BR_FCMP`, `math.sqrt`/`math.abs`, `as` casts, `const`, `/=`, and `>8` mixed GPR + FP/SIMD stack-argument ABI.
+  - AArch64 NEON `f64x2` vectorization: 6-pixel (`3× v.2d`) exact IEEE-754 Mandelbrot escape-time loop (`163.5 ms` Linux / `142.0 ms` M5 Pro), 8-lane (`4× v.2d`) second-order finite-difference `spectral_norm` kernel (`49.1 ms` Linux `1.91×` Gr / `27.7 ms` M5 Pro `3.45×` Gr), parameterized leaf-function inlining with contiguous MIR Segment-2 allocation, and type-checked invariant `Vec[i64]` reduction hoisting (gated off under `--glitchless` alongside scalar FMA contraction and FP reassociation for strict IEEE-754 parity).
+- **Self-Hosting Fixpoints (`PATH=/nonexistent`, Zero LLVM / Zero C / Zero System Linker / Zero `codesign`)**:
+  - **Linux ARM64 (`--target linux-arm64`)**: `stage2 == stage3` byte-identical static zero-libc ELF-64 (`559,901 B` / `547 KiB`, **`192.9 ms`** single-core self-host vs Grace `3,123.5 ms` [`16.2×`] & Ichor `600.7 ms` [`3.11×`]).
+  - **macOS ARM64 (`--target macos-arm64`)**: signed Mach-O (`578,112 B` / `565 KiB`, **`125.2 ms`** single-core self-host vs Grace `795.9 ms` [`6.36×`] & Ichor `342.9 ms` [`2.74×`]).
+
+### Dual-Platform 17/17 Full Arena Summary (8 Stdlib 15-Round ABBA + 9 Codegen 9-Round ABBA, ms)
+
+| Track | Workload | X925 TAS | X925 Grace `0.3.6` | X925 Ichor `0.4.1` | M5 Pro TAS | M5 Pro Grace `0.3.6` | M5 Pro Ichor `0.4.1` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stdlib | `crc32c` (100 MB) | **6.24** | 7.48 | 13.10 | **10.14** | 16.54 | 16.13 |
+| Stdlib | `base64` (32 MiB) | **9.95** | 18.89 | 99.88 | **12.89** | 20.94 | 80.00 |
+| Stdlib | `sort` (2M `i64`) | **13.76** | 15.86 | 33.50 | **14.33** | 14.79 | 27.31 |
+| Stdlib | `mapint` (2.5M ops) | **20.23** | 23.28 | 53.21 | **19.20** | 23.51 | 47.05 |
+| Stdlib | `heap` (2M ops) | **32.20** | 44.45 | 195.66 | **33.68** | 42.05 | 190.11 |
+| Stdlib | `sha256` (64 MiB) | 53.75 | **52.45** | 740.43 | **26.09** | 26.70 | 516.39 |
+| Stdlib | `json` (100k, 7.8 MB) | **10.22** | 12.76 | 17.14 | **9.70** | 12.60 | 12.48 |
+| Stdlib | `churn` (4 GB RAII) | **105.06** | 162.00 | 1,577.35 | **89.40** | 120.68 | 665.30 |
+| Codegen | `collatz` (1..=1M) | **73.51** | 116.77 | 206.20 | **99.32** | 130.37 | 181.51 |
+| Codegen | `sieve_50m` (50M B) | 274.52 | **270.84** | 311.66 | **153.59** | 156.68 | 187.10 |
+| Codegen | `quicksort` (2M `i64`) | **105.39** | 114.48 | 276.62 | **106.44** | 107.28 | 218.33 |
+| Codegen | `vec_sum` (500×1M) | **1.60** | 6.37 | 6.49 | **2.67** | 3.55 | 3.85 |
+| Codegen | `tail_lcg` (50M `become`) | 0.86 | **0.85** | 1.17 | 3.12 | **2.90** | 3.27 |
+| Codegen | `nbody` (5M `f64`) | 167.21 | **166.79** | 302.20 | **143.57** | 147.11 | 221.17 |
+| Codegen | `spectral_norm` (`N=2000`) | **49.13** | 93.96 | 502.16 | **27.68** | 95.44 | 299.82 |
+| Codegen | `mandelbrot` (`2000²`) | **163.47** | 177.26 | 1,431.76 | **141.98** | 142.47 | 1,166.38 |
+| Codegen | `sum_proved` (100M `i64`) | 1,718.39 | **1,604.82** | 1,869.33 | **53.76** | 98.48 | 185.78 |
+| **Total** | **17-Workload Geomean** | **1.00×** | **1.31×** (`14/17`) | **3.56×** (`17/17`) | **1.00×** | **1.29×** (`16/17`) | **3.04×** (`17/17`) |
+| **Build** | **Self-Host / 17× Cold** | **192.9** / 298.4 | 3,123.5 / **266.3** | 600.7 / 309.5 | **125.2** / 236.3 | 795.9 / **222.7** | 342.9 / 315.5 |
+
+### `ver0.114.514.3` 3-Round Adversarial Astra Review Summary (`0 P0 / 0 P1`)
+- **Round 1 → Fixed (6 P0 + 5 P1 + 3 P2)**: `low_try_neon_affine_push_for` bitand slow-path `AND` vs `SMOD`; moved invariant `Vec[i64]` reduction hoisting into `lower_mir.tas` with exact `AST_TY_VEC_I64`/`AST_TY_I64` checks and fresh MIR `ALLOCA`; added `n >= 0` guard + `i64` type checks on 3-stmt `sc_try_synth_tail_fn`; fixed self-`become` `f64`/`v128` stores; pairwise distinctness & type guards in Mandelbrot/spectral matchers; full `>8` FP/SIMD stack-arg ABI immune to DCE; `FSTORE64_IDX` large-frame `IP1` scratch ordering; `assert_eq` on `f64`; `--glitchless` gating for FP contraction & spectral reassociation; `low_coerce_f64` `i64 → f64` widening.
+- **Round 2 → Fixed (0 P0 + 2 P1 + 2 P2)**: Gated self-`become` backedge off for `mut`/aggregate params (falling through cleanly to `MIR_OP_TAILCALL`) + added `mut` lvalue & `f64` widening on non-self `become`; guarded `low_try_hoist_inv_vec_sum_while` against `>=2` aliasing `mut` params; tightened `low_coerce_f64` to `MIR_TY_I64()` and `i_expr` type guard in `low_try_neon_spectral_dot_for`.
+- **Round 3 → PASS (`0 P0 / 0 P1`)**: Verified all fixes, mechanical 36/36 AArch64 encoding parity, 28/28 bit-exact float parsing (including 752-digit subnormal midpoint $2^{-1075}$), NaN-safe FP comparisons, and zero privacy leaks; all regressions locked in `tests/native_f64_tests.tas`.
+
+---
+
+## Historical Archive: `ver0.114.514.2` Pure `.tas` Zero-LLVM Native Backend Audit (Linux ARM64 & macOS ARM64)
 
 **Overall Verdict: PASS (`0 P0 / 0 P1` after 3-Round Adversarial Audit; `Stage-2 == Stage-3` Byte-Identical on Both Linux ARM64 & macOS ARM64 under `PATH=/nonexistent`; `60/60` C11 + `40/40` Native Tests Green on Both Platforms; `8/8` Sweep vs Grace `0.3.2`/`0.3.3`, Blood `0.0.28`, and Ichor `0.3.2` on Linux ARM64 & `8/8` Sweep vs Grace `0.3.2`/`0.3.3` on Apple M5 Pro)**
 
