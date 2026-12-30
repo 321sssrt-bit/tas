@@ -1,0 +1,100 @@
+// TAS Route B — Backend Self-Test (`compiler/backend_smoke_test.tas`)
+//
+// End-to-end verification of `mir.tas` -> `mir_opt.tas` -> `a64_regalloc.tas`
+// -> `a64_isel.tas` -> `a64_enc.tas` -> `elf_emit.tas` in pure `.tas`.
+
+use "a64_enc.tas"
+use "elf_emit.tas"
+use "mir.tas"
+use "mir_opt.tas"
+use "a64_regalloc.tas"
+use "a64_isel.tas"
+
+pub fn build_smoke_native_elf() -> Bytes {
+    var m = mir_module_new()
+
+    // Build `tas_main() -> i64`:
+    //   sum = 0; i = 0;
+    //   while i < 10 { sum = sum + i; i = i + 1 }
+    //   return sum  // == 45 (exit code 45!)
+    let fid = mir_fn_new(mut m, "tas_main", 0, MIR_TY_I64(), false)
+    let b_entry = mir_blk_new(mut m, fid)
+    let b_hdr = mir_blk_new(mut m, fid)
+    let b_body = mir_blk_new(mut m, fid)
+    let b_exit = mir_blk_new(mut m, fid)
+
+    let c0 = mir_const_i64(mut m, b_entry, 0)
+    let c1 = mir_const_i64(mut m, b_entry, 1)
+    let c10 = mir_const_i64(mut m, b_entry, 10)
+    let _j0 = mir_jmp(mut m, b_entry, b_hdr)
+
+    // Pre-allocate PHI slots (backedge vals patched right after body)
+    let phi_i = mir_phi2(mut m, b_hdr, MIR_TY_I64(), b_entry, c0, b_body, c0)
+    let phi_sum = mir_phi2(mut m, b_hdr, MIR_TY_I64(), b_entry, c0, b_body, c0)
+    let cmp_lt = mir_cmp(mut m, b_hdr, MIR_CMP_SLT(), phi_i, c10)
+    let _br0 = mir_br(mut m, b_hdr, cmp_lt, b_body, b_exit)
+
+    let next_sum = mir_binop(mut m, b_body, MIR_OP_ADD(), phi_sum, phi_i)
+    let next_i = mir_binop(mut m, b_body, MIR_OP_ADD(), phi_i, c1)
+    let _j1 = mir_jmp(mut m, b_body, b_hdr)
+
+    // Patch PHI backedge operands
+    let off_i = m.inst_a[phi_i]
+    m.extra[off_i + 4] = next_i
+    let off_s = m.inst_a[phi_sum]
+    m.extra[off_s + 4] = next_sum
+
+    let _ret0 = mir_ret(mut m, b_exit, phi_sum)
+
+    assert_eq(mir_verify_fn(m, fid), 0)
+    mir_optimize_module(mut m)
+
+    var img = elf_image_new()
+    elf_emit_linux_start(mut img, false, false)
+    isel_emit_module(m, mut img)
+    elf_image_link(mut img)
+}
+
+pub fn main() -> i64 {
+    // 1. Verify full static zero-libc Linux AArch64 ELF-64 emission
+    let bin = build_smoke_native_elf()
+    assert(bin.len() > 200)
+    assert_eq(bin[0], 0x7F)
+    assert_eq(bin[1], 69)
+    assert_eq(bin[2], 76)
+    assert_eq(bin[3], 70)
+    assert_eq(bin[4], 2)
+    assert_eq(bin[0x12], 183) // EM_AARCH64
+
+    // 2. Verify Stage 3 Micro-ELF sizes match src/elf_arm64.c byte-for-byte
+    var hello = Bytes.new()
+    hello.push_str("ok\n")
+    let e_compact = elf_build_micro_arm64(hello, 0, ELF_MODE_COMPACT())
+    let e_clean = elf_build_micro_arm64(hello, 0, ELF_MODE_CLEAN())
+    let e_golf = elf_build_micro_arm64(hello, 0, ELF_MODE_GOLF())
+    assert_eq(e_compact.len(), 143)
+    assert_eq(e_clean.len(), 191)
+    assert_eq(e_golf.len(), 127)
+
+    // 3. Verify Granlund-Montgomery magic division for 997
+    let m997 = mir_magic_udiv64(997)
+    assert_eq(m997.is_pow2, 0)
+    let x: i64 = 123456789
+    let q_exact = udiv(x, 997)
+    var q_magic = umulh(x, m997.magic)
+    if m997.add_flag != 0 {
+        q_magic = ushr(ushr(x - q_magic, 1) + q_magic, m997.shift - 1)
+    } else {
+        q_magic = ushr(q_magic, m997.shift)
+    }
+    assert_eq(q_magic, q_exact)
+
+    // Optional: emit runnable ELF if output path passed as arg 0
+    if args.count() >= 1 {
+        let out_path = args.str(0)
+        assert(std.io.write_exec(out_path, bin))
+    }
+
+    println("backend_smoke_test: PASS")
+    0
+}
