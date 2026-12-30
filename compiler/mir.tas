@@ -91,6 +91,8 @@ pub fn MIR_OP_LDAR_I64() -> i64   { 53 }
 pub fn MIR_OP_STLR_I64() -> i64   { 54 }
 pub fn MIR_OP_CAS_I64() -> i64    { 55 }
 pub fn MIR_OP_YIELD() -> i64      { 56 }
+pub fn MIR_OP_LOAD32_IDX() -> i64 { 57 } // [base + idx*4] (zero-extended u32)
+pub fn MIR_OP_STORE32_IDX() -> i64 { 58 } // [base + idx*4] = val (u32)
 
 // Control Flow & Calls & Syscalls (60..79)
 pub fn MIR_OP_JMP() -> i64      { 60 }
@@ -159,6 +161,12 @@ pub fn MIR_OP_VQSUB_16B() -> i64  { 137 }
 pub fn MIR_OP_VCMLT0_16B() -> i64 { 138 }
 pub fn MIR_OP_VSHRN4_U64() -> i64 { 139 }
 pub fn MIR_OP_VCMGE_16B() -> i64  { 144 }
+pub fn MIR_OP_VSUB_4S() -> i64    { 145 }
+pub fn MIR_OP_VUMIN_4S() -> i64   { 146 }
+pub fn MIR_OP_VUXTL_2D() -> i64   { 147 }
+pub fn MIR_OP_VUXTL2_2D() -> i64  { 148 }
+pub fn MIR_OP_VINS_U32() -> i64   { 149 }
+pub fn MIR_OP_VEXT_U32() -> i64   { 150 }
 
 // Stage 1/2 Supercompiler Algebraic Ops (gated off under --glitchless)
 pub fn MIR_OP_SUM_ARITH() -> i64 { 140 }
@@ -291,7 +299,8 @@ pub fn mir_inst_is_pure(op: i64) -> bool {
     if op >= MIR_OP_CRC32CB() && op <= MIR_OP_SHA256SU1() {
         return true
     }
-    if op >= MIR_OP_VDUP_U8() && op <= MIR_OP_VSHRN4_U64() {
+    if (op >= MIR_OP_VDUP_U8() && op <= MIR_OP_VSHRN4_U64()) ||
+       (op >= MIR_OP_VCMGE_16B() && op <= MIR_OP_VEXT_U32()) {
         return true
     }
     if op == MIR_OP_RT_BSS() || op == MIR_OP_STR_DATA() || op == MIR_OP_STR_MAKE() {
