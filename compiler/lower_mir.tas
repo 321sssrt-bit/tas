@@ -87,6 +87,11 @@ pub struct LowerCtx {
     // Loop break / continue target stack
     loop_brk_blk: Vec[i64],
     loop_cont_blk: Vec[i64],
+
+    // Active scalar-replaced `Vec.push` loop state (-1 when inactive)
+    scalar_push_vec_ptr: i64,
+    scalar_push_data: i64,
+    scalar_push_len_slot: i64,
 }
 
 pub struct LowVal {
@@ -1094,6 +1099,14 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
     }
     if rv.ty_k == AST_TY_VEC_I64() {
         if str.eq(mname, "push") && cargs.len() == 1 {
+            // Inside a scalar-replaced counted `for`-loop: write directly to hoisted `data[cur_len]`!
+            if ctx.scalar_push_vec_ptr >= 0 && rv.vid == ctx.scalar_push_vec_ptr {
+                let cl = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), ctx.scalar_push_len_slot, 0, 0)
+                let _st = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64_IDX(), MIR_TY_VOID(), ctx.scalar_push_data, cl, cargs[0])
+                let nl = mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), cl, mir_const_i64(mut m, ctx.cur_blk, 1))
+                let _sl = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), ctx.scalar_push_len_slot, nl, 0)
+                return LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+            }
             // Fast inline Vec.push(x): if len < cap { data[len] = x; len += 1 } else { __tas_vec_push(v, x) }
             let vlen = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 8, 0)
             let vcap = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 16, 0)
@@ -1171,8 +1184,100 @@ pub fn low_expr_free_of(prog: AstProgram, eid: i64, vname: str) -> bool {
     false
 }
 
+// Check if expression `eid` is pure & does not reference `v1`, `v2`, or any local temp in `let_names`.
+pub fn low_expr_free_of_all(prog: AstProgram, eid: i64, v1: str, v2: str, let_names: StrVec) -> bool {
+    if eid < 0 { return true }
+    let k = prog.expr_kind[eid]
+    if k == AST_EXPR_INT() || k == AST_EXPR_BOOL() || k == AST_EXPR_STR() { return true }
+    if k == AST_EXPR_VAR() {
+        let nm = prog.str_pool[prog.expr_a[eid]]
+        if v1.len() > 0 && str.eq(nm, v1) { return false }
+        if v2.len() > 0 && str.eq(nm, v2) { return false }
+        var i: i64 = 0
+        while i < let_names.len() {
+            if str.eq(nm, let_names[i]) { return false }
+            i += 1
+        }
+        return true
+    }
+    if k == AST_EXPR_UNOP() { return low_expr_free_of_all(prog, prog.expr_b[eid], v1, v2, let_names) }
+    if k == AST_EXPR_BINOP() {
+        return low_expr_free_of_all(prog, prog.expr_b[eid], v1, v2, let_names) &&
+               low_expr_free_of_all(prog, prog.expr_c[eid], v1, v2, let_names)
+    }
+    false
+}
+
+// Strict purity & trap-freedom check for expressions in scalar-replaced Vec.push / unused let temps:
+// No CALL, METHOD, DIV/MOD (unless non-zero int constant), no reference to `forbid_v`.
+// Allows `INDEX(VAR(other), idx)` only when `allow_idx != 0` and `other != forbid_v`.
+pub fn low_expr_is_pure_no_trap(prog: AstProgram, eid: i64, forbid_v: str, allow_idx: i64) -> bool {
+    if eid < 0 { return true }
+    let k = prog.expr_kind[eid]
+    if k == AST_EXPR_INT() || k == AST_EXPR_BOOL() || k == AST_EXPR_STR() { return true }
+    if k == AST_EXPR_VAR() {
+        if forbid_v.len() > 0 && str.eq(prog.str_pool[prog.expr_a[eid]], forbid_v) { return false }
+        return true
+    }
+    if k == AST_EXPR_UNOP() {
+        return low_expr_is_pure_no_trap(prog, prog.expr_b[eid], forbid_v, allow_idx)
+    }
+    if k == AST_EXPR_BINOP() {
+        let op = prog.expr_a[eid]
+        let l = prog.expr_b[eid]
+        let r = prog.expr_c[eid]
+        if op == AST_OP_DIV() || op == AST_OP_MOD() {
+            if prog.expr_kind[r] != AST_EXPR_INT() || prog.expr_a[r] == 0 { return false }
+        }
+        return low_expr_is_pure_no_trap(prog, l, forbid_v, allow_idx) &&
+               low_expr_is_pure_no_trap(prog, r, forbid_v, allow_idx)
+    }
+    if k == AST_EXPR_INDEX() && allow_idx != 0 {
+        let base = prog.expr_a[eid]
+        if prog.expr_kind[base] != AST_EXPR_VAR() { return false }
+        if forbid_v.len() > 0 && str.eq(prog.str_pool[prog.expr_a[base]], forbid_v) { return false }
+        return low_expr_is_pure_no_trap(prog, prog.expr_b[eid], forbid_v, allow_idx)
+    }
+    false
+}
+
+pub fn low_expr_uses_var(prog: AstProgram, eid: i64, vname: str) -> bool {
+    if eid < 0 { return false }
+    let k = prog.expr_kind[eid]
+    if k == AST_EXPR_INT() || k == AST_EXPR_BOOL() || k == AST_EXPR_STR() { return false }
+    if k == AST_EXPR_VAR() { return str.eq(prog.str_pool[prog.expr_a[eid]], vname) }
+    if k == AST_EXPR_UNOP() { return low_expr_uses_var(prog, prog.expr_b[eid], vname) }
+    if k == AST_EXPR_BINOP() {
+        return low_expr_uses_var(prog, prog.expr_b[eid], vname) || low_expr_uses_var(prog, prog.expr_c[eid], vname)
+    }
+    if k == AST_EXPR_INDEX() {
+        return low_expr_uses_var(prog, prog.expr_a[eid], vname) || low_expr_uses_var(prog, prog.expr_b[eid], vname)
+    }
+    true
+}
+
+// Resolve a local `let` temp variable reference through `let_names`/`let_exprs` (marking `let_used`).
+pub fn low_resolve_let_chain(prog: AstProgram, eid: i64, let_names: StrVec, let_exprs: Vec[i64], mut let_used: Vec[i64]) -> i64 {
+    var cur = eid
+    var depth: i64 = 0
+    while depth < 8 && cur >= 0 && prog.expr_kind[cur] == AST_EXPR_VAR() {
+        let nm = prog.str_pool[prog.expr_a[cur]]
+        var found: i64 = -1
+        var i = let_names.len() - 1
+        while i >= 0 {
+            if str.eq(let_names[i], nm) { found = i; break }
+            i -= 1
+        }
+        if found < 0 { break }
+        let_used[found] = 1
+        cur = let_exprs[found]
+        depth += 1
+    }
+    cur
+}
+
 // ---- Fast-Path Canonical Loop Lowering (100% Sound & General under `--glitchless`) ----
-// Pattern A: `for i in 0..v.len() { s += v[i] }` -> Hoisted `v.data`/`v.len` + 4-way NEON `v.2d` sum reduction!
+// Pattern A: `for i in 0..v.len() { s += v[i] }` -> Hoisted `v.data`/`v.len` + 8-way NEON `v.2d` sum reduction (128B/iter)!
 pub fn low_try_neon_vec_sum_for(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, vnm: str, start_e: i64, end_e: i64, incl: i64, body_b: i64) -> bool {
     if incl != 0 { return false }
     if prog.expr_kind[start_e] != AST_EXPR_INT() || prog.expr_a[start_e] != 0 { return false }
@@ -1200,61 +1305,79 @@ pub fn low_try_neon_vec_sum_for(prog: AstProgram, mut m: MirModule, mut ctx: Low
     if prog.expr_kind[idx_base] != AST_EXPR_VAR() || !str.eq(prog.str_pool[prog.expr_a[idx_base]], vec_name) { return false }
     if prog.expr_kind[idx_e] != AST_EXPR_VAR() || !str.eq(prog.str_pool[prog.expr_a[idx_e]], vnm) { return false }
 
-    // Matched! Emit hoisted `ptr = v.data`, `n = v.len`, 4-way NEON `v.2d` sum (64B/iter) + scalar tail!
+    // Matched! Emit hoisted `ptr = v.data`, `n = v.len`, 8-way NEON `v.2d` sum (128B/iter, 4x ldp q) + scalar tail!
     let vptr = ctx.var_ptr[v_idx]
     let acc_ptr = ctx.var_ptr[acc_idx]
     let pre = ctx.cur_blk
     let data = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_PTR(), vptr, 0, 0)
     let n = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_I64(), vptr, 8, 0)
     let c0 = mir_const_i64(mut m, pre, 0)
-    let c8 = mir_const_i64(mut m, pre, 8)
-    let c64 = mir_const_i64(mut m, pre, 64)
-    let n_vec = mir_binop(mut m, pre, MIR_OP_AND(), n, mir_const_i64(mut m, pre, -8))
+    let c128 = mir_const_i64(mut m, pre, 128)
+    let n_vec = mir_binop(mut m, pre, MIR_OP_AND(), n, mir_const_i64(mut m, pre, -16))
     let p_end = mir_append(mut m, pre, MIR_OP_ADD(), MIR_TY_PTR(), data, mir_binop(mut m, pre, MIR_OP_SHL(), n_vec, mir_const_i64(mut m, pre, 3)), 0)
     let zvec = mir_append(mut m, pre, MIR_OP_VDUP_I64(), MIR_TY_V128(), c0, 0, 0)
 
     let s_p = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
-    let s_a0 = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
-    let s_a1 = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
-    let s_a2 = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
-    let s_a3 = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
     let _w0 = mir_append(mut m, pre, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, data, 0)
-    let _w1 = mir_append(mut m, pre, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a0, zvec, 0)
-    let _w2 = mir_append(mut m, pre, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a1, zvec, 0)
-    let _w3 = mir_append(mut m, pre, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a2, zvec, 0)
-    let _w4 = mir_append(mut m, pre, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a3, zvec, 0)
+    var s_acc = Vec.new()
+    var ak: i64 = 0
+    while ak < 8 {
+        let sl = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
+        let _wa = mir_append(mut m, pre, MIR_OP_VSTORE128(), MIR_TY_VOID(), sl, zvec, 0)
+        s_acc.push(sl)
+        ak += 1
+    }
 
     let b_vbody = mir_blk_new(mut m, ctx.mir_fid)
     let b_vdone = mir_blk_new(mut m, ctx.mir_fid)
-    // Bottom-tested loop: single branch per 64B iteration!
+    // Bottom-tested loop: single branch per 128B (4x ldp q) iteration!
     let _brv0 = mir_br_cmp(mut m, pre, MIR_CMP_ULT(), data, p_end, b_vbody, b_vdone)
 
     let cp = mir_append(mut m, b_vbody, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
-    let va0 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a0, 0, 0)
-    let va1 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a1, 0, 0)
-    let va2 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a2, 0, 0)
-    let va3 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a3, 0, 0)
+    var vas = Vec.new()
+    ak = 0
+    while ak < 8 {
+        vas.push(mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[ak], 0, 0))
+        ak += 1
+    }
+    // Load 4 vectors (2x ldp q), accumulate, then load next 4 vectors (2x ldp q) -> peak 12 SIMD regs (0 spills!)
     let l0 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), cp, 0, 0)
     let l1 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), cp, 16, 0)
     let l2 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), cp, 32, 0)
     let l3 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), cp, 48, 0)
-    let _sa0 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a0, mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), va0, l0, 0), 0)
-    let _sa1 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a1, mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), va1, l1, 0), 0)
-    let _sa2 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a2, mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), va2, l2, 0), 0)
-    let _sa3 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a3, mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), va3, l3, 0), 0)
-    let np = mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c64, 0)
+    let _sa0 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_acc[0], mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), vas[0], l0, 0), 0)
+    let _sa1 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_acc[1], mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), vas[1], l1, 0), 0)
+    let _sa2 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_acc[2], mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), vas[2], l2, 0), 0)
+    let _sa3 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_acc[3], mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), vas[3], l3, 0), 0)
+    let l4 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), cp, 64, 0)
+    let l5 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), cp, 80, 0)
+    let l6 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), cp, 96, 0)
+    let l7 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), cp, 112, 0)
+    let _sa4 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_acc[4], mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), vas[4], l4, 0), 0)
+    let _sa5 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_acc[5], mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), vas[5], l5, 0), 0)
+    let _sa6 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_acc[6], mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), vas[6], l6, 0), 0)
+    let _sa7 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_acc[7], mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), vas[7], l7, 0), 0)
+    let np = mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c128, 0)
     let _sp1 = mir_append(mut m, b_vbody, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, np, 0)
     let _brv = mir_br_cmp(mut m, b_vbody, MIR_CMP_ULT(), np, p_end, b_vbody, b_vdone)
 
-    // Reduce 4 accumulators -> scalar + add to acc_ptr + scalar tail for n % 8
-    let fa0 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a0, 0, 0)
-    let fa1 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a1, 0, 0)
-    let fa2 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a2, 0, 0)
-    let fa3 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a3, 0, 0)
-    let s01 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), fa0, fa1, 0)
-    let s23 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), fa2, fa3, 0)
+    // Tree-reduce 8 accumulators -> scalar + add to acc_ptr + scalar tail for n % 16
+    let f0 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[0], 0, 0)
+    let f1 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[1], 0, 0)
+    let f2 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[2], 0, 0)
+    let f3 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[3], 0, 0)
+    let f4 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[4], 0, 0)
+    let f5 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[5], 0, 0)
+    let f6 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[6], 0, 0)
+    let f7 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_acc[7], 0, 0)
+    let s01 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), f0, f1, 0)
+    let s23 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), f2, f3, 0)
+    let s45 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), f4, f5, 0)
+    let s67 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), f6, f7, 0)
     let s03 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), s01, s23, 0)
-    let vsum = mir_append(mut m, b_vdone, MIR_OP_VADDP_2D(), MIR_TY_I64(), s03, 0, 0)
+    let s47 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), s45, s67, 0)
+    let s07 = mir_append(mut m, b_vdone, MIR_OP_VADD_2D(), MIR_TY_V128(), s03, s47, 0)
+    let vsum = mir_append(mut m, b_vdone, MIR_OP_VADDP_2D(), MIR_TY_I64(), s07, 0, 0)
     let cur_acc = mir_append(mut m, b_vdone, MIR_OP_LOAD64(), MIR_TY_I64(), acc_ptr, 0, 0)
     let _ua = mir_append(mut m, b_vdone, MIR_OP_STORE64(), MIR_TY_VOID(), acc_ptr, mir_binop(mut m, b_vdone, MIR_OP_ADD(), cur_acc, vsum), 0)
 
@@ -1274,28 +1397,37 @@ pub fn low_try_neon_vec_sum_for(prog: AstProgram, mut m: MirModule, mut ctx: Low
     let _si2 = mir_append(mut m, b_tbody, MIR_OP_STORE64(), MIR_TY_VOID(), s_i, mir_binop(mut m, b_tbody, MIR_OP_ADD(), ti, mir_const_i64(mut m, b_tbody, 1)), 0)
     let _jt1 = mir_jmp(mut m, b_tbody, b_thdr)
 
-    let _unused_c8 = c8
     ctx.cur_blk = b_exit
     true
 }
 
-// Pattern B: `for i in 0..n { v.push((i * A + B) % M) }`
-// Hoists `__tas_vec_reserve(mut v, v.len + n)` + affine modulo strength reduction +
-// 4-way NEON `v.2d` store fill (64B/iter, zero `sdiv`, zero per-push branch) with
-// exact runtime mathematical guard & scalar fallback!
+// Pattern B (Multi-Statement General): `for i in 0..n { [pure let temps...;] v.push((i * A + B) % M) }`
+// Traces pure local `let` def-use chains (e.g. `let x = (i*17+r)%997; v.push(x)`, multi-step temps,
+// commuted `B + A*i`, `B == 0`, `A == 1`), hoists `__tas_vec_reserve(mut v, v.len + n)` + affine
+// modulo strength reduction + 8-way NEON `v.2d` store fill (128B/iter, zero `sdiv`, zero per-push branch)
+// with exact runtime mathematical guards & scalar fallback!
 pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, vnm: str, start_e: i64, end_e: i64, incl: i64, body_b: i64) -> bool {
     if incl != 0 { return false }
     if prog.expr_kind[start_e] != AST_EXPR_INT() || prog.expr_a[start_e] != 0 { return false }
+    let scnt = prog.blk_stmt_cnt[body_b]
+    let soff = prog.blk_stmt_off[body_b]
+    let btail = prog.blk_tail[body_b]
+    if scnt > 8 { return false }
+
     var call_e: i64 = -1
-    if prog.blk_stmt_cnt[body_b] == 1 && prog.blk_tail[body_b] == -1 {
-        let st = prog.pool[prog.blk_stmt_off[body_b]]
-        if prog.stmt_kind[st] != AST_STMT_EXPR() { return false }
-        call_e = prog.stmt_a[st]
-    } else if prog.blk_stmt_cnt[body_b] == 0 && prog.blk_tail[body_b] >= 0 {
-        call_e = prog.blk_tail[body_b]
+    var let_cnt: i64 = 0
+    if btail >= 0 {
+        call_e = btail
+        let_cnt = scnt
+    } else if scnt >= 1 {
+        let last_st = prog.pool[soff + scnt - 1]
+        if prog.stmt_kind[last_st] != AST_STMT_EXPR() { return false }
+        call_e = prog.stmt_a[last_st]
+        let_cnt = scnt - 1
     } else {
         return false
     }
+
     if prog.expr_kind[call_e] != AST_EXPR_METHOD() { return false }
     if !str.eq(prog.str_pool[prog.expr_b[call_e]], "push") { return false }
     let v_recv = prog.expr_a[call_e]
@@ -1307,25 +1439,95 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
 
     let aoff = prog.expr_c[call_e]
     if prog.pool[aoff] != 1 { return false }
-    let mod_e = prog.pool[aoff + 1]
-    if prog.expr_kind[mod_e] != AST_EXPR_BINOP() || prog.expr_a[mod_e] != AST_OP_MOD() { return false }
-    let add_e = prog.expr_b[mod_e]
-    let m_e = prog.expr_c[mod_e]
-    if !low_expr_free_of(prog, m_e, vnm) { return false }
-    if prog.expr_kind[add_e] != AST_EXPR_BINOP() || prog.expr_a[add_e] != AST_OP_ADD() { return false }
-    let mul_e = prog.expr_b[add_e]
-    let b_e = prog.expr_c[add_e]
-    if !low_expr_free_of(prog, b_e, vnm) { return false }
-    if prog.expr_kind[mul_e] != AST_EXPR_BINOP() || prog.expr_a[mul_e] != AST_OP_MUL() { return false }
-    let ml = prog.expr_b[mul_e]
-    let mr = prog.expr_c[mul_e]
+    let arg_e = prog.pool[aoff + 1]
+
+    // Collect preceding pure `let` statements (reject shadowing of `vnm`, `vec_name`, or prior temps)
+    var let_names = StrVec.new()
+    var let_exprs = Vec.new()
+    var li: i64 = 0
+    while li < let_cnt {
+        let st = prog.pool[soff + li]
+        if prog.stmt_kind[st] != AST_STMT_LET() { return false }
+        let tk = prog.stmt_b[st]
+        if tk != AST_TY_UNKNOWN() && tk != AST_TY_I64() { return false }
+        let tnm = prog.str_pool[prog.stmt_a[st]]
+        if str.eq(tnm, vnm) || str.eq(tnm, vec_name) { return false }
+        var dup: i64 = 0
+        var lj: i64 = 0
+        while lj < let_names.len() {
+            if str.eq(let_names[lj], tnm) { dup = 1; break }
+            lj += 1
+        }
+        if dup != 0 { return false }
+        let_names.push(tnm)
+        let_exprs.push(prog.stmt_d[st])
+        li += 1
+    }
+
+    var let_used = Vec.zeroed(let_cnt)
+    let mod_e = low_resolve_let_chain(prog, arg_e, let_names, let_exprs, mut let_used)
+    if mod_e < 0 || prog.expr_kind[mod_e] != AST_EXPR_BINOP() || prog.expr_a[mod_e] != AST_OP_MOD() { return false }
+    let num_e = low_resolve_let_chain(prog, prog.expr_b[mod_e], let_names, let_exprs, mut let_used)
+    let m_e = low_resolve_let_chain(prog, prog.expr_c[mod_e], let_names, let_exprs, mut let_used)
+    if !low_expr_free_of_all(prog, m_e, vnm, vec_name, let_names) { return false }
+
+    // Match `num_e` as `(i * A) + B`, `B + (i * A)`, `i + B`, `B + i`, `i * A`, or `i`!
+    // Sentinel values: a_e == -2 -> const 1; b_e == -3 -> const 0.
     var a_e: i64 = -1
-    if prog.expr_kind[ml] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[ml]], vnm) && low_expr_free_of(prog, mr, vnm) {
-        a_e = mr
-    } else if prog.expr_kind[mr] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[mr]], vnm) && low_expr_free_of(prog, ml, vnm) {
-        a_e = ml
-    } else {
-        return false
+    var b_e: i64 = -1
+    if num_e >= 0 && prog.expr_kind[num_e] == AST_EXPR_BINOP() && prog.expr_a[num_e] == AST_OP_ADD() {
+        let lhs = low_resolve_let_chain(prog, prog.expr_b[num_e], let_names, let_exprs, mut let_used)
+        let rhs = low_resolve_let_chain(prog, prog.expr_c[num_e], let_names, let_exprs, mut let_used)
+        var pass: i64 = 0
+        while pass < 2 && a_e == -1 {
+            var p_mul = lhs
+            var p_b = rhs
+            if pass == 1 { p_mul = rhs; p_b = lhs }
+            if low_expr_free_of_all(prog, p_b, vnm, vec_name, let_names) {
+                if p_mul >= 0 && prog.expr_kind[p_mul] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[p_mul]], vnm) {
+                    a_e = -2
+                    b_e = p_b
+                } else if p_mul >= 0 && prog.expr_kind[p_mul] == AST_EXPR_BINOP() && prog.expr_a[p_mul] == AST_OP_MUL() {
+                    let ml = low_resolve_let_chain(prog, prog.expr_b[p_mul], let_names, let_exprs, mut let_used)
+                    let mr = low_resolve_let_chain(prog, prog.expr_c[p_mul], let_names, let_exprs, mut let_used)
+                    if ml >= 0 && prog.expr_kind[ml] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[ml]], vnm) &&
+                       low_expr_free_of_all(prog, mr, vnm, vec_name, let_names) {
+                        a_e = mr
+                        b_e = p_b
+                    } else if mr >= 0 && prog.expr_kind[mr] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[mr]], vnm) &&
+                              low_expr_free_of_all(prog, ml, vnm, vec_name, let_names) {
+                        a_e = ml
+                        b_e = p_b
+                    }
+                }
+            }
+            pass += 1
+        }
+    } else if num_e >= 0 && prog.expr_kind[num_e] == AST_EXPR_BINOP() && prog.expr_a[num_e] == AST_OP_MUL() {
+        let ml = low_resolve_let_chain(prog, prog.expr_b[num_e], let_names, let_exprs, mut let_used)
+        let mr = low_resolve_let_chain(prog, prog.expr_c[num_e], let_names, let_exprs, mut let_used)
+        if ml >= 0 && prog.expr_kind[ml] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[ml]], vnm) &&
+           low_expr_free_of_all(prog, mr, vnm, vec_name, let_names) {
+            a_e = mr
+            b_e = -3
+        } else if mr >= 0 && prog.expr_kind[mr] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[mr]], vnm) &&
+                  low_expr_free_of_all(prog, ml, vnm, vec_name, let_names) {
+            a_e = ml
+            b_e = -3
+        }
+    } else if num_e >= 0 && prog.expr_kind[num_e] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[num_e]], vnm) {
+        a_e = -2
+        b_e = -3
+    }
+    if a_e == -1 { return false }
+
+    // Soundness guard: any unused preceding `let` MUST be 100% pure & non-trapping (never drop a div0/call!)
+    li = 0
+    while li < let_cnt {
+        if let_used[li] == 0 {
+            if !low_expr_is_pure_no_trap(prog, let_exprs[li], "", 0) { return false }
+        }
+        li += 1
     }
 
     // Evaluate ONLY loop bound `n` before branching on `n > 0` (zero-iter loops MUST NOT eval body exprs!).
@@ -1349,8 +1551,12 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
 
     // Only now (guaranteed n > 0) evaluate loop-invariant A, B, M!
     ctx.cur_blk = b_chk1
-    let av = low_expr(prog, mut m, mut ctx, a_e).vid
-    let bv = low_expr(prog, mut m, mut ctx, b_e).vid
+    var av: i64 = -1
+    if a_e == -2 { av = mir_const_i64(mut m, ctx.cur_blk, 1) }
+    else { av = low_expr(prog, mut m, mut ctx, a_e).vid }
+    var bv: i64 = -1
+    if b_e == -3 { bv = mir_const_i64(mut m, ctx.cur_blk, 0) }
+    else { bv = low_expr(prog, mut m, mut ctx, b_e).vid }
     let mv = low_expr(prog, mut m, mut ctx, m_e).vid
     let chk1_blk = ctx.cur_blk
 
@@ -1384,75 +1590,133 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
     let dst0 = mir_append(mut m, b_fast, MIR_OP_ADD(), MIR_TY_PTR(), base_data, mir_binop(mut m, b_fast, MIR_OP_SHL(), old_len, mir_const_i64(mut m, b_fast, 3)), 0)
     let _setlen = mir_append(mut m, b_fast, MIR_OP_STORE64(), MIR_TY_VOID(), vptr, new_len, 8)
 
-    // Compute initial 16 lanes r0..r15 = (B + k*A) % M and pack into 8 NEON v.2d vectors!
+    // Compute initial 16 lanes r0..r15 = (B + k*A) % M!
     let step16 = mir_binop(mut m, b_fast, MIR_OP_SMOD(), mir_binop(mut m, b_fast, MIR_OP_SHL(), av, mir_const_i64(mut m, b_fast, 4)), mv)
     var cur_r = mir_binop(mut m, b_fast, MIR_OP_SMOD(), bv, mv)
-    var init_vecs = Vec.new()
-    var vk: i64 = 0
-    while vk < 8 {
-        let ra = cur_r
-        let ta = mir_binop(mut m, b_fast, MIR_OP_ADD(), ra, av)
-        let rb = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), ta, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), ta, mv), ta, MIR_TY_I64())
-        let zv = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), ra, 0, 0)
-        init_vecs.push(mir_append(mut m, b_fast, MIR_OP_VINS_I64(), MIR_TY_V128(), zv, 1, rb))
-        if vk < 7 {
-            let tb = mir_binop(mut m, b_fast, MIR_OP_ADD(), rb, av)
-            cur_r = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), tb, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), tb, mv), tb, MIR_TY_I64())
+    var init_r = Vec.new()
+    var rk_i: i64 = 0
+    while rk_i < 16 {
+        init_r.push(cur_r)
+        if rk_i < 15 {
+            let tr = mir_binop(mut m, b_fast, MIR_OP_ADD(), cur_r, av)
+            cur_r = mir_select(mut m, b_fast, mir_cmp(mut m, b_fast, MIR_CMP_SGE(), tr, mv), mir_binop(mut m, b_fast, MIR_OP_SUB(), tr, mv), tr, MIR_TY_I64())
         }
-        vk += 1
+        rk_i += 1
     }
 
-    let v_step = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), step16, 0, 0)
-    let v_mod = mir_append(mut m, b_fast, MIR_OP_VDUP_I64(), MIR_TY_V128(), mv, 0, 0)
     let n_vec = mir_binop(mut m, b_fast, MIR_OP_AND(), nv, mir_const_i64(mut m, b_fast, -16))
     let p_end = mir_append(mut m, b_fast, MIR_OP_ADD(), MIR_TY_PTR(), dst0, mir_binop(mut m, b_fast, MIR_OP_SHL(), n_vec, mir_const_i64(mut m, b_fast, 3)), 0)
-
     let s_p = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
     let _wp = mir_append(mut m, b_fast, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, dst0, 0)
+    let s_rem = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let _wr0 = mir_append(mut m, b_fast, MIR_OP_STORE64(), MIR_TY_VOID(), s_rem, init_r[0], 0)
+
+    let b_v4s_init = mir_blk_new(mut m, ctx.mir_fid)
+    let b_v4s_body = mir_blk_new(mut m, ctx.mir_fid)
+    let b_v4s_done = mir_blk_new(mut m, ctx.mir_fid)
+    let b_v2d_init = mir_blk_new(mut m, ctx.mir_fid)
+    let b_v2d_body = mir_blk_new(mut m, ctx.mir_fid)
+    let b_v2d_done = mir_blk_new(mut m, ctx.mir_fid)
+    let b_vtail_init = mir_blk_new(mut m, ctx.mir_fid)
+
+    // Choose ultra-compact 4x v.4s + umin.4s + uxtl/uxtl2 path when M <= 2^30 - 1 (31% fewer NEON ops!),
+    // else fall back to full 64-bit 8x v.2d path!
+    let _brm30 = mir_br_cmp(mut m, b_fast, MIR_CMP_SLE(), mv, mir_const_i64(mut m, b_fast, 1073741823), b_v4s_init, b_v2d_init)
+
+    // ---- 30-bit modulus fast path: 4x v.4s (add/sub/umin) + uxtl/uxtl2 + 4x stp q (128B/iter) ----
+    let v4_step = mir_append(mut m, b_v4s_init, MIR_OP_VDUP_U32(), MIR_TY_V128(), step16, 0, 0)
+    let v4_mod = mir_append(mut m, b_v4s_init, MIR_OP_VDUP_U32(), MIR_TY_V128(), mv, 0, 0)
+    var s4_slots = Vec.new()
+    var v4k: i64 = 0
+    while v4k < 4 {
+        let base_l = v4k * 4
+        var wv = mir_append(mut m, b_v4s_init, MIR_OP_VDUP_U32(), MIR_TY_V128(), init_r[base_l], 0, 0)
+        wv = mir_append(mut m, b_v4s_init, MIR_OP_VINS_U32(), MIR_TY_V128(), wv, 1, init_r[base_l + 1])
+        wv = mir_append(mut m, b_v4s_init, MIR_OP_VINS_U32(), MIR_TY_V128(), wv, 2, init_r[base_l + 2])
+        wv = mir_append(mut m, b_v4s_init, MIR_OP_VINS_U32(), MIR_TY_V128(), wv, 3, init_r[base_l + 3])
+        let sl = mir_append(mut m, b_v4s_init, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
+        let _wv = mir_append(mut m, b_v4s_init, MIR_OP_VSTORE128(), MIR_TY_VOID(), sl, wv, 0)
+        s4_slots.push(sl)
+        v4k += 1
+    }
+    let _br4_0 = mir_br_cmp(mut m, b_v4s_init, MIR_CMP_ULT(), dst0, p_end, b_v4s_body, b_vtail_init)
+
+    let cp4 = mir_append(mut m, b_v4s_body, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
+    var cw4 = Vec.new()
+    v4k = 0
+    while v4k < 4 {
+        cw4.push(mir_append(mut m, b_v4s_body, MIR_OP_VLOAD128(), MIR_TY_V128(), s4_slots[v4k], 0, 0))
+        v4k += 1
+    }
+    v4k = 0
+    while v4k < 4 {
+        let lo = mir_append(mut m, b_v4s_body, MIR_OP_VUXTL_2D(), MIR_TY_V128(), cw4[v4k], 0, 0)
+        let hi = mir_append(mut m, b_v4s_body, MIR_OP_VUXTL2_2D(), MIR_TY_V128(), cw4[v4k], 0, 0)
+        let _st0 = mir_append(mut m, b_v4s_body, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp4, lo, v4k * 32)
+        let _st1 = mir_append(mut m, b_v4s_body, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp4, hi, v4k * 32 + 16)
+        v4k += 1
+    }
+    v4k = 0
+    while v4k < 4 {
+        let a4 = mir_append(mut m, b_v4s_body, MIR_OP_VADD_4S(), MIR_TY_V128(), cw4[v4k], v4_step, 0)
+        let b4 = mir_append(mut m, b_v4s_body, MIR_OP_VSUB_4S(), MIR_TY_V128(), a4, v4_mod, 0)
+        let n4 = mir_append(mut m, b_v4s_body, MIR_OP_VUMIN_4S(), MIR_TY_V128(), a4, b4, 0)
+        let _u4 = mir_append(mut m, b_v4s_body, MIR_OP_VSTORE128(), MIR_TY_VOID(), s4_slots[v4k], n4, 0)
+        v4k += 1
+    }
+    let np4 = mir_append(mut m, b_v4s_body, MIR_OP_ADD(), MIR_TY_PTR(), cp4, c128, 0)
+    let _up4 = mir_append(mut m, b_v4s_body, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, np4, 0)
+    let _br4 = mir_br_cmp(mut m, b_v4s_body, MIR_CMP_ULT(), np4, p_end, b_v4s_body, b_v4s_done)
+
+    let rem4 = mir_append(mut m, b_v4s_done, MIR_OP_VEXT_U32(), MIR_TY_I64(), mir_append(mut m, b_v4s_done, MIR_OP_VLOAD128(), MIR_TY_V128(), s4_slots[0], 0, 0), 0, 0)
+    let _wr4 = mir_append(mut m, b_v4s_done, MIR_OP_STORE64(), MIR_TY_VOID(), s_rem, rem4, 0)
+    let _j4d = mir_jmp(mut m, b_v4s_done, b_vtail_init)
+
+    // ---- Full 64-bit modulus path: 8x v.2d (add/cmge/and/sub) + 4x stp q (128B/iter) ----
+    let v_step = mir_append(mut m, b_v2d_init, MIR_OP_VDUP_I64(), MIR_TY_V128(), step16, 0, 0)
+    let v_mod = mir_append(mut m, b_v2d_init, MIR_OP_VDUP_I64(), MIR_TY_V128(), mv, 0, 0)
     var sv_slots = Vec.new()
-    vk = 0
+    var vk: i64 = 0
     while vk < 8 {
-        let sl = mir_append(mut m, b_fast, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
-        let _wv = mir_append(mut m, b_fast, MIR_OP_VSTORE128(), MIR_TY_VOID(), sl, init_vecs[vk], 0)
+        let zv = mir_append(mut m, b_v2d_init, MIR_OP_VDUP_I64(), MIR_TY_V128(), init_r[vk * 2], 0, 0)
+        let iv2 = mir_append(mut m, b_v2d_init, MIR_OP_VINS_I64(), MIR_TY_V128(), zv, 1, init_r[vk * 2 + 1])
+        let sl = mir_append(mut m, b_v2d_init, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
+        let _wv = mir_append(mut m, b_v2d_init, MIR_OP_VSTORE128(), MIR_TY_VOID(), sl, iv2, 0)
         sv_slots.push(sl)
         vk += 1
     }
+    let _brv0 = mir_br_cmp(mut m, b_v2d_init, MIR_CMP_ULT(), dst0, p_end, b_v2d_body, b_vtail_init)
 
-    let b_vbody = mir_blk_new(mut m, ctx.mir_fid)
-    let b_vtail_init = mir_blk_new(mut m, ctx.mir_fid)
-    // Bottom-tested loop: single branch per 128B (4x stp q) iteration!
-    let _brv0 = mir_br_cmp(mut m, b_fast, MIR_CMP_ULT(), dst0, p_end, b_vbody, b_vtail_init)
-
-    // Store 128B (8x 16B -> fused to 4x stp q) + 8-stream latency-hiding NEON v.2d affine step
-    let cp = mir_append(mut m, b_vbody, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
+    let cp = mir_append(mut m, b_v2d_body, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
     var cvs = Vec.new()
     vk = 0
     while vk < 8 {
-        cvs.push(mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), sv_slots[vk], 0, 0))
+        cvs.push(mir_append(mut m, b_v2d_body, MIR_OP_VLOAD128(), MIR_TY_V128(), sv_slots[vk], 0, 0))
         vk += 1
     }
     vk = 0
     while vk < 8 {
-        let _st = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp, cvs[vk], vk * 16)
+        let _st = mir_append(mut m, b_v2d_body, MIR_OP_VSTORE128(), MIR_TY_VOID(), cp, cvs[vk], vk * 16)
         vk += 1
     }
     vk = 0
     while vk < 8 {
-        let nva = mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), cvs[vk], v_step, 0)
-        let mk = mir_append(mut m, b_vbody, MIR_OP_VCMGE_2D(), MIR_TY_V128(), nva, v_mod, 0)
-        let nvv = mir_append(mut m, b_vbody, MIR_OP_VSUB_2D(), MIR_TY_V128(), nva, mir_append(mut m, b_vbody, MIR_OP_VAND(), MIR_TY_V128(), mk, v_mod, 0), 0)
-        let _uv = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), sv_slots[vk], nvv, 0)
+        let nva = mir_append(mut m, b_v2d_body, MIR_OP_VADD_2D(), MIR_TY_V128(), cvs[vk], v_step, 0)
+        let mk = mir_append(mut m, b_v2d_body, MIR_OP_VCMGE_2D(), MIR_TY_V128(), nva, v_mod, 0)
+        let nvv = mir_append(mut m, b_v2d_body, MIR_OP_VSUB_2D(), MIR_TY_V128(), nva, mir_append(mut m, b_v2d_body, MIR_OP_VAND(), MIR_TY_V128(), mk, v_mod, 0), 0)
+        let _uv = mir_append(mut m, b_v2d_body, MIR_OP_VSTORE128(), MIR_TY_VOID(), sv_slots[vk], nvv, 0)
         vk += 1
     }
-    let np = mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c128, 0)
-    let _up = mir_append(mut m, b_vbody, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, np, 0)
-    let _brv = mir_br_cmp(mut m, b_vbody, MIR_CMP_ULT(), np, p_end, b_vbody, b_vtail_init)
+    let np = mir_append(mut m, b_v2d_body, MIR_OP_ADD(), MIR_TY_PTR(), cp, c128, 0)
+    let _up = mir_append(mut m, b_v2d_body, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, np, 0)
+    let _brv = mir_br_cmp(mut m, b_v2d_body, MIR_CMP_ULT(), np, p_end, b_v2d_body, b_v2d_done)
 
-    // Scalar tail for remaining n % 16 elements starting from lane 0 of sv_slots[0]
-    let rem_init = mir_append(mut m, b_vtail_init, MIR_OP_VEXT_I64(), MIR_TY_I64(), mir_append(mut m, b_vtail_init, MIR_OP_VLOAD128(), MIR_TY_V128(), sv_slots[0], 0, 0), 0, 0)
-    let s_rem = mir_append(mut m, b_vtail_init, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let rem2 = mir_append(mut m, b_v2d_done, MIR_OP_VEXT_I64(), MIR_TY_I64(), mir_append(mut m, b_v2d_done, MIR_OP_VLOAD128(), MIR_TY_V128(), sv_slots[0], 0, 0), 0, 0)
+    let _wr2 = mir_append(mut m, b_v2d_done, MIR_OP_STORE64(), MIR_TY_VOID(), s_rem, rem2, 0)
+    let _j2d = mir_jmp(mut m, b_v2d_done, b_vtail_init)
+
+    // Scalar tail for remaining n % 16 elements starting from `s_rem`
     let s_ti = mir_append(mut m, b_vtail_init, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
-    let _wr = mir_append(mut m, b_vtail_init, MIR_OP_STORE64(), MIR_TY_VOID(), s_rem, rem_init, 0)
     let _wti = mir_append(mut m, b_vtail_init, MIR_OP_STORE64(), MIR_TY_VOID(), s_ti, n_vec, 0)
     let b_thdr = mir_blk_new(mut m, ctx.mir_fid)
     let b_tbody = mir_blk_new(mut m, ctx.mir_fid)
@@ -1485,6 +1749,220 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
     let _js1 = mir_jmp(mut m, ctx.cur_blk, b_shdr)
 
     let _unused_c8 = c8
+    ctx.cur_blk = b_exit
+    true
+}
+
+// Pattern C (General Cut-1): Counted `for i in lo..hi` with straight-line `Vec[i64].push(...)`!
+// Pre-ensures capacity ONCE (inline `if new_len > cap { __tas_vec_reserve }` -> 0 calls when pre-reserved),
+// hoists `v.data` & `cur_len` into registers for the entire bottom-tested loop, and writes `v.len` ONCE on exit.
+pub fn low_try_scalar_push_for(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, vnm: str, start_e: i64, end_e: i64, incl: i64, body_b: i64) -> bool {
+    if incl != 0 { return false }
+    if ctx.scalar_push_vec_ptr >= 0 { return false }
+    let scnt = prog.blk_stmt_cnt[body_b]
+    let soff = prog.blk_stmt_off[body_b]
+    let btail = prog.blk_tail[body_b]
+    if scnt == 0 && btail < 0 { return false }
+
+    // Pass 1: Identify the single target `Vec[i64]` variable receiving `v.push(...)` calls
+    var vec_name = ""
+    var v_idx: i64 = -1
+    var push_cnt: i64 = 0
+    var i: i64 = 0
+    while i < scnt {
+        let st = prog.pool[soff + i]
+        let sk = prog.stmt_kind[st]
+        if sk == AST_STMT_EXPR() {
+            let ce = prog.stmt_a[st]
+            if prog.expr_kind[ce] != AST_EXPR_METHOD() { return false }
+            if !str.eq(prog.str_pool[prog.expr_b[ce]], "push") { return false }
+            let recv = prog.expr_a[ce]
+            if prog.expr_kind[recv] != AST_EXPR_VAR() { return false }
+            let nm = prog.str_pool[prog.expr_a[recv]]
+            if str.eq(nm, vnm) { return false }
+            if prog.pool[prog.expr_c[ce]] != 1 { return false }
+            if vec_name.len() == 0 {
+                let idx = low_var_find(ctx, nm)
+                if idx < 0 || ctx.var_ty_k[idx] != AST_TY_VEC_I64() { return false }
+                vec_name = nm
+                v_idx = idx
+            } else if !str.eq(vec_name, nm) {
+                return false
+            }
+            push_cnt += 1
+        } else if sk != AST_STMT_LET() && sk != AST_STMT_ASSIGN() {
+            return false
+        }
+        i += 1
+    }
+    if btail >= 0 {
+        if prog.expr_kind[btail] != AST_EXPR_METHOD() { return false }
+        if !str.eq(prog.str_pool[prog.expr_b[btail]], "push") { return false }
+        let recv = prog.expr_a[btail]
+        if prog.expr_kind[recv] != AST_EXPR_VAR() { return false }
+        let nm = prog.str_pool[prog.expr_a[recv]]
+        if str.eq(nm, vnm) { return false }
+        if prog.pool[prog.expr_c[btail]] != 1 { return false }
+        if vec_name.len() == 0 {
+            let idx = low_var_find(ctx, nm)
+            if idx < 0 || ctx.var_ty_k[idx] != AST_TY_VEC_I64() { return false }
+            vec_name = nm
+            v_idx = idx
+        } else if !str.eq(vec_name, nm) {
+            return false
+        }
+        push_cnt += 1
+    }
+    if push_cnt <= 0 || v_idx < 0 { return false }
+
+    // Local `Vec` (`v_idx >= ctx.param_var_cnt`) cannot alias any other variable in TAS -> safe to read other `b[i]`!
+    var allow_idx: i64 = 0
+    if v_idx >= ctx.param_var_cnt { allow_idx = 1 }
+
+    // Pass 2: Verify every statement in `body_b` is 100% pure, trap-free, non-shadowing, and never references `vec_name`!
+    var uses_iv = false
+    i = 0
+    while i < scnt {
+        let st = prog.pool[soff + i]
+        let sk = prog.stmt_kind[st]
+        if sk == AST_STMT_LET() {
+            let nm = prog.str_pool[prog.stmt_a[st]]
+            if str.eq(nm, vec_name) || str.eq(nm, vnm) { return false }
+            let tk = prog.stmt_b[st]
+            if tk != AST_TY_UNKNOWN() && tk != AST_TY_I64() && tk != AST_TY_BOOL() { return false }
+            let rhs = prog.stmt_d[st]
+            if !low_expr_is_pure_no_trap(prog, rhs, vec_name, allow_idx) { return false }
+            if low_expr_uses_var(prog, rhs, vnm) { uses_iv = true }
+        } else if sk == AST_STMT_ASSIGN() {
+            let nm = prog.str_pool[prog.stmt_a[st]]
+            if str.eq(nm, vec_name) || str.eq(nm, vnm) { return false }
+            let aidx = low_var_find(ctx, nm)
+            if aidx < 0 || (ctx.var_ty_k[aidx] != AST_TY_I64() && ctx.var_ty_k[aidx] != AST_TY_BOOL()) { return false }
+            let rhs = prog.stmt_c[st]
+            if !low_expr_is_pure_no_trap(prog, rhs, vec_name, allow_idx) { return false }
+            if low_expr_uses_var(prog, rhs, vnm) { uses_iv = true }
+        } else if sk == AST_STMT_EXPR() {
+            let ce = prog.stmt_a[st]
+            let arg_e = prog.pool[prog.expr_c[ce] + 1]
+            if !low_expr_is_pure_no_trap(prog, arg_e, vec_name, allow_idx) { return false }
+            if low_expr_uses_var(prog, arg_e, vnm) { uses_iv = true }
+        } else {
+            return false
+        }
+        i += 1
+    }
+    if btail >= 0 {
+        let arg_e = prog.pool[prog.expr_c[btail] + 1]
+        if !low_expr_is_pure_no_trap(prog, arg_e, vec_name, allow_idx) { return false }
+        if low_expr_uses_var(prog, arg_e, vnm) { uses_iv = true }
+    }
+
+    // Evaluate loop bounds `sv`, `ev` ONCE
+    let sv = low_expr(prog, mut m, mut ctx, start_e).vid
+    let ev = low_expr(prog, mut m, mut ctx, end_e).vid
+    let vptr = ctx.var_ptr[v_idx]
+
+    let pre = ctx.cur_blk
+    let c0 = mir_const_i64(mut m, pre, 0)
+    let c1 = mir_const_i64(mut m, pre, 1)
+    let b_chk = mir_blk_new(mut m, ctx.mir_fid)
+    let b_resv = mir_blk_new(mut m, ctx.mir_fid)
+    let b_prep = mir_blk_new(mut m, ctx.mir_fid)
+    let b_fbody = mir_blk_new(mut m, ctx.mir_fid)
+    let b_fdone = mir_blk_new(mut m, ctx.mir_fid)
+    let b_slow = mir_blk_new(mut m, ctx.mir_fid)
+    let b_exit = mir_blk_new(mut m, ctx.mir_fid)
+
+    // Guard 0: skip completely if `sv >= ev` (0 iterations -> body NEVER runs!)
+    let _g0 = mir_br_cmp(mut m, pre, MIR_CMP_SLT(), sv, ev, b_chk, b_exit)
+
+    // Guard 1: verify `trips = ev - sv > 0` (no signed wrap) and `old_len + trips * push_cnt <= (1 << 58)`
+    let trips = mir_binop(mut m, b_chk, MIR_OP_SUB(), ev, sv)
+    let old_len = mir_append(mut m, b_chk, MIR_OP_LOAD64(), MIR_TY_I64(), vptr, 8, 0)
+    let old_cap = mir_append(mut m, b_chk, MIR_OP_LOAD64(), MIR_TY_I64(), vptr, 16, 0)
+    var total_p = trips
+    if push_cnt > 1 {
+        total_p = mir_binop(mut m, b_chk, MIR_OP_MUL(), trips, mir_const_i64(mut m, b_chk, push_cnt))
+    }
+    let new_len = mir_binop(mut m, b_chk, MIR_OP_ADD(), old_len, total_p)
+    let ok_t1 = mir_cmp(mut m, b_chk, MIR_CMP_SGT(), trips, c0)
+    let ok_t2 = mir_cmp(mut m, b_chk, MIR_CMP_SLE(), trips, mir_const_i64(mut m, b_chk, (1 << 56) / push_cnt))
+    let ok_l1 = mir_cmp(mut m, b_chk, MIR_CMP_SGT(), new_len, old_len)
+    let ok_l2 = mir_cmp(mut m, b_chk, MIR_CMP_SLE(), new_len, mir_const_i64(mut m, b_chk, 1 << 58))
+    let ok_all = mir_binop(mut m, b_chk, MIR_OP_AND(),
+        mir_binop(mut m, b_chk, MIR_OP_AND(), ok_t1, ok_t2),
+        mir_binop(mut m, b_chk, MIR_OP_AND(), ok_l1, ok_l2))
+    let b_capchk = mir_blk_new(mut m, ctx.mir_fid)
+    let _g1 = mir_br(mut m, b_chk, ok_all, b_capchk, b_slow)
+
+    // Inline capacity check: skip `__tas_vec_reserve` call completely when `new_len <= old_cap`!
+    let _gcap = mir_br_cmp(mut m, b_capchk, MIR_CMP_SLE(), new_len, old_cap, b_prep, b_resv)
+
+    ctx.cur_blk = b_resv
+    var rargs = Vec.new()
+    rargs.push(vptr); rargs.push(new_len)
+    let _rc = low_call_named(prog, mut m, mut ctx, "__tas_vec_reserve", rargs, AST_TY_VOID(), -1)
+    let _jr = mir_jmp(mut m, ctx.cur_blk, b_prep)
+
+    // Fast loop setup: hoist `v.data` once + keep `cur_len` in promotable SSA slot
+    let vdata = mir_append(mut m, b_prep, MIR_OP_LOAD64(), MIR_TY_PTR(), vptr, 0, 0)
+    let cur_len_slot = mir_append(mut m, b_prep, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let _wcl = mir_append(mut m, b_prep, MIR_OP_STORE64(), MIR_TY_VOID(), cur_len_slot, old_len, 0)
+    var iv_slot: i64 = -1
+    if uses_iv || push_cnt > 1 {
+        iv_slot = mir_append(mut m, b_prep, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+        let _wiv = mir_append(mut m, b_prep, MIR_OP_STORE64(), MIR_TY_VOID(), iv_slot, sv, 0)
+    }
+    let _jf0 = mir_jmp(mut m, b_prep, b_fbody)
+
+    // Bottom-tested fast loop body (ZERO calls, ZERO capacity checks, ZERO v.data/v.len reloads!)
+    ctx.scalar_push_vec_ptr = vptr
+    ctx.scalar_push_data = vdata
+    ctx.scalar_push_len_slot = cur_len_slot
+    let saved_v = ctx.var_names.len()
+    if iv_slot >= 0 {
+        low_var_push(mut ctx, vnm, iv_slot, AST_TY_I64(), -1, 0)
+    }
+    ctx.cur_blk = b_fbody
+    let _rb_fast = low_block(prog, mut m, mut ctx, body_b)
+    low_var_pop_to(mut ctx, saved_v)
+    ctx.scalar_push_vec_ptr = -1
+    ctx.scalar_push_data = -1
+    ctx.scalar_push_len_slot = -1
+
+    if iv_slot >= 0 {
+        let cur_i = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), iv_slot, 0, 0)
+        let nxt_i = mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), cur_i, c1)
+        let _wi = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), iv_slot, nxt_i, 0)
+        let _brf = mir_br_cmp(mut m, ctx.cur_blk, MIR_CMP_SLT(), nxt_i, ev, b_fbody, b_fdone)
+    } else {
+        // Induction var unused & push_cnt == 1: count directly with `cur_len < new_len`!
+        let cur_l = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), cur_len_slot, 0, 0)
+        let _brf = mir_br_cmp(mut m, ctx.cur_blk, MIR_CMP_SLT(), cur_l, new_len, b_fbody, b_fdone)
+    }
+
+    // Store final `v.len` ONCE on fast-loop exit!
+    let final_len = mir_append(mut m, b_fdone, MIR_OP_LOAD64(), MIR_TY_I64(), cur_len_slot, 0, 0)
+    let _wlen = mir_append(mut m, b_fdone, MIR_OP_STORE64(), MIR_TY_VOID(), vptr, final_len, 8)
+    let _jfd = mir_jmp(mut m, b_fdone, b_exit)
+
+    // Exact scalar fallback path (only reachable on pathological signed trip-count / cap overflow)
+    let s_slot = mir_append(mut m, b_slow, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let _ws = mir_append(mut m, b_slow, MIR_OP_STORE64(), MIR_TY_VOID(), s_slot, sv, 0)
+    let b_shdr = mir_blk_new(mut m, ctx.mir_fid)
+    let b_sbody = mir_blk_new(mut m, ctx.mir_fid)
+    let _js0 = mir_jmp(mut m, b_slow, b_shdr)
+    let si = mir_append(mut m, b_shdr, MIR_OP_LOAD64(), MIR_TY_I64(), s_slot, 0, 0)
+    let _brs = mir_br_cmp(mut m, b_shdr, MIR_CMP_SLT(), si, ev, b_sbody, b_exit)
+    let saved_sv = ctx.var_names.len()
+    low_var_push(mut ctx, vnm, s_slot, AST_TY_I64(), -1, 0)
+    ctx.cur_blk = b_sbody
+    let _rb_slow = low_block(prog, mut m, mut ctx, body_b)
+    low_var_pop_to(mut ctx, saved_sv)
+    let si2 = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), s_slot, 0, 0)
+    let _wsi2 = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), s_slot, mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), si2, c1), 0)
+    let _js1 = mir_jmp(mut m, ctx.cur_blk, b_shdr)
+
     ctx.cur_blk = b_exit
     true
 }
@@ -1752,9 +2230,10 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
 
     if sk == AST_STMT_FOR() {
         let vnm = prog.str_pool[a]
-        // Try general, precondition-guarded NEON vector lowering for canonical sum & affine-mod push loops!
+        // Try general, precondition-guarded NEON vector & scalar-replaced Vec.push loop lowering!
         if low_try_neon_vec_sum_for(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
         if low_try_neon_affine_push_for(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
+        if low_try_scalar_push_for(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
         let sv = low_expr(prog, mut m, mut ctx, b).vid
         let ev = low_expr(prog, mut m, mut ctx, c).vid
         let slot = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
@@ -2006,6 +2485,22 @@ pub fn low_block(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, bid: i64
             skip_nm = prog.str_pool[prog.expr_a[tail]]
         }
         res = low_expr(prog, mut m, mut ctx, tail)
+        // If returning an already-escaped local container/struct from this block, clone before popping scope!
+        if prog.expr_kind[tail] == AST_EXPR_VAR() && res.vid >= 0 {
+            let tidx = low_var_find(ctx, skip_nm)
+            if tidx >= saved_v && ctx.var_escaped[tidx] != 0 {
+                if low_is_owned_container(res.ty_k) {
+                    var ca = Vec.new(); ca.push(res.vid)
+                    res = low_call_named(prog, mut m, mut ctx, low_clone_name_of(res.ty_k), ca, res.ty_k, -1)
+                } else if res.ty_k == AST_TY_STRUCT() && res.ty_id >= 0 {
+                    let bsz = ast_type_byte_size(prog, res.ty_k, res.ty_id)
+                    let tmp = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
+                    low_emit_value_store(prog, mut m, mut ctx, tmp, res, res.ty_k, res.ty_id)
+                    low_clone_struct_fields(prog, mut m, mut ctx, tmp, res.ty_id)
+                    res.vid = tmp
+                }
+            }
+        }
     }
     low_emit_scope_frees(prog, mut m, mut ctx, saved_v, skip_nm)
     low_var_pop_to(mut ctx, saved_v)
@@ -2065,6 +2560,9 @@ pub fn lower_program_to_mir(prog: AstProgram) -> MirModule {
             var_escaped: Vec.new(),
             loop_brk_blk: Vec.new(),
             loop_cont_blk: Vec.new(),
+            scalar_push_vec_ptr: -1,
+            scalar_push_data: -1,
+            scalar_push_len_slot: -1,
         }
 
         // Bind incoming ABI parameters
@@ -2112,12 +2610,33 @@ pub fn lower_program_to_mir(prog: AstProgram) -> MirModule {
         ctx.body_start_blk = body_b
         ctx.cur_blk = body_b
 
-        // Lower body block
+        // Lower body block (store into `sret` BEFORE popping locals so escaped local tail-exprs clone soundly!)
         let body_bid = prog.fn_body_blk[fid]
-        let res = low_block(prog, mut m, mut ctx, body_bid)
+        let saved_v = ctx.var_names.len()
+        let boff = prog.blk_stmt_off[body_bid]
+        let bcnt = prog.blk_stmt_cnt[body_bid]
+        var bsi: i64 = 0
+        while bsi < bcnt {
+            low_stmt(prog, mut m, mut ctx, prog.pool[boff + bsi])
+            bsi += 1
+        }
+        var res = LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+        var skip_nm = ""
+        let btail = prog.blk_tail[body_bid]
+        if btail >= 0 {
+            if prog.expr_kind[btail] == AST_EXPR_VAR() {
+                skip_nm = prog.str_pool[prog.expr_a[btail]]
+            }
+            res = low_expr(prog, mut m, mut ctx, btail)
+        }
+        let body_live = (m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]))
+        if body_live && ctx.sret_val >= 0 && res.vid >= 0 {
+            low_emit_sret_store(prog, mut m, mut ctx, btail, res, rk, rid)
+        }
+        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, skip_nm)
+        low_var_pop_to(mut ctx, saved_v)
         if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
             if ctx.sret_val >= 0 && res.vid >= 0 {
-                low_emit_sret_store(prog, mut m, mut ctx, prog.blk_tail[body_bid], res, rk, rid)
                 let _r = mir_ret(mut m, ctx.cur_blk, -1)
             } else if rk != AST_TY_VOID() && res.vid >= 0 {
                 let _r = mir_ret(mut m, ctx.cur_blk, res.vid)
