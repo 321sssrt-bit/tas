@@ -197,11 +197,12 @@ fn json_scan_str_slow(p0: i64, end: i64, hex_tbl: i64) -> i64 {
     let vq  = __tas_vdup_16b(34)
     let vb  = __tas_vdup_16b(92)
     let v20 = __tas_vdup_16b(0x20)
-    while end - p >= 16 {
+    let end16 = end - 16
+    while p <= end16 {
         let v = __tas_vload(p)
+        // Signed 0x20 > v matches BOTH control chars (0x00..0x1F) AND non-ASCII UTF-8 (0x80..0xFF) in 1 op!
         let m1 = __tas_vorr(__tas_vcmeq_16b(v, vq), __tas_vcmeq_16b(v, vb))
-        let m2 = __tas_vorr(__tas_vcmhi_16b(v20, v), __tas_vcmlt0_16b(v))
-        let m64 = __tas_vshrn4_u64(__tas_vorr(m1, m2))
+        let m64 = __tas_vshrn4_u64(__tas_vorr(m1, __tas_vcmgt_16b(v20, v)))
         if m64 != 0 {
             p += ushr(ctz(m64), 2)
             let c = __tas_load_u8(p)
@@ -416,6 +417,7 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
 
     var p = buf
     let end = buf + len
+    let end16 = end - 16
     let stack = __tas_alloca(512)
     var sp: i64 = 0
     var root_len: i64 = 0
@@ -464,11 +466,10 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
                 // Inlined NEON fast-path plain-ASCII string scan
                 p += 1
                 var str_done = false
-                while end - p >= 16 {
+                while p <= end16 {
                     let v = __tas_vload(p)
                     let m1 = __tas_vorr(__tas_vcmeq_16b(v, vq), __tas_vcmeq_16b(v, vb))
-                    let m2 = __tas_vorr(__tas_vcmhi_16b(v20, v), __tas_vcmlt0_16b(v))
-                    let m64 = __tas_vshrn4_u64(__tas_vorr(m1, m2))
+                    let m64 = __tas_vshrn4_u64(__tas_vorr(m1, __tas_vcmgt_16b(v20, v)))
                     if m64 != 0 {
                         p += ushr(ctz(m64), 2)
                         if __tas_load_u8(p) == 34 {
@@ -571,17 +572,17 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
                     state = 0
                 }
             } else if c == 116 { // true
-                if end - p >= 4 && __tas_load_u8(p + 1) == 114 && __tas_load_u8(p + 2) == 117 && __tas_load_u8(p + 3) == 101 {
+                if end - p >= 4 && __tas_load_u32(p) == 0x65757274 {
                     p += 4
                     state = 2
                 } else { failed = true; break }
             } else if c == 102 { // false
-                if end - p >= 5 && __tas_load_u8(p + 1) == 97 && __tas_load_u8(p + 2) == 108 && __tas_load_u8(p + 3) == 115 && __tas_load_u8(p + 4) == 101 {
+                if end - p >= 5 && __tas_load_u32(p + 1) == 0x65736C61 {
                     p += 5
                     state = 2
                 } else { failed = true; break }
             } else if c == 110 { // null
-                if end - p >= 4 && __tas_load_u8(p + 1) == 117 && __tas_load_u8(p + 2) == 108 && __tas_load_u8(p + 3) == 108 {
+                if end - p >= 4 && __tas_load_u32(p) == 0x6C6C756E {
                     p += 4
                     state = 2
                 } else { failed = true; break }
@@ -602,11 +603,10 @@ fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
             // Inlined NEON fast-path key scan
             p += 1
             var key_done = false
-            while end - p >= 16 {
+            while p <= end16 {
                 let v = __tas_vload(p)
                 let m1 = __tas_vorr(__tas_vcmeq_16b(v, vq), __tas_vcmeq_16b(v, vb))
-                let m2 = __tas_vorr(__tas_vcmhi_16b(v20, v), __tas_vcmlt0_16b(v))
-                let m64 = __tas_vshrn4_u64(__tas_vorr(m1, m2))
+                let m64 = __tas_vshrn4_u64(__tas_vorr(m1, __tas_vcmgt_16b(v20, v)))
                 if m64 != 0 {
                     p += ushr(ctz(m64), 2)
                     if __tas_load_u8(p) == 34 {

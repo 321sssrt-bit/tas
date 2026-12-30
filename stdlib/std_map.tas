@@ -87,17 +87,17 @@ fn map_rehash(mut m: RtHashMap, new_ng: i64) {
             let sp = old_slots + (i << 4)
             let k = __tas_load_i64(sp)
             let v = __tas_load_i64(sp + 8)
-            var h = k * 0xBF58476D1CE4E5B9
-            h = h ^ ushr(h, 32)
-            let h2 = h & 0x7F
+            let h = k * 0xBF58476D1CE4E5B9
+            let h2 = (h ^ ushr(h, 32)) & 0x7F
             var g = umulh(h, new_ng)
             while true {
                 let gv = __tas_vload(new_ctrl + (g << 4))
                 let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
                 if em != 0 {
-                    let idx = (g << 4) + ushr(ctz(em), 2)
+                    let tz = ctz(em)
+                    let idx = (g << 4) + ushr(tz, 2)
                     __tas_store_u8(new_ctrl + idx, h2)
-                    let dsp = new_slots + (idx << 4)
+                    let dsp = new_slots + (g << 8) + (tz << 2)
                     __tas_store_i64(dsp, k)
                     __tas_store_i64(dsp + 8, v)
                     nm.len += 1
@@ -127,57 +127,56 @@ fn map_rehash_auto(mut m: RtHashMap) {
     map_rehash(mut m, ng)
 }
 
-pub fn __tas_map_insert(mut m: RtHashMap, k: i64, v: i64) {
-    if m.growth_left == 0 {
-        map_rehash_auto(mut m)
-    }
-    var h = k * 0xBF58476D1CE4E5B9
-    h = h ^ ushr(h, 32)
-    let h2 = h & 0x7F
+fn map_insert_rehash(mut m: RtHashMap, k: i64, v: i64) {
+    map_rehash_auto(mut m)
+    __tas_map_insert(mut m, k, v)
+}
+
+// Cold multi-group probe helper (called via tail-call ONLY when initial group has zero 0x80 EMPTY slots)
+fn map_insert_probe(mut m: RtHashMap, k: i64, v: i64, g0: i64, h2: i64, fa0: i64) {
     let ng = m.num_groups
     let ctrl = m.ctrl
     let slots = m.slots
-    var g = umulh(h, ng)
     let vh2 = __tas_vdup_16b(h2)
     let v80 = __tas_vdup_16b(0x80)
-    var first_avail: i64 = -1
+    var g = g0
+    var first_avail = fa0
     while true {
         let goff = g << 4
         let gv = __tas_vload(ctrl + goff)
+        let gslots = slots + (g << 8)
         var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
         while eq != 0 {
             let tz = ctz(eq)
-            let idx = goff + ushr(tz, 2)
-            let sp = slots + (idx << 4)
+            let sp = gslots + (tz << 2)
             if __tas_load_i64(sp) == k {
                 __tas_store_i64(sp + 8, v)
                 return
             }
             eq = eq ^ (15 << tz)
         }
-        if first_avail < 0 {
-            let av = __tas_vshrn4_u64(__tas_vcmlt0_16b(gv))
-            if av != 0 {
-                first_avail = goff + ushr(ctz(av), 2)
-                if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 {
-                    if __tas_load_u8(ctrl + first_avail) == 0x80 { m.growth_left -= 1 }
-                    __tas_store_u8(ctrl + first_avail, h2)
-                    let sp = slots + (first_avail << 4)
-                    __tas_store_i64(sp, k)
-                    __tas_store_i64(sp + 8, v)
-                    m.len += 1
-                    return
-                }
-            }
-        } else {
-            if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 {
-                if __tas_load_u8(ctrl + first_avail) == 0x80 { m.growth_left -= 1 }
+        let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
+        if em != 0 {
+            if first_avail < 0 {
+                let tz = ctz(em)
+                __tas_store_u8(ctrl + goff + ushr(tz, 2), h2)
+                let sp = gslots + (tz << 2)
+                __tas_store_i64(sp, k)
+                __tas_store_i64(sp + 8, v)
+                m.growth_left -= 1
+            } else {
                 __tas_store_u8(ctrl + first_avail, h2)
                 let sp = slots + (first_avail << 4)
                 __tas_store_i64(sp, k)
                 __tas_store_i64(sp + 8, v)
-                m.len += 1
-                return
+            }
+            m.len += 1
+            return
+        }
+        if first_avail < 0 {
+            let av = __tas_vshrn4_u64(__tas_vcmlt0_16b(gv))
+            if av != 0 {
+                first_avail = goff + ushr(ctz(av), 2)
             }
         }
         g += 1
@@ -185,32 +184,83 @@ pub fn __tas_map_insert(mut m: RtHashMap, k: i64, v: i64) {
     }
 }
 
+// Pure zero-frame leaf fast-path: handles Group 0 inline with ZERO stack frame & ZERO callee-saves!
+// Invariant: remove() only writes 0xFE when a group has zero 0x80 bytes, so when Group 0 has
+// em != 0 it has ZERO tombstones — insert directly into EMPTY slot without vcmlt0 or ldrb!
+pub fn __tas_map_insert(mut m: RtHashMap, k: i64, v: i64) {
+    let cur_len = m.len
+    let gl = m.growth_left
+    if gl == 0 {
+        map_insert_rehash(mut m, k, v)
+        return
+    }
+    let h = k * 0xBF58476D1CE4E5B9
+    let ng = m.num_groups
+    let g = umulh(h, ng)
+    let h2 = (h ^ ushr(h, 32)) & 0x7F
+    let ctrl = m.ctrl
+    let slots = m.slots
+    let cgrp = ctrl + (g << 4)
+    let gv = __tas_vload(cgrp)
+    let gslots = slots + (g << 8)
+    let vh2 = __tas_vdup_16b(h2)
+    let v80 = __tas_vdup_16b(0x80)
+    // Issue both NEON comparisons back-to-back so `em` latency overlaps completely with `eq`!
+    var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
+    let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
+    while eq != 0 {
+        let tz = ctz(eq)
+        let sp = gslots + (tz << 2)
+        if __tas_load_i64(sp) == k {
+            __tas_store_i64(sp + 8, v)
+            return
+        }
+        eq = eq ^ (15 << tz)
+    }
+    if em != 0 {
+        let tz = ctz(em)
+        __tas_store_u8(cgrp + ushr(tz, 2), h2)
+        let sp = gslots + (tz << 2)
+        __tas_store_i64(sp, k)
+        __tas_store_i64(sp + 8, v)
+        m.len = cur_len + 1
+        m.growth_left = gl - 1
+        return
+    }
+    var fa: i64 = -1
+    let av = __tas_vshrn4_u64(__tas_vcmlt0_16b(gv))
+    if av != 0 {
+        fa = (g << 4) + ushr(ctz(av), 2)
+    }
+    var g1 = g + 1
+    if g1 == ng { g1 = 0 }
+    map_insert_probe(mut m, k, v, g1, h2, fa)
+    return
+}
+
 // Pure leaf function (zero bl -> zero stack frame, zero callee-saves!)
 pub fn __tas_map_get_or(m: RtHashMap, k: i64, def: i64) -> i64 {
     let ng = m.num_groups
     if ng == 0 { return def }
-    var h = k * 0xBF58476D1CE4E5B9
-    h = h ^ ushr(h, 32)
-    let h2 = h & 0x7F
+    let h = k * 0xBF58476D1CE4E5B9
+    var g = umulh(h, ng)
+    let h2 = (h ^ ushr(h, 32)) & 0x7F
     let ctrl = m.ctrl
     let slots = m.slots
-    var g = umulh(h, ng)
     let vh2 = __tas_vdup_16b(h2)
-    let v80 = __tas_vdup_16b(0x80)
     while true {
-        let goff = g << 4
-        let gv = __tas_vload(ctrl + goff)
+        let gv = __tas_vload(ctrl + (g << 4))
+        let gslots = slots + (g << 8)
         var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
         while eq != 0 {
             let tz = ctz(eq)
-            let idx = goff + ushr(tz, 2)
-            let sp = slots + (idx << 4)
+            let sp = gslots + (tz << 2)
             if __tas_load_i64(sp) == k {
                 return __tas_load_i64(sp + 8)
             }
             eq = eq ^ (15 << tz)
         }
-        if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 { return def }
+        if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(0x80))) != 0 { return def }
         g += 1
         if g == ng { g = 0 }
     }
@@ -225,27 +275,24 @@ pub fn __tas_map_get(m: RtHashMap, k: i64) -> i64 {
 pub fn __tas_map_contains(m: RtHashMap, k: i64) -> bool {
     let ng = m.num_groups
     if ng == 0 { return false }
-    var h = k * 0xBF58476D1CE4E5B9
-    h = h ^ ushr(h, 32)
-    let h2 = h & 0x7F
+    let h = k * 0xBF58476D1CE4E5B9
+    var g = umulh(h, ng)
+    let h2 = (h ^ ushr(h, 32)) & 0x7F
     let ctrl = m.ctrl
     let slots = m.slots
-    var g = umulh(h, ng)
     let vh2 = __tas_vdup_16b(h2)
-    let v80 = __tas_vdup_16b(0x80)
     while true {
-        let goff = g << 4
-        let gv = __tas_vload(ctrl + goff)
+        let gv = __tas_vload(ctrl + (g << 4))
+        let gslots = slots + (g << 8)
         var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
         while eq != 0 {
             let tz = ctz(eq)
-            let idx = goff + ushr(tz, 2)
-            if __tas_load_i64(slots + (idx << 4)) == k {
+            if __tas_load_i64(gslots + (tz << 2)) == k {
                 return true
             }
             eq = eq ^ (15 << tz)
         }
-        if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 { return false }
+        if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(0x80))) != 0 { return false }
         g += 1
         if g == ng { g = 0 }
     }
@@ -260,34 +307,35 @@ pub fn __tas_map_has(m: RtHashMap, k: i64) -> bool {
 pub fn __tas_map_remove(mut m: RtHashMap, k: i64) -> bool {
     let ng = m.num_groups
     if ng == 0 { return false }
-    var h = k * 0xBF58476D1CE4E5B9
-    h = h ^ ushr(h, 32)
-    let h2 = h & 0x7F
+    let h = k * 0xBF58476D1CE4E5B9
+    var g = umulh(h, ng)
+    let h2 = (h ^ ushr(h, 32)) & 0x7F
     let ctrl = m.ctrl
     let slots = m.slots
-    var g = umulh(h, ng)
     let vh2 = __tas_vdup_16b(h2)
     let v80 = __tas_vdup_16b(0x80)
     while true {
-        let goff = g << 4
-        let gv = __tas_vload(ctrl + goff)
+        let cgrp = ctrl + (g << 4)
+        let gv = __tas_vload(cgrp)
+        let gslots = slots + (g << 8)
         var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
+        let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
         while eq != 0 {
             let tz = ctz(eq)
-            let idx = goff + ushr(tz, 2)
-            if __tas_load_i64(slots + (idx << 4)) == k {
-                if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 {
-                    __tas_store_u8(ctrl + idx, 0x80)
+            if __tas_load_i64(gslots + (tz << 2)) == k {
+                let slot_ctrl = cgrp + ushr(tz, 2)
+                if em != 0 {
+                    __tas_store_u8(slot_ctrl, 0x80)
                     m.growth_left += 1
                 } else {
-                    __tas_store_u8(ctrl + idx, 0xFE)
+                    __tas_store_u8(slot_ctrl, 0xFE)
                 }
                 m.len -= 1
                 return true
             }
             eq = eq ^ (15 << tz)
         }
-        if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80)) != 0 { return false }
+        if em != 0 { return false }
         g += 1
         if g == ng { g = 0 }
     }

@@ -1,10 +1,9 @@
-// TAS Route B — BinaryHeap (Max-Heap, 0-based 64B-aligned 4-ary Floyd + branchless csel + prefetch)
+// TAS Route B — BinaryHeap (Max-Heap, 0-based 128B-grandchild-aligned 4-ary Floyd + branchless csel)
 //
 // Exact 24B ABI layout matching docs/NATIVE_BACKEND_SPEC.md:
-//   0: data (ptr = raw + 56, so data[1] is 64B-aligned -> all 4-child groups 32B-aligned!)
+//   0: data (ptr = raw + 88: every 4-child group is 32B-aligned, every 16-grandchild block is 128B-aligned = 2 cache lines!)
 //   8: len
 //  16: cap
-// Hot push/pop loops use << 3 shifts (zero 3-cycle madd) and minimal live registers.
 
 use "rt_alloc.tas"
 
@@ -16,18 +15,20 @@ pub struct RtBinaryHeap {
 
 fn heap_alloc_buf(cap: i64) -> i64 {
     if cap < 0 || cap > (1 << 57) { __tas_trap_oom() }
-    let bytes = (cap + 16) << 3
-    var align: i64 = 64
+    let bytes = (cap + 24) << 3
+    var align: i64 = 128
     let two_mb: i64 = 2097152
     if bytes >= two_mb { align = two_mb }
     let raw = __tas_alloc_aligned(bytes, align)
-    // Shift by +7 i64s (+56 bytes) so &data[1] is 64B-aligned
-    raw + 56
+    // Shift by +11 i64s (+88 bytes):
+    //   &data[4*i + 1]  = raw + 96  + 32*i  (32B-aligned -> 1 cache line)
+    //   &data[16*i + 5] = raw + 128 + 128*i (128B-aligned -> 2 exact cache lines)
+    raw + 88
 }
 
 fn heap_free_buf(data: i64) {
     if data != 0 {
-        __tas_free(data - 56)
+        __tas_free(data - 88)
     }
 }
 
@@ -74,10 +75,27 @@ fn heap_grow(mut h: RtBinaryHeap) {
     h.cap = nc
 }
 
+fn heap_push_slow(mut h: RtBinaryHeap, val: i64) {
+    heap_grow(mut h)
+    var i = h.len
+    let d = h.data
+    h.len = i + 1
+    while i > 0 {
+        let p = ushr(i - 1, 2)
+        let pv = __tas_load_i64(d + (p << 3))
+        if pv >= val { break }
+        __tas_store_i64(d + (i << 3), pv)
+        i = p
+    }
+    __tas_store_i64(d + (i << 3), val)
+}
+
+// Pure leaf fast-path (tail-calls heap_push_slow on grow -> zero stack frame, zero callee-saves!)
 pub fn __tas_heap_push(mut h: RtBinaryHeap, val: i64) {
     var i = h.len
     if i == h.cap {
-        heap_grow(mut h)
+        heap_push_slow(mut h, val)
+        return
     }
     let d = h.data
     h.len = i + 1
@@ -108,66 +126,91 @@ pub fn __tas_heap_pop(mut h: RtBinaryHeap) -> i64 {
     let n = n0 - 1
     h.len = n
     if n == 0 { return top }
-    let last = __tas_load_i64(d + (n << 3))
-    var i: i64 = 0
-    let limit = ushr(n - 1, 2)
+    let d1 = d + 8
+    let d5 = d + 40
+    var cp = d1
 
-    // Floyd bottom-up sift-down through full 4-child groups with branchless csel + grandchild prefetch
-    while i < limit {
-        let c0 = (i << 2) + 1
-        let gc = (c0 << 2) + 1
-        if gc + 8 < n {
-            let gcp = d + (gc << 3)
+    // Pointer-chasing 4-ary Floyd sift-down (zero-frame leaf!):
+    //   cp = d1 + 32*i = &d[4*i + 1] (ready at cycle 0 -> double ldp issues immediately!)
+    //   off = cp - d1 = 32*i
+    //   gcp = d5 + (off << 2) = &d[16*i + 5] (128B-aligned = 2 exact cache lines, AND next-iter cp base!)
+    //   csel tournament directly selects next `cp` from {gcp, gcp+32, gcp+64, gcp+96}!
+    if n > 20 {
+        let pf_end = d1 + (ushr(n - 21, 4) << 5)
+        while cp < pf_end {
+            let off = cp - d1
+            let gcp = d5 + (off << 2)
+            let g2 = gcp + 64
             __tas_prfm_read(gcp)
-            __tas_prfm_read(gcp + 64)
+            __tas_prfm_read(g2)
+            let v0 = __tas_load_i64(cp)
+            let v1 = __tas_load_i64(cp + 8)
+            let m0 = __tas_csel_gt(v1, v0, v1, v0)
+            let b0 = __tas_csel_gt(v1, v0, gcp + 32, gcp)
+            let v2 = __tas_load_i64(cp + 16)
+            let v3 = __tas_load_i64(cp + 24)
+            let m1 = __tas_csel_gt(v3, v2, v3, v2)
+            let b1 = __tas_csel_gt(v3, v2, g2 + 32, g2)
+            let mv = __tas_csel_gt(m1, m0, m1, m0)
+            let ncp = __tas_csel_gt(m1, m0, b1, b0)
+            __tas_store_i64(d1 + ushr(off, 2) - 8, mv)
+            cp = ncp
         }
-        let cp = d + (c0 << 3)
+    }
+
+    // Remaining full 4-child groups (small heaps or bottom 1-2 levels)
+    let lim_end = d1 + (ushr(n - 1, 2) << 5)
+    while cp < lim_end {
+        let off = cp - d1
+        let gcp = d5 + (off << 2)
+        let g2 = gcp + 64
         let v0 = __tas_load_i64(cp)
         let v1 = __tas_load_i64(cp + 8)
         let m0 = __tas_csel_gt(v1, v0, v1, v0)
-        let b0 = __tas_csel_gt(v1, v0, c0 + 1, c0)
-
+        let b0 = __tas_csel_gt(v1, v0, gcp + 32, gcp)
         let v2 = __tas_load_i64(cp + 16)
         let v3 = __tas_load_i64(cp + 24)
         let m1 = __tas_csel_gt(v3, v2, v3, v2)
-        let b1 = __tas_csel_gt(v3, v2, c0 + 3, c0 + 2)
-
+        let b1 = __tas_csel_gt(v3, v2, g2 + 32, g2)
         let mv = __tas_csel_gt(m1, m0, m1, m0)
-        let best = __tas_csel_gt(m1, m0, b1, b0)
-        __tas_store_i64(d + (i << 3), mv)
-        i = best
+        let ncp = __tas_csel_gt(m1, m0, b1, b0)
+        __tas_store_i64(d1 + ushr(off, 2) - 8, mv)
+        cp = ncp
     }
 
+    let db = d1 - 8
+    var i = ushr(cp - d1, 5)
     // Handle partial last group (< 4 children)
     let c0 = (i << 2) + 1
     if c0 < n {
-        let cp = d + (c0 << 3)
+        let pcp = db + (c0 << 3)
         var best = c0
-        var mv = __tas_load_i64(cp)
+        var mv = __tas_load_i64(pcp)
         if c0 + 1 < n {
-            let v1 = __tas_load_i64(cp + 8)
+            let v1 = __tas_load_i64(pcp + 8)
             if v1 > mv { mv = v1; best = c0 + 1 }
         }
         if c0 + 2 < n {
-            let v2 = __tas_load_i64(cp + 16)
+            let v2 = __tas_load_i64(pcp + 16)
             if v2 > mv { mv = v2; best = c0 + 2 }
         }
         if c0 + 3 < n {
-            let v3 = __tas_load_i64(cp + 24)
+            let v3 = __tas_load_i64(pcp + 24)
             if v3 > mv { mv = v3; best = c0 + 3 }
         }
-        __tas_store_i64(d + (i << 3), mv)
+        __tas_store_i64(db + (i << 3), mv)
         i = best
     }
 
-    // Short Floyd sift-up for `last`
+    // Short Floyd sift-up for `last` (d[n] is untouched by sift-down, so loading here keeps sift-down 0-frame!)
+    let last = __tas_load_i64(db + (n << 3))
     while i > 0 {
         let p = ushr(i - 1, 2)
-        let pv = __tas_load_i64(d + (p << 3))
+        let pv = __tas_load_i64(db + (p << 3))
         if pv >= last { break }
-        __tas_store_i64(d + (i << 3), pv)
+        __tas_store_i64(db + (i << 3), pv)
         i = p
     }
-    __tas_store_i64(d + (i << 3), last)
+    __tas_store_i64(db + (i << 3), last)
     top
 }

@@ -34,7 +34,21 @@ fn sort_lsd_12_12(a: i64, n: i64, tmp: i64) {
     __tas_memzero(c1, 16384)
 
     let a_end = a + (n << 3)
+    let a_end16 = a_end - 16
     var pa = a
+    while pa <= a_end16 {
+        let u0 = __tas_load_i64(pa)
+        let u1 = __tas_load_i64(pa + 8)
+        let p00 = c0 + ((u0 & 4095) << 2)
+        __tas_store_u32(p00, __tas_load_u32(p00) + 1)
+        let p10 = c1 + ((ushr(u0, 12) & 4095) << 2)
+        __tas_store_u32(p10, __tas_load_u32(p10) + 1)
+        let p01 = c0 + ((u1 & 4095) << 2)
+        __tas_store_u32(p01, __tas_load_u32(p01) + 1)
+        let p11 = c1 + ((ushr(u1, 12) & 4095) << 2)
+        __tas_store_u32(p11, __tas_load_u32(p11) + 1)
+        pa += 16
+    }
     while pa < a_end {
         let u = __tas_load_i64(pa)
         let p0 = c0 + ((u & 4095) << 2)
@@ -46,18 +60,40 @@ fn sort_lsd_12_12(a: i64, n: i64, tmp: i64) {
 
     var s0: i64 = 0
     var s1: i64 = 0
-    var k: i64 = 0
-    while k < 16384 {
-        let t0 = __tas_load_u32(c0 + k)
-        __tas_store_u32(c0 + k, s0)
-        s0 += t0
-        let t1 = __tas_load_u32(c1 + k)
-        __tas_store_u32(c1 + k, s1)
-        s1 += t1
-        k += 4
+    var q0 = c0
+    var q1 = c1
+    let q0_end = c0 + 16384
+    while q0 < q0_end {
+        let t00 = __tas_load_u32(q0)
+        __tas_store_u32(q0, s0)
+        s0 += t00
+        let t01 = __tas_load_u32(q0 + 4)
+        __tas_store_u32(q0 + 4, s0)
+        s0 += t01
+        let t10 = __tas_load_u32(q1)
+        __tas_store_u32(q1, s1)
+        s1 += t10
+        let t11 = __tas_load_u32(q1 + 4)
+        __tas_store_u32(q1 + 4, s1)
+        s1 += t11
+        q0 += 8
+        q1 += 8
     }
 
     pa = a
+    while pa <= a_end16 {
+        let x0 = __tas_load_i64(pa)
+        let x1 = __tas_load_i64(pa + 8)
+        let cp0 = c0 + ((x0 & 4095) << 2)
+        let pos0 = __tas_load_u32(cp0)
+        __tas_store_u32(cp0, pos0 + 1)
+        __tas_store_i64(tmp + (pos0 << 3), x0)
+        let cp1 = c0 + ((x1 & 4095) << 2)
+        let pos1 = __tas_load_u32(cp1)
+        __tas_store_u32(cp1, pos1 + 1)
+        __tas_store_i64(tmp + (pos1 << 3), x1)
+        pa += 16
+    }
     while pa < a_end {
         let x = __tas_load_i64(pa)
         let cp = c0 + ((x & 4095) << 2)
@@ -68,7 +104,21 @@ fn sort_lsd_12_12(a: i64, n: i64, tmp: i64) {
     }
 
     let tmp_end = tmp + (n << 3)
+    let tmp_end16 = tmp_end - 16
     var pt = tmp
+    while pt <= tmp_end16 {
+        let x0 = __tas_load_i64(pt)
+        let x1 = __tas_load_i64(pt + 8)
+        let cp0 = c1 + ((ushr(x0, 12) & 4095) << 2)
+        let pos0 = __tas_load_u32(cp0)
+        __tas_store_u32(cp0, pos0 + 1)
+        __tas_store_i64(a + (pos0 << 3), x0)
+        let cp1 = c1 + ((ushr(x1, 12) & 4095) << 2)
+        let pos1 = __tas_load_u32(cp1)
+        __tas_store_u32(cp1, pos1 + 1)
+        __tas_store_i64(a + (pos1 << 3), x1)
+        pt += 16
+    }
     while pt < tmp_end {
         let x = __tas_load_i64(pt)
         let cp = c1 + ((ushr(x, 12) & 4095) << 2)
@@ -252,15 +302,17 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
         __tas_store_i64(dst_buf + (c << 3), x)
         c += 1
         if c == 32 {
-            // Inlined 256B NEON copy (zero function call)
-            let wp = a + (wblk << 8)
-            var co: i64 = 0
-            while co < 256 {
-                __tas_vstore(wp + co,      __tas_vload(dst_buf + co))
-                __tas_vstore(wp + co + 16, __tas_vload(dst_buf + co + 16))
-                __tas_vstore(wp + co + 32, __tas_vload(dst_buf + co + 32))
-                __tas_vstore(wp + co + 48, __tas_vload(dst_buf + co + 48))
-                co += 64
+            // Inlined 256B NEON copy (pointer-walk: zero repeated base+off adds)
+            var wp = a + (wblk << 8)
+            var rp = dst_buf
+            let wp_end = wp + 256
+            while wp < wp_end {
+                __tas_vstore(wp,      __tas_vload(rp))
+                __tas_vstore(wp + 16, __tas_vload(rp + 16))
+                __tas_vstore(wp + 32, __tas_vload(rp + 32))
+                __tas_vstore(wp + 48, __tas_vload(rp + 48))
+                wp += 64
+                rp += 64
             }
             __tas_store_u8(owner + wblk, d)
             wblk += 1
@@ -300,35 +352,42 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
             var cp = ba
             var np = bb
             let pos_p = a + (pos << 8)
-            var co: i64 = 0
-            while co < 256 {
-                __tas_vstore(cp + co,      __tas_vload(pos_p + co))
-                __tas_vstore(cp + co + 16, __tas_vload(pos_p + co + 16))
-                __tas_vstore(cp + co + 32, __tas_vload(pos_p + co + 32))
-                __tas_vstore(cp + co + 48, __tas_vload(pos_p + co + 48))
-                co += 64
+            var sp0 = pos_p
+            var dp0 = cp
+            let dp0_end = cp + 256
+            while dp0 < dp0_end {
+                __tas_vstore(dp0,      __tas_vload(sp0))
+                __tas_vstore(dp0 + 16, __tas_vload(sp0 + 16))
+                __tas_vstore(dp0 + 32, __tas_vload(sp0 + 32))
+                __tas_vstore(dp0 + 48, __tas_vload(sp0 + 48))
+                dp0 += 64
+                sp0 += 64
             }
             while true {
                 let dsto = dst << 3
                 let tgt = __tas_load_i64(bcur + dsto)
                 __tas_store_i64(bcur + dsto, tgt + 1)
                 let ndst = __tas_load_u8(owner + tgt)
-                let tgt_p = a + (tgt << 8)
-                co = 0
-                while co < 256 {
-                    let v0 = __tas_vload(tgt_p + co)
-                    let v1 = __tas_vload(tgt_p + co + 16)
-                    let v2 = __tas_vload(tgt_p + co + 32)
-                    let v3 = __tas_vload(tgt_p + co + 48)
-                    __tas_vstore(tgt_p + co,      __tas_vload(cp + co))
-                    __tas_vstore(tgt_p + co + 16, __tas_vload(cp + co + 16))
-                    __tas_vstore(tgt_p + co + 32, __tas_vload(cp + co + 32))
-                    __tas_vstore(tgt_p + co + 48, __tas_vload(cp + co + 48))
-                    __tas_vstore(np + co,      v0)
-                    __tas_vstore(np + co + 16, v1)
-                    __tas_vstore(np + co + 32, v2)
-                    __tas_vstore(np + co + 48, v3)
-                    co += 64
+                var tp = a + (tgt << 8)
+                var c2 = cp
+                var n2 = np
+                let tp_end = tp + 256
+                while tp < tp_end {
+                    let v0 = __tas_vload(tp)
+                    let v1 = __tas_vload(tp + 16)
+                    let v2 = __tas_vload(tp + 32)
+                    let v3 = __tas_vload(tp + 48)
+                    __tas_vstore(tp,      __tas_vload(c2))
+                    __tas_vstore(tp + 16, __tas_vload(c2 + 16))
+                    __tas_vstore(tp + 32, __tas_vload(c2 + 32))
+                    __tas_vstore(tp + 48, __tas_vload(c2 + 48))
+                    __tas_vstore(n2,      v0)
+                    __tas_vstore(n2 + 16, v1)
+                    __tas_vstore(n2 + 32, v2)
+                    __tas_vstore(n2 + 48, v3)
+                    tp += 64
+                    c2 += 64
+                    n2 += 64
                 }
                 __tas_store_u8(owner + tgt, dst)
                 let sw = cp
@@ -337,13 +396,16 @@ fn sort_ips4o_128_31bit(a: i64, n: i64) {
                 dst = ndst
                 if dst == d { break }
             }
-            co = 0
-            while co < 256 {
-                __tas_vstore(pos_p + co,      __tas_vload(cp + co))
-                __tas_vstore(pos_p + co + 16, __tas_vload(cp + co + 16))
-                __tas_vstore(pos_p + co + 32, __tas_vload(cp + co + 32))
-                __tas_vstore(pos_p + co + 48, __tas_vload(cp + co + 48))
-                co += 64
+            var sp1 = cp
+            var dp1 = pos_p
+            let dp1_end = pos_p + 256
+            while dp1 < dp1_end {
+                __tas_vstore(dp1,      __tas_vload(sp1))
+                __tas_vstore(dp1 + 16, __tas_vload(sp1 + 16))
+                __tas_vstore(dp1 + 32, __tas_vload(sp1 + 32))
+                __tas_vstore(dp1 + 48, __tas_vload(sp1 + 48))
+                dp1 += 64
+                sp1 += 64
             }
             __tas_store_u8(owner + pos, d)
             __tas_store_i64(bcur + doff, pos + 1)
@@ -408,18 +470,48 @@ pub fn __tas_sort_i64(mut v: RtVec) {
     }
     let first = __tas_load_i64(a)
     var diff: i64 = 0
-    var sorted = true
     var prev = first
     var pa = a + 8
     let a_end = a + (n << 3)
     while pa < a_end {
         let cur = __tas_load_i64(pa)
-        if cur < prev { sorted = false }
-        prev = cur
         diff = diff | (cur ^ first)
+        if cur < prev {
+            pa += 8
+            break
+        }
+        prev = cur
         pa += 8
     }
-    if sorted || diff == 0 { return }
+    if pa == a_end && __tas_load_i64(a_end - 8) >= prev {
+        // Already sorted (if we broke on the very last element, cur < prev was true so prev > last)
+        return
+    }
+    // 4-way NEON diff-OR scan (64B/iter) over remaining unsorted tail
+    let a_end64 = a_end - 64
+    if pa <= a_end64 {
+        let vf = __tas_vdup_2d(first)
+        var vd0 = __tas_vdup_2d(0)
+        var vd1 = __tas_vdup_2d(0)
+        var vd2 = __tas_vdup_2d(0)
+        var vd3 = __tas_vdup_2d(0)
+        while pa <= a_end64 {
+            vd0 = __tas_vorr(vd0, __tas_veor(__tas_vload(pa), vf))
+            vd1 = __tas_vorr(vd1, __tas_veor(__tas_vload(pa + 16), vf))
+            vd2 = __tas_vorr(vd2, __tas_veor(__tas_vload(pa + 32), vf))
+            vd3 = __tas_vorr(vd3, __tas_veor(__tas_vload(pa + 48), vf))
+            pa += 64
+        }
+        let vd = __tas_vorr(__tas_vorr(vd0, vd1), __tas_vorr(vd2, vd3))
+        let dbuf = __tas_alloca(16)
+        __tas_vstore(dbuf, vd)
+        diff = diff | __tas_load_i64(dbuf) | __tas_load_i64(dbuf + 8)
+    }
+    while pa < a_end {
+        diff = diff | (__tas_load_i64(pa) ^ first)
+        pa += 8
+    }
+    if diff == 0 { return }
 
     if ushr(diff, 31) == 0 && n > 65536 {
         sort_ips4o_128_31bit(a, n)

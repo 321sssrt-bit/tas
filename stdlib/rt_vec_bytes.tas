@@ -85,17 +85,26 @@ pub fn __tas_vec_grow(mut v: RtVec, need: i64) {
 }
 
 pub fn __tas_vec_reserve(mut v: RtVec, need: i64) {
-    if need > v.cap {
+    if ugt(need, v.cap) {
         __tas_vec_grow(mut v, need)
+        return
     }
+}
+
+fn vec_push_slow(mut v: RtVec, x: i64) {
+    let l = v.len
+    var need: i64 = 16
+    if v.cap > 0 { need = v.cap + 1 }
+    __tas_vec_grow(mut v, need)
+    __tas_store_i64(v.data + (l << 3), x)
+    v.len = l + 1
 }
 
 pub fn __tas_vec_push(mut v: RtVec, x: i64) {
     let l = v.len
     if l == v.cap {
-        var need: i64 = 16
-        if v.cap > 0 { need = v.cap + 1 }
-        __tas_vec_grow(mut v, need)
+        vec_push_slow(mut v, x)
+        return
     }
     __tas_store_i64(v.data + (l << 3), x)
     v.len = l + 1
@@ -185,17 +194,27 @@ pub fn __tas_bytes_grow(mut b: RtBytes, need: i64) {
 }
 
 pub fn __tas_bytes_reserve(mut b: RtBytes, need: i64) {
-    if need > b.cap {
+    if ugt(need, b.cap) {
         __tas_bytes_grow(mut b, need)
+        return
     }
 }
 
+fn bytes_push_slow(mut b: RtBytes, x: i64) {
+    let l = b.len
+    __tas_bytes_grow(mut b, l + 1)
+    __tas_store_u8(b.data + l, x & 255)
+    b.len = l + 1
+}
+
 pub fn __tas_bytes_push(mut b: RtBytes, x: i64) {
-    if b.len == b.cap {
-        __tas_bytes_grow(mut b, b.len + 1)
+    let l = b.len
+    if l == b.cap {
+        bytes_push_slow(mut b, x)
+        return
     }
-    __tas_store_u8(b.data + b.len, x & 255)
-    b.len += 1
+    __tas_store_u8(b.data + l, x & 255)
+    b.len = l + 1
 }
 
 pub fn __tas_bytes_push_u32_le(mut b: RtBytes, v: i64) {

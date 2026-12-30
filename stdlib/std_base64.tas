@@ -107,10 +107,13 @@ pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
     let sp_end = src + len - 48
     while sp <= sp_end {
         __tas_vld3(sp, mut in0, mut in1, mut in2)
-        let e0 = __tas_vushr_16b(in0, 2)
-        let e1 = __tas_vand(__tas_vorr(__tas_vshl_16b(in0, 4), __tas_vushr_16b(in1, 4)), m3f)
-        let e2 = __tas_vand(__tas_vorr(__tas_vshl_16b(in1, 2), __tas_vushr_16b(in2, 6)), m3f)
-        let e3 = __tas_vand(in2, m3f)
+        let r0 = in0
+        let r1 = in1
+        let r2 = in2
+        let e0 = __tas_vushr_16b(r0, 2)
+        let e1 = __tas_vand(__tas_vorr(__tas_vshl_16b(r0, 4), __tas_vushr_16b(r1, 4)), m3f)
+        let e2 = __tas_vand(__tas_vorr(__tas_vshl_16b(r1, 2), __tas_vushr_16b(r2, 6)), m3f)
+        let e3 = __tas_vand(r2, m3f)
 
         let idx0 = __tas_vsub_16b(__tas_vqsub_16b(e0, v51), __tas_vcmhi_16b(e0, v25))
         let o0 = __tas_vadd_16b(e0, __tas_vtbl1(off_lut, idx0))
@@ -201,26 +204,30 @@ pub fn __tas_base64_decode(b: RtBytes) -> RtBytes {
 
     while sp <= sp_end {
         __tas_vld4(sp, mut c0, mut c1, mut c2, mut c3)
+        let r0 = c0
+        let r1 = c1
+        let r2 = c2
+        let r3 = c3
 
-        let hi0 = __tas_vushr_16b(c0, 4)
-        let lo0 = __tas_vand(c0, v0f)
+        let hi0 = __tas_vushr_16b(r0, 4)
+        let lo0 = __tas_vand(r0, v0f)
         err_acc = __tas_vorr(err_acc, __tas_vand(__tas_vtbl1(lo_lut, lo0), __tas_vtbl1(hi_lut, hi0)))
-        let d0 = __tas_vadd_16b(c0, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi0, __tas_vcmeq_16b(c0, v2f))))
+        let d0 = __tas_vadd_16b(r0, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi0, __tas_vcmeq_16b(r0, v2f))))
 
-        let hi1 = __tas_vushr_16b(c1, 4)
-        let lo1 = __tas_vand(c1, v0f)
+        let hi1 = __tas_vushr_16b(r1, 4)
+        let lo1 = __tas_vand(r1, v0f)
         err_acc = __tas_vorr(err_acc, __tas_vand(__tas_vtbl1(lo_lut, lo1), __tas_vtbl1(hi_lut, hi1)))
-        let d1 = __tas_vadd_16b(c1, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi1, __tas_vcmeq_16b(c1, v2f))))
+        let d1 = __tas_vadd_16b(r1, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi1, __tas_vcmeq_16b(r1, v2f))))
 
-        let hi2 = __tas_vushr_16b(c2, 4)
-        let lo2 = __tas_vand(c2, v0f)
+        let hi2 = __tas_vushr_16b(r2, 4)
+        let lo2 = __tas_vand(r2, v0f)
         err_acc = __tas_vorr(err_acc, __tas_vand(__tas_vtbl1(lo_lut, lo2), __tas_vtbl1(hi_lut, hi2)))
-        let d2 = __tas_vadd_16b(c2, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi2, __tas_vcmeq_16b(c2, v2f))))
+        let d2 = __tas_vadd_16b(r2, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi2, __tas_vcmeq_16b(r2, v2f))))
 
-        let hi3 = __tas_vushr_16b(c3, 4)
-        let lo3 = __tas_vand(c3, v0f)
+        let hi3 = __tas_vushr_16b(r3, 4)
+        let lo3 = __tas_vand(r3, v0f)
         err_acc = __tas_vorr(err_acc, __tas_vand(__tas_vtbl1(lo_lut, lo3), __tas_vtbl1(hi_lut, hi3)))
-        let d3 = __tas_vadd_16b(c3, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi3, __tas_vcmeq_16b(c3, v2f))))
+        let d3 = __tas_vadd_16b(r3, __tas_vtbl1(roll_lut, __tas_vadd_16b(hi3, __tas_vcmeq_16b(r3, v2f))))
 
         let o0 = __tas_vorr(__tas_vshl_16b(d0, 2), __tas_vushr_16b(d1, 4))
         let o1 = __tas_vorr(__tas_vshl_16b(d1, 4), __tas_vushr_16b(d2, 2))
