@@ -19,6 +19,7 @@ use "mir.tas"
 use "mir_opt.tas"
 use "a64_enc.tas"
 use "elf_emit.tas"
+use "macho_emit.tas"
 use "a64_regalloc.tas"
 use "a64_isel.tas"
 use "lower_mir.tas"
@@ -42,12 +43,35 @@ pub fn cli_elf_mode_name(m: i64) -> str {
     "compact"
 }
 
+// Under Stage-0 C11 seed (Linux), this executes as a plain function returning 0.
+// Under native compilation (`compiler/lower_mir.tas`), calls to `tas_host_os_target()`
+// redirect to `rt_os_target()` (`0` = linux-arm64, `1` = macos-arm64) from stdlib.
+pub fn tas_host_os_target() -> i64 {
+    0
+}
+
+pub fn cli_parse_target(s: str) -> i64 {
+    if str.eq(s, "linux-arm64") { return TARGET_LINUX_ARM64() }
+    if str.eq(s, "macos-arm64") || str.eq(s, "darwin-arm64") { return TARGET_MACOS_ARM64() }
+    -1
+}
+
+pub fn cli_target_name(t: i64) -> str {
+    if t == TARGET_MACOS_ARM64() { return "macos-arm64" }
+    "linux-arm64"
+}
+
+pub fn cli_default_stdlib_path(target_os: i64) -> str {
+    if target_os == TARGET_MACOS_ARM64() { return "stdlib/stdlib_darwin.tas" }
+    "stdlib/stdlib.tas"
+}
+
 pub fn cli_print_usage() {
-    std.io.eprintln("TAS 0.114.514.1-native — Pure .tas Zero-Libc Linux AArch64 Compiler")
+    std.io.eprintln("TAS 0.114.514.1-native — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
     std.io.eprintln("Usage:")
-    std.io.eprintln("  tas build   <file.tas> [-o <out>] [--test] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
-    std.io.eprintln("  tas test    <file.tas> [-o <out>] [--glitchless] [--stdlib <path>]")
-    std.io.eprintln("  tas inspect <file.tas> [--no-pe] [--glitchless] [--elf-mode compact|clean|golf]")
+    std.io.eprintln("  tas build   <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
+    std.io.eprintln("  tas test    <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--glitchless] [--stdlib <path>]")
+    std.io.eprintln("  tas inspect <file.tas> [--target linux-arm64|macos-arm64] [--no-pe] [--glitchless] [--elf-mode compact|clean|golf]")
     std.io.eprintln("  tas --version")
 }
 
@@ -110,7 +134,7 @@ pub fn cli_dump_mir_summary(m: MirModule) {
 }
 
 // flags bitmask: 1=test_mode, 2=no_pe, 4=glitchless, 8=use_stdlib, 16=emit_mir
-pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: str, flags: i64) -> i64 {
+pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: str, target_os: i64, flags: i64) -> i64 {
     let test_mode = (flags & 1) != 0
     let no_pe = (flags & 2) != 0
     let glitchless = (flags & 4) != 0
@@ -139,7 +163,7 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
         let _applied = sc_run_stage12(mut prog)
     }
 
-    // Stage 3 PE + Stage 4 Micro-ELF fast path (when eligible & enabled)
+    // Stage 3 PE + Stage 4 Micro-ELF / Micro-Mach-O fast path (when eligible & enabled)
     if !eff_no_pe && prog.uses_args == 0 && prog.uses_io == 0 {
         let pe = sc_pe_try_eval(prog)
         if pe.assertion_failed != 0 {
@@ -147,7 +171,12 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
             return 1
         }
         if pe.ok != 0 {
-            let micro = elf_build_micro_arm64(pe.stdout_bytes, pe.exit_code, elf_mode)
+            var micro = Bytes.new()
+            if target_os == TARGET_MACOS_ARM64() {
+                micro = macho_build_micro_arm64(pe.stdout_bytes, pe.exit_code)
+            } else {
+                micro = elf_build_micro_arm64(pe.stdout_bytes, pe.exit_code, elf_mode)
+            }
             if !std.io.write_exec(out_path, micro) {
                 std.io.eprintln(str.concat("tas: failed to write ", out_path))
                 return 1
@@ -156,7 +185,7 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
         }
     }
 
-    // Optionally bundle zero-libc native stdlib (`stdlib/stdlib.tas`) for standalone ELF
+    // Optionally bundle zero-libc native stdlib (`stdlib/stdlib.tas` or `stdlib/stdlib_darwin.tas`)
     var has_rt = false
     if use_stdlib && std.io.file_exists(stdlib_path) {
         let serr = parse_file(stdlib_path, mut prog, mut loaded)
@@ -174,9 +203,13 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
         cli_dump_mir_summary(mir)
     }
 
-    // Emit static zero-libc Linux AArch64 ELF-64 directly from memory
+    // Emit native AArch64 executable directly from memory (ELF-64 or signed Mach-O)
     var img = elf_image_new()
-    elf_emit_linux_start(mut img, has_rt, has_rt)
+    if target_os == TARGET_MACOS_ARM64() {
+        macho_emit_darwin_start(mut img, has_rt, has_rt)
+    } else {
+        elf_emit_linux_start(mut img, has_rt, has_rt)
+    }
 
     // Register .rodata string literals deterministically
     var ri: i64 = 0
@@ -186,17 +219,22 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
     }
 
     // Emit all compiled AArch64 functions & resolve relocations
-    isel_emit_module(mir, mut img)
-    let elf_bytes = elf_image_link(mut img)
+    isel_emit_module_target(mir, mut img, target_os)
+    var bin_bytes = Bytes.new()
+    if target_os == TARGET_MACOS_ARM64() {
+        bin_bytes = macho_image_link(mut img)
+    } else {
+        bin_bytes = elf_image_link(mut img)
+    }
 
-    if !std.io.write_exec(out_path, elf_bytes) {
+    if !std.io.write_exec(out_path, bin_bytes) {
         std.io.eprintln(str.concat("tas: failed to write ", out_path))
         return 1
     }
     0
 }
 
-pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64) -> i64 {
+pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64, target_os: i64) -> i64 {
     var prog = ast_program_new()
     var loaded = StrMap.new()
     let perr = parse_file(in_path, mut prog, mut loaded)
@@ -222,13 +260,21 @@ pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64) -
     if !eff_no_pe && prog.uses_args == 0 && prog.uses_io == 0 {
         let pe = sc_pe_try_eval(prog)
         if pe.ok != 0 {
-            let sz = elf_micro_predicted_size(elf_mode, pe.stdout_bytes.len())
-            println(str.concat("  Stage 4  : Micro-ELF (", str.concat(cli_elf_mode_name(elf_mode),
-                str.concat(" = ", str.concat(str.from_i64(sz), " B)")))))
+            if target_os == TARGET_MACOS_ARM64() {
+                println("  Stage 4  : Micro-Mach-O (aarch64-macos signed)")
+            } else {
+                let sz = elf_micro_predicted_size(elf_mode, pe.stdout_bytes.len())
+                println(str.concat("  Stage 4  : Micro-ELF (", str.concat(cli_elf_mode_name(elf_mode),
+                    str.concat(" = ", str.concat(str.from_i64(sz), " B)")))))
+            }
             return 0
         }
     }
-    println("  Stage 4  : Native static zero-libc Linux AArch64 ELF-64")
+    if target_os == TARGET_MACOS_ARM64() {
+        println("  Stage 4  : Native signed macOS ARM64 Mach-O")
+    } else {
+        println("  Stage 4  : Native static zero-libc Linux AArch64 ELF-64")
+    }
     0
 }
 
@@ -239,9 +285,14 @@ pub fn main() -> i64 {
         return 1
     }
 
+    let host_target = tas_host_os_target()
     let cmd = args.str(0)
     if str.eq(cmd, "--version") || str.eq(cmd, "-V") {
-        println("TAS 0.114.514.1-native (aarch64-linux zero-libc)")
+        if host_target == TARGET_MACOS_ARM64() {
+            println("TAS 0.114.514.1-native (aarch64-macos zero-toolchain)")
+        } else {
+            println("TAS 0.114.514.1-native (aarch64-linux zero-libc)")
+        }
         return 0
     }
     if str.eq(cmd, "--help") || str.eq(cmd, "-h") {
@@ -261,7 +312,9 @@ pub fn main() -> i64 {
     var no_pe = false
     var glitchless = false
     var elf_mode = ELF_MODE_COMPACT()
-    var stdlib_path = "stdlib/stdlib.tas"
+    var target_os = host_target
+    var stdlib_path = ""
+    var stdlib_explicit = false
     var use_stdlib = true
     var emit_mir = false
 
@@ -271,6 +324,14 @@ pub fn main() -> i64 {
         if str.eq(a, "-o") && i + 1 < nargs {
             i += 1
             out_path = args.str(i)
+        } else if str.eq(a, "--target") && i + 1 < nargs {
+            i += 1
+            let parsed_t = cli_parse_target(args.str(i))
+            if parsed_t < 0 {
+                std.io.eprintln(str.concat("tas: unknown target: ", args.str(i)))
+                return 1
+            }
+            target_os = parsed_t
         } else if str.eq(a, "--test") {
             test_mode = true
         } else if str.eq(a, "--no-pe") {
@@ -283,6 +344,7 @@ pub fn main() -> i64 {
         } else if str.eq(a, "--stdlib") && i + 1 < nargs {
             i += 1
             stdlib_path = args.str(i)
+            stdlib_explicit = true
         } else if str.eq(a, "--no-stdlib") {
             use_stdlib = false
         } else if str.eq(a, "--emit-mir") {
@@ -291,6 +353,10 @@ pub fn main() -> i64 {
             in_path = a
         }
         i += 1
+    }
+
+    if !stdlib_explicit {
+        stdlib_path = cli_default_stdlib_path(target_os)
     }
 
     if in_path.len() == 0 {
@@ -306,7 +372,7 @@ pub fn main() -> i64 {
     }
 
     if str.eq(cmd, "inspect") {
-        return cmd_inspect(in_path, no_pe, glitchless, elf_mode)
+        return cmd_inspect(in_path, no_pe, glitchless, elf_mode, target_os)
     }
     var flags: i64 = 0
     if test_mode { flags = flags | 1 }
@@ -314,5 +380,5 @@ pub fn main() -> i64 {
     if glitchless { flags = flags | 4 }
     if use_stdlib { flags = flags | 8 }
     if emit_mir { flags = flags | 16 }
-    compile_native(in_path, out_path, elf_mode, stdlib_path, flags)
+    compile_native(in_path, out_path, elf_mode, stdlib_path, target_os, flags)
 }

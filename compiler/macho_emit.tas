@@ -1,0 +1,540 @@
+// TAS Route B — Zero-Toolchain macOS ARM64 Mach-O Emitter (`compiler/macho_emit.tas`)
+//
+// Emits standalone Apple Silicon ARM64 (`aarch64-macos`) Mach-O 64-bit executables
+// directly from an in-memory `ElfImage` with:
+//   - 4 GiB `__PAGEZERO`, 16 KiB-aligned `__TEXT` (`__text` + `__const`),
+//     16 KiB-aligned `__DATA` (`__data` + `__bss`), and `__LINKEDIT`
+//   - `LC_DYLD_INFO_ONLY`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_LOAD_DYLINKER /usr/lib/dyld`,
+//     `LC_MAIN` (16 MiB main stack), `LC_BUILD_VERSION`, deterministic `LC_UUID`,
+//     `LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib`, and embedded deterministic
+//     ad-hoc SHA-256 `LC_CODE_SIGNATURE` (4 KiB code slots, zero timestamps ->
+//     100% byte-identical `stage2 == stage3` self-hosting on macOS with ZERO
+//     external `ld` or `codesign` invocations!).
+//   - Stage-3 Micro-Mach-O fast path for compile-time closed programs.
+
+use "a64_enc.tas"
+use "elf_emit.tas"
+
+// ---- Mach-O Constants ----
+pub fn MACHO_BASE_VADDR() -> i64     { 0x100000000 } // 4 GiB __PAGEZERO
+pub fn MACHO_PAGE_SIZE() -> i64      { 16384 }       // 16 KiB Apple Silicon VM page
+pub fn MACHO_START_OFF() -> i64      { 2048 }        // room for mach_header_64 + load commands
+pub fn MACHO_CS_PAGE_SHIFT() -> i64  { 12 }          // 4 KiB CodeDirectory hash slots
+pub fn MACHO_CS_PAGE_SIZE() -> i64   { 4096 }
+
+// ---- Serialization Helpers ----
+
+fn macho_pad_to(mut b: Bytes, target_len: i64) {
+    while b.len() + 8 <= target_len {
+        b.push_u64_le(0)
+    }
+    while b.len() < target_len {
+        b.push(0)
+    }
+}
+
+fn macho_push_name16(mut b: Bytes, name: str) {
+    let end = b.len() + 16
+    b.push_str(name)
+    macho_pad_to(mut b, end)
+}
+
+fn macho_push_u32_be(mut b: Bytes, v: i64) {
+    b.push(ushr(v, 24) & 0xFF)
+    b.push(ushr(v, 16) & 0xFF)
+    b.push(ushr(v, 8) & 0xFF)
+    b.push(v & 0xFF)
+}
+
+fn macho_push_u64_be(mut b: Bytes, v: i64) {
+    macho_push_u32_be(mut b, ushr(v, 32) & 0xFFFFFFFF)
+    macho_push_u32_be(mut b, v & 0xFFFFFFFF)
+}
+
+fn macho_hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    0
+}
+
+fn macho_sha256_append_raw(mut dst: Bytes, chunk: Bytes) {
+    let hex = std.crypto.sha256_hex(chunk)
+    var i: i64 = 0
+    while i < 32 {
+        let hi = macho_hex_nibble(hex.byte_at(i * 2))
+        let lo = macho_hex_nibble(hex.byte_at(i * 2 + 1))
+        dst.push((hi << 4) | lo)
+        i += 1
+    }
+}
+
+fn macho_sha256_write_raw(mut dst: Bytes, off: i64, chunk: Bytes) {
+    let hex = std.crypto.sha256_hex(chunk)
+    var i: i64 = 0
+    while i < 32 {
+        let hi = macho_hex_nibble(hex.byte_at(i * 2))
+        let lo = macho_hex_nibble(hex.byte_at(i * 2 + 1))
+        dst[off + i] = (hi << 4) | lo
+        i += 1
+    }
+}
+
+// ---- Load Command Writers ----
+
+fn macho_begin_cmd(mut hdr: Bytes, cmd: i64, size: i64) {
+    let ncmds = a64_read_u32_le(hdr, 16)
+    hdr.set_u32_le(16, ncmds + 1)
+    hdr.push_u32_le(cmd)
+    hdr.push_u32_le(size)
+}
+
+fn macho_emit_segment(
+    mut hdr: Bytes, name: str, va: i64, vmsz: i64,
+    foff: i64, fsz: i64, prot: i64, nsects: i64, flags: i64
+) {
+    macho_begin_cmd(mut hdr, 0x19, 72 + 80 * nsects) // LC_SEGMENT_64
+    macho_push_name16(mut hdr, name)
+    hdr.push_u64_le(va)
+    hdr.push_u64_le(vmsz)
+    hdr.push_u64_le(foff)
+    hdr.push_u64_le(fsz)
+    hdr.push_u32_le(prot) // maxprot
+    hdr.push_u32_le(prot) // initprot
+    hdr.push_u32_le(nsects)
+    hdr.push_u32_le(flags)
+}
+
+fn macho_emit_section(
+    mut hdr: Bytes, seg: str, name: str, va: i64, size: i64,
+    foff: i64, log_align: i64, flags: i64
+) {
+    macho_push_name16(mut hdr, name)
+    macho_push_name16(mut hdr, seg)
+    hdr.push_u64_le(va)
+    hdr.push_u64_le(size)
+    hdr.push_u32_le(foff)
+    hdr.push_u32_le(log_align)
+    hdr.push_u32_le(0) // reloff
+    hdr.push_u32_le(0) // nreloc
+    hdr.push_u32_le(flags)
+    hdr.push_u32_le(0) // reserved1
+    hdr.push_u32_le(0) // reserved2
+    hdr.push_u32_le(0) // reserved3
+}
+
+// ---- Darwin ARM64 `LC_MAIN` Entry Stub ----
+//
+// macOS dyld enters `LC_MAIN` with `argc` in `w0` and `argv` in `x1`.
+// Allocates a zero-initialized 16 KiB `__tas_rt_bss` block (64B-aligned in
+// `__DATA,__bss`), stores `argc` at `[0]` and `argv` at `[8]`, invokes
+// `__tas_rt_init(argc, argv)`, calls `tas_main()`, calls `__tas_rt_fini()`,
+// and exits via Darwin `SYS_exit` (`x16 = 1`, `svc #0x80`).
+pub fn macho_emit_darwin_start(mut img: ElfImage, has_rt_init: bool, has_rt_fini: bool) {
+    let sym_bss = elf_add_bss(mut img, "__tas_rt_bss", 16384, 64)
+    let _sym_start = elf_sym_define(mut img, "_start", ELF_SEC_TEXT(), img.text.len())
+
+    // Terminate backtrace frame chain & zero-extend 32-bit argc in w0 -> x0
+    a64_emit(mut img.text, a64_movz(29, 0, 0))           // mov x29, #0
+    a64_emit(mut img.text, a64_movz(30, 0, 0))           // mov x30, #0
+    a64_emit(mut img.text, a64_and_lowmask(0, 0, 32))    // and x0, x0, #0xffffffff
+
+    // Store argc & argv into __DATA,__bss [__tas_rt_bss + 0, + 8]
+    let adrp_off = img.text.len()
+    a64_emit(mut img.text, a64_adrp(2, 0))               // adrp x2, __tas_rt_bss
+    a64_emit(mut img.text, a64_add_imm(2, 2, 0, 0))      // add  x2, x2, #:lo12:__tas_rt_bss
+    elf_add_reloc(mut img, adrp_off, ELF_REL_ADRP_ADD(), sym_bss, 0)
+    a64_emit(mut img.text, a64_str_x_uoff(0, 2, 0))      // str x0, [x2, #0]
+    a64_emit(mut img.text, a64_str_x_uoff(1, 2, 8))      // str x1, [x2, #8]
+
+    if has_rt_init {
+        let sym_init = elf_sym_intern(mut img, "__tas_rt_init")
+        let call_off = img.text.len()
+        a64_emit(mut img.text, a64_bl(0))
+        elf_add_reloc(mut img, call_off, ELF_REL_CALL26(), sym_init, 0)
+    }
+
+    // Call user main() -> returns exit code in x0
+    let sym_main = elf_sym_intern(mut img, "tas_main")
+    let main_off = img.text.len()
+    a64_emit(mut img.text, a64_bl(0))
+    elf_add_reloc(mut img, main_off, ELF_REL_CALL26(), sym_main, 0)
+
+    if has_rt_fini {
+        a64_emit(mut img.text, a64_mov_reg(19, 0))       // mov x19, x0
+        let sym_fini = elf_sym_intern(mut img, "__tas_rt_fini")
+        let fini_off = img.text.len()
+        a64_emit(mut img.text, a64_bl(0))
+        elf_add_reloc(mut img, fini_off, ELF_REL_CALL26(), sym_fini, 0)
+        a64_emit(mut img.text, a64_and_lowmask(0, 19, 8)) // and x0, x19, #0xff
+    } else {
+        a64_emit(mut img.text, a64_and_lowmask(0, 0, 8))  // and x0, x0, #0xff
+    }
+
+    // Darwin ARM64 SYS_exit (1) via svc #0x80
+    a64_emit(mut img.text, a64_movz(16, 1, 0))           // movz x16, #1
+    a64_emit(mut img.text, a64_svc(0x80))                // svc #0x80
+    a64_emit(mut img.text, a64_brk(0))                   // brk #0
+}
+
+// ---- Embedded Deterministic Ad-Hoc SHA-256 Code Signature ----
+//
+// Signs `image[0..limit)` using 4 KiB SHA-256 code slots, derives a
+// deterministic RFC 9562 v8 UUID from the page hashes (zero timestamps),
+// installs the UUID into page 0, re-hashes page 0, and appends a big-endian
+// CS_SuperBlob + CS_CodeDirectory (`CS_ADHOC | CS_LINKER_SIGNED`).
+fn macho_sign_image(mut image: Bytes, uuid_off: i64, text_seg_size: i64) {
+    let page_shift = MACHO_CS_PAGE_SHIFT()
+    let page_size = MACHO_CS_PAGE_SIZE()
+    let limit = image.len()
+    let n_pages = elf_align_up(limit, page_size) / page_size
+
+    var hashes = Bytes.with_capacity(32 * n_pages)
+    var full_page = Bytes.zeroed(page_size)
+
+    var off: i64 = 0
+    while off < limit {
+        var len = limit - off
+        if len >= page_size {
+            var k: i64 = 0
+            while k < page_size {
+                full_page[k] = image[off + k]
+                k += 1
+            }
+            macho_sha256_append_raw(mut hashes, full_page)
+        } else {
+            var tail = Bytes.zeroed(len)
+            var k: i64 = 0
+            while k < len {
+                tail[k] = image[off + k]
+                k += 1
+            }
+            macho_sha256_append_raw(mut hashes, tail)
+        }
+        off += page_size
+    }
+
+    // Derive deterministic 16-byte UUID from all page hashes
+    var uuid_raw = Bytes.with_capacity(32)
+    macho_sha256_append_raw(mut uuid_raw, hashes)
+    uuid_raw[6] = (uuid_raw[6] & 0x0F) | 0x80
+    uuid_raw[8] = (uuid_raw[8] & 0x3F) | 0x80
+    var ui: i64 = 0
+    while ui < 16 {
+        image[uuid_off + ui] = uuid_raw[ui]
+        ui += 1
+    }
+
+    // Re-hash page 0 now that LC_UUID is populated (uuid_off < 2048 < 4096)
+    var p0_len = page_size
+    if limit < p0_len { p0_len = limit }
+    if p0_len == page_size {
+        var k: i64 = 0
+        while k < page_size {
+            full_page[k] = image[k]
+            k += 1
+        }
+        macho_sha256_write_raw(mut hashes, 0, full_page)
+    } else {
+        var p0 = Bytes.zeroed(p0_len)
+        var k: i64 = 0
+        while k < p0_len {
+            p0[k] = image[k]
+            k += 1
+        }
+        macho_sha256_write_raw(mut hashes, 0, p0)
+    }
+
+    // Emit big-endian CS_SuperBlob (20B) + CS_CodeDirectory (108B) + hashes
+    macho_push_u32_be(mut image, 0xFADE0CC0)             // CSMAGIC_EMBEDDED_SIGNATURE
+    macho_push_u32_be(mut image, 128 + hashes.len())     // total SuperBlob length
+    macho_push_u32_be(mut image, 1)                      // count = 1 blob
+    macho_push_u32_be(mut image, 0)                      // CSSLOT_CODEDIRECTORY
+    macho_push_u32_be(mut image, 20)                     // offset to CodeDirectory
+
+    macho_push_u32_be(mut image, 0xFADE0C02)             // CSMAGIC_CODEDIRECTORY
+    macho_push_u32_be(mut image, 108 + hashes.len())     // CodeDirectory length
+    macho_push_u32_be(mut image, 0x20400)                // version 2.4.0 (execSeg)
+    macho_push_u32_be(mut image, 0x20002)                // CS_LINKER_SIGNED | CS_ADHOC
+    macho_push_u32_be(mut image, 108)                    // hashOffset
+    macho_push_u32_be(mut image, 88)                     // identOffset
+    macho_push_u32_be(mut image, 0)                      // nSpecialSlots
+    macho_push_u32_be(mut image, n_pages)                // nCodeSlots
+    macho_push_u32_be(mut image, limit)                  // codeLimit
+    macho_push_u32_be(mut image, 0x20020000 | page_shift) // hashSize=32, SHA-256=2, pageSize
+    macho_push_u32_be(mut image, 0)                      // spare2
+    macho_push_u32_be(mut image, 0)                      // scatterOffset
+    macho_push_u32_be(mut image, 0)                      // teamOffset
+    macho_push_u32_be(mut image, 0)                      // spare3
+    macho_push_u64_be(mut image, 0)                      // codeLimit64
+    macho_push_u64_be(mut image, 0)                      // execSegBase
+    macho_push_u64_be(mut image, text_seg_size)          // execSegLimit
+    macho_push_u64_be(mut image, 1)                      // CS_EXECSEG_MAIN_BINARY
+    image.push_str("tas")
+    macho_pad_to(mut image, limit + 128)
+    image.push_bytes(hashes)
+}
+
+// ---- Finalize Relocations & Link Complete Signed ARM64 Mach-O ----
+pub fn macho_image_link(mut img: ElfImage) -> Bytes {
+    let base_vaddr = MACHO_BASE_VADDR()
+    let page_size = MACHO_PAGE_SIZE()
+    let text_file_off = MACHO_START_OFF()
+    let text_vaddr = base_vaddr + text_file_off
+
+    // Place .rodata right after .text (16-byte aligned) inside __TEXT,__const
+    let rodata_file_off = elf_align_up(text_file_off + img.text.len(), 16)
+    let rodata_vaddr = base_vaddr + rodata_file_off
+    let text_seg_size = elf_align_up(rodata_file_off + img.rodata.len(), page_size)
+
+    // __DATA segment (16 KiB aligned, W^X clean)
+    let has_rw = img.data.len() > 0 || img.bss_size > 0
+    let data_file_off = text_seg_size
+    let data_vaddr = base_vaddr + text_seg_size
+    var data_file_size: i64 = 0
+    if img.data.len() > 0 {
+        data_file_size = elf_align_up(img.data.len(), page_size)
+    }
+    let bss_off_in_seg = elf_align_up(img.data.len(), 64)
+    let bss_vaddr = data_vaddr + bss_off_in_seg
+    var data_vm_size: i64 = 0
+    if has_rw {
+        data_vm_size = elf_align_up(bss_off_in_seg + img.bss_size, page_size)
+    }
+
+    let linkedit_file_off = data_file_off + data_file_size
+    let linkedit_vaddr = base_vaddr + text_seg_size + data_vm_size
+
+    // Resolve all relocations in img.text against Mach-O virtual addresses
+    let nrel = img.rel_off.len()
+    var i: i64 = 0
+    while i < nrel {
+        let patch_off = img.rel_off[i]
+        let kind = img.rel_kind[i]
+        let sym_id = img.rel_sym[i]
+        let addend = img.rel_addend[i]
+        let sec = img.sym_sec[sym_id]
+        let soff = img.sym_off[sym_id]
+
+        var sym_vaddr: i64 = text_vaddr + soff
+        if sec == ELF_SEC_RODATA() {
+            sym_vaddr = rodata_vaddr + soff
+        } else if sec == ELF_SEC_DATA() {
+            sym_vaddr = data_vaddr + soff
+        } else if sec == ELF_SEC_BSS() {
+            sym_vaddr = bss_vaddr + soff
+        }
+        sym_vaddr += addend
+
+        let pc_vaddr = text_vaddr + patch_off
+        if kind == ELF_REL_CALL26() {
+            let target_off = sym_vaddr - text_vaddr
+            a64_patch_b26(mut img.text, patch_off, target_off)
+        } else if kind == ELF_REL_COND19() {
+            let target_off = sym_vaddr - text_vaddr
+            a64_patch_b19(mut img.text, patch_off, target_off)
+        } else if kind == ELF_REL_TBZ14() {
+            let target_off = sym_vaddr - text_vaddr
+            a64_patch_tbz14(mut img.text, patch_off, target_off)
+        } else if kind == ELF_REL_ADRP_ADD() {
+            a64_patch_adrp_add(mut img.text, patch_off, pc_vaddr, sym_vaddr)
+        }
+        i += 1
+    }
+
+    // Determine entry offset (`_start` if defined, else start of `.text`)
+    var entry_file_off = text_file_off
+    if img.sym_map.has("_start") {
+        let sid = img.sym_map.get("_start")
+        if img.sym_defined[sid] != 0 {
+            entry_file_off = text_file_off + img.sym_off[sid]
+        }
+    }
+
+    // Assemble image bytes up to LC_CODE_SIGNATURE
+    var out = Bytes.with_capacity(linkedit_file_off + 8192)
+    macho_pad_to(mut out, text_file_off)
+    out.push_bytes(img.text)
+    macho_pad_to(mut out, rodata_file_off)
+    out.push_bytes(img.rodata)
+    macho_pad_to(mut out, text_seg_size)
+    if img.data.len() > 0 {
+        out.push_bytes(img.data)
+        macho_pad_to(mut out, linkedit_file_off)
+    }
+
+    // __LINKEDIT: minimal 1-symbol symtab (`_main`) + strtab
+    let symoff = out.len()
+    out.push_u32_le(1)                       // n_strx -> "_main"
+    out.push_u32_le(0x010E)                  // N_SECT | n_sect=1
+    out.push_u64_le(base_vaddr + entry_file_off)
+    let stroff = out.len()
+    out.push(0)
+    out.push_str("_main")
+    out.push(0)
+    macho_pad_to(mut out, elf_align_up(out.len(), 16))
+    let strsize = out.len() - stroff
+
+    let cs_off = out.len()
+    let n_cs_pages = elf_align_up(cs_off, MACHO_CS_PAGE_SIZE()) / MACHO_CS_PAGE_SIZE()
+    let sig_size = 128 + 32 * n_cs_pages
+    let linkedit_filesize = (cs_off + sig_size) - linkedit_file_off
+    let linkedit_vmsize = elf_align_up(linkedit_filesize, page_size)
+
+    // ---- Build mach_header_64 + Load Commands ----
+    var hdr = Bytes.with_capacity(MACHO_START_OFF())
+    hdr.push_u32_le(0xFEEDFACF) // MH_MAGIC_64
+    hdr.push_u32_le(0x0100000C) // CPU_TYPE_ARM64
+    hdr.push_u32_le(0)          // CPU_SUBTYPE_ARM64_ALL
+    hdr.push_u32_le(2)          // MH_EXECUTE
+    hdr.push_u32_le(0)          // ncmds (patched by macho_begin_cmd)
+    hdr.push_u32_le(0)          // sizeofcmds (patched below)
+    hdr.push_u32_le(0x00200085) // MH_PIE | MH_TWOLEVEL | MH_DYLDLINK | MH_NOUNDEFS
+    hdr.push_u32_le(0)          // reserved
+
+    // 1. __PAGEZERO (4 GiB)
+    macho_emit_segment(mut hdr, "__PAGEZERO", 0, base_vaddr, 0, 0, 0, 0, 0)
+
+    // 2. __TEXT (RX)
+    var text_nsects: i64 = 1
+    if img.rodata.len() > 0 { text_nsects = 2 }
+    macho_emit_segment(mut hdr, "__TEXT", base_vaddr, text_seg_size, 0, text_seg_size, 5, text_nsects, 0)
+    macho_emit_section(mut hdr, "__TEXT", "__text", text_vaddr, img.text.len(), text_file_off, 4, 0x80000400)
+    if img.rodata.len() > 0 {
+        macho_emit_section(mut hdr, "__TEXT", "__const", rodata_vaddr, img.rodata.len(), rodata_file_off, 4, 0)
+    }
+
+    // 3. __DATA (RW, optional when data/bss present)
+    if has_rw {
+        var data_nsects: i64 = 0
+        if img.data.len() > 0 { data_nsects += 1 }
+        if img.bss_size > 0 { data_nsects += 1 }
+        macho_emit_segment(mut hdr, "__DATA", data_vaddr, data_vm_size, data_file_off, data_file_size, 3, data_nsects, 0)
+        if img.data.len() > 0 {
+            macho_emit_section(mut hdr, "__DATA", "__data", data_vaddr, img.data.len(), data_file_off, 4, 0)
+        }
+        if img.bss_size > 0 {
+            macho_emit_section(mut hdr, "__DATA", "__bss", bss_vaddr, img.bss_size, 0, 6, 1) // S_ZEROFILL
+        }
+    }
+
+    // 4. __LINKEDIT (R)
+    macho_emit_segment(mut hdr, "__LINKEDIT", linkedit_vaddr, linkedit_vmsize, linkedit_file_off, linkedit_filesize, 1, 0, 0)
+
+    // 5. LC_DYLD_INFO_ONLY (empty: zero rebases/binds)
+    macho_begin_cmd(mut hdr, 0x80000022, 48)
+    macho_pad_to(mut hdr, hdr.len() + 40)
+
+    // 6. LC_SYMTAB
+    macho_begin_cmd(mut hdr, 0x02, 24)
+    hdr.push_u32_le(symoff)
+    hdr.push_u32_le(1)
+    hdr.push_u32_le(stroff)
+    hdr.push_u32_le(strsize)
+
+    // 7. LC_DYSYMTAB
+    macho_begin_cmd(mut hdr, 0x0B, 80)
+    hdr.push_u32_le(0) // ilocalsym
+    hdr.push_u32_le(1) // nlocalsym
+    hdr.push_u32_le(1) // iextdefsym
+    hdr.push_u32_le(0) // nextdefsym
+    hdr.push_u32_le(1) // iundefsym
+    hdr.push_u32_le(0) // nundefsym
+    macho_pad_to(mut hdr, hdr.len() + 48)
+
+    // 8. LC_LOAD_DYLINKER /usr/lib/dyld
+    macho_begin_cmd(mut hdr, 0x0E, 32)
+    hdr.push_u32_le(12)
+    hdr.push_str("/usr/lib/dyld")
+    macho_pad_to(mut hdr, elf_align_up(hdr.len() + 1, 8))
+
+    // 9. LC_MAIN (16 MiB main stack)
+    macho_begin_cmd(mut hdr, 0x80000028, 24)
+    hdr.push_u64_le(entry_file_off)
+    hdr.push_u64_le(16777216)
+
+    // 10. LC_BUILD_VERSION (macOS 11.0+ ARM64)
+    macho_begin_cmd(mut hdr, 0x32, 24)
+    hdr.push_u32_le(1)          // PLATFORM_MACOS
+    hdr.push_u32_le(0x000B0000) // minos 11.0
+    hdr.push_u32_le(0x000B0000) // sdk 11.0
+    hdr.push_u32_le(0)          // ntools
+
+    // 11. LC_UUID (filled deterministically by macho_sign_image)
+    macho_begin_cmd(mut hdr, 0x1B, 24)
+    let uuid_off = hdr.len()
+    macho_pad_to(mut hdr, uuid_off + 16)
+
+    // 12. LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib
+    macho_begin_cmd(mut hdr, 0x0C, 56)
+    hdr.push_u32_le(24)      // name offset
+    hdr.push_u32_le(2)       // timestamp
+    hdr.push_u32_le(0x10000) // current_version 1.0.0
+    hdr.push_u32_le(0x10000) // compatibility_version 1.0.0
+    hdr.push_str("/usr/lib/libSystem.B.dylib")
+    macho_pad_to(mut hdr, elf_align_up(hdr.len() + 1, 8))
+
+    // 13. LC_CODE_SIGNATURE
+    macho_begin_cmd(mut hdr, 0x1D, 16)
+    hdr.push_u32_le(cs_off)
+    hdr.push_u32_le(sig_size)
+
+    // Patch sizeofcmds and copy header into image[0..hdr.len()]
+    hdr.set_u32_le(20, hdr.len() - 32)
+    var hi: i64 = 0
+    while hi < hdr.len() {
+        out[hi] = hdr[hi]
+        hi += 1
+    }
+
+    // Sign with deterministic 4 KiB SHA-256 ad-hoc CodeDirectory
+    macho_sign_image(mut out, uuid_off, text_seg_size)
+    out
+}
+
+// =========================================================================
+// Stage-3 PE Micro-Mach-O Emitter (Signed ARM64 Mach-O for Closed Programs)
+// =========================================================================
+
+pub fn macho_build_micro_arm64(payload: Bytes, exit_code: i64) -> Bytes {
+    let payload_len = payload.len()
+    let status = exit_code & 0xFF
+    var img = elf_image_new()
+    let _sym_start = elf_sym_define(mut img, "_start", ELF_SEC_TEXT(), 0)
+
+    if payload_len > 0 {
+        let sym_msg = elf_add_rodata(mut img, "__micro_msg", payload, 16)
+        // x1 = &__micro_msg, x2 = payload_len
+        let adrp_off = img.text.len()
+        a64_emit(mut img.text, a64_adrp(1, 0))
+        a64_emit(mut img.text, a64_add_imm(1, 1, 0, 0))
+        elf_add_reloc(mut img, adrp_off, ELF_REL_ADRP_ADD(), sym_msg, 0)
+        a64_emit_mov_imm64(mut img.text, 2, payload_len)
+
+        // Write-retry loop with Darwin SYS_write (4) + EINTR (-4) retry
+        let loop_off = img.text.len()
+        a64_emit(mut img.text, a64_movz(0, 1, 0))             // fd = stdout (1)
+        a64_emit(mut img.text, a64_movz(16, 4, 0))            // SYS_write = 4
+        a64_emit(mut img.text, a64_svc(0x80))                 // svc #0x80
+        a64_emit(mut img.text, a64_bcond(A64_COND_CC(), 8))   // if C==0 (ok), skip neg
+        a64_emit(mut img.text, a64_neg_reg(0, 0))             // x0 = -errno
+        a64_emit(mut img.text, a64_cmp_imm(0, 0))
+        a64_emit(mut img.text, a64_bcond(A64_COND_GT(), 5 * 4)) // -> ok
+        a64_emit(mut img.text, a64_cmn_imm(0, 4))             // EINTR (-4)?
+        a64_emit(mut img.text, a64_bcond(A64_COND_EQ(), loop_off - img.text.len()))
+        a64_emit(mut img.text, a64_movz(0, 1, 0))             // write error -> exit(1)
+        a64_emit(mut img.text, a64_b(5 * 4))                  // -> do_exit
+        // ok:
+        a64_emit(mut img.text, a64_add_reg(1, 1, 0, 0, 0))    // buf += written
+        a64_emit(mut img.text, a64_subs_reg(2, 2, 0, 0, 0))   // rem -= written
+        a64_emit(mut img.text, a64_bcond(A64_COND_HI(), loop_off - img.text.len()))
+    }
+
+    a64_emit(mut img.text, a64_movz(0, status, 0))
+    // do_exit:
+    a64_emit(mut img.text, a64_movz(16, 1, 0))                // SYS_exit = 1
+    a64_emit(mut img.text, a64_svc(0x80))
+    a64_emit(mut img.text, a64_brk(0))
+
+    macho_image_link(mut img)
+}

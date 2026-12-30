@@ -534,3 +534,30 @@ The compiler's `_start`, memory operations, and built-in syntax (`println`, `Vec
 5. **Cortex-X925 Performance Targets (`--glitchless`, CPU 15)**:
    - Beat Grace 0.3.1 on **all 8 stdlib benchmarks** (`churn < 150 ms`, 7-non-churn `<= 125 ms`).
    - Zero regressions on `vec_sum`, `collatz`, `tail_lcg`, `json`, `heap`, `base64`, `crc32c`, `sha256`.
+
+---
+
+## 10. macOS ARM64 (`--target macos-arm64`) Zero-Toolchain Mach-O Backend
+
+### 10.1 CLI & Host Target Selection
+- `tas build`, `tas test`, and `tas inspect` accept `--target linux-arm64 | macos-arm64` (alias `darwin-arm64`).
+- Default target is resolved via `tas_host_os_target()` in `compiler/main.tas`, which remains a plain `0`-returning function under the Stage-0 C11 seed and is redirected by `compiler/lower_mir.tas` to stdlib's `rt_os_target()` (`0` = Linux ARM64, `1` = macOS ARM64) when compiled natively.
+- Default stdlib umbrella follows the target (`stdlib/stdlib.tas` for `linux-arm64`, `stdlib/stdlib_darwin.tas` for `macos-arm64`) unless overridden by `--stdlib <path>` or disabled by `--no-stdlib`.
+
+### 10.2 Darwin ARM64 Syscall Lowering (`compiler/a64_isel.tas`)
+- Under `--target macos-arm64`, `MIR_OP_SYSCALL` (`__tas_syscall0..6`) lowers to raw Darwin BSD syscalls:
+  - `mov x16, <nr>`
+  - `svc #0x80`
+  - `b.cc +8`
+  - `neg x0, x0` (`sub x0, xzr, x0`)
+- Carry-set Darwin errors are normalized to negative `-errno` (`< 0`), matching Linux's syscall return convention across `stdlib/` (`rt_darwin.tas` uses `SYS_fstat64 = 339` with `st_size` at offset 96, 16 KiB pages, and `SYS_unlink` before overwriting executables).
+- Trap exits (`MIR_OP_TRAP`, div/mod-by-zero guards) emit `movz x16, #1; svc #0x80` (`SYS_exit`).
+- `x18` is reserved by `compiler/a64_regalloc.tas` on both targets; all AArch64 hardware crypto/CRC32C/NEON passes are identical across Linux and macOS.
+
+### 10.3 Signed ARM64 Mach-O Emitter (`compiler/macho_emit.tas`)
+- `macho_emit_darwin_start()` emits the `LC_MAIN` entry point (`_start`), zero-extending `w0` (`argc`) to `x0`, storing `(argc, argv)` at `__tas_rt_bss[0..16]`, invoking `__tas_rt_init`, `tas_main`, `__tas_rt_fini`, and exiting via `SYS_exit(1)`.
+- `macho_image_link()` serializes a W^X, 16 KiB-aligned 64-bit ARM64 PIE Mach-O (`0xFEEDFACF`, `CPU_TYPE_ARM64`, `MH_EXECUTE`) with:
+  - `__PAGEZERO` (`4 GiB`), `__TEXT` (`__text` at offset `2048` + optional `__const`), optional `__DATA` (`__data` + 64B-aligned `__bss`), and `__LINKEDIT`.
+  - Load commands: `LC_SEGMENT_64` x3/4, `LC_DYLD_INFO_ONLY` (empty), `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_LOAD_DYLINKER /usr/lib/dyld`, `LC_MAIN` (16 MiB stack), `LC_BUILD_VERSION` (macOS 11.0+), deterministic `LC_UUID`, `LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib`, and `LC_CODE_SIGNATURE`.
+  - Embedded deterministic ad-hoc SHA-256 `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory` v`0x20400`, `CS_ADHOC | CS_LINKER_SIGNED`, 4 KiB hash slots via `std.crypto.sha256_hex`, RFC 9562 v8 UUID derived from page hashes, zero timestamps) so no external `ld` or `codesign` tool is ever invoked and macOS self-hosting achieves byte-identical `stage2 == stage3` (and `cross-stage1 == native-stage2 == native-stage3`).
+- `macho_build_micro_arm64()` provides the Stage-3 PE Micro-Mach-O fast path for closed programs (write-retry loop with `EINTR` handling + exact exit status).

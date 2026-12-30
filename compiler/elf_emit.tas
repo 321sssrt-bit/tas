@@ -11,6 +11,10 @@
 
 use "a64_enc.tas"
 
+// ---- Target OS Constants ----
+pub fn TARGET_LINUX_ARM64() -> i64 { 0 }
+pub fn TARGET_MACOS_ARM64() -> i64 { 1 }
+
 // ---- ELF Constants ----
 pub fn ELF_BASE_VADDR() -> i64   { 0x00400000 }
 pub fn ELF_PAGE_ALIGN() -> i64   { 0x10000 } // 64 KiB alignment (4K/16K/64K Linux kernel safe)
