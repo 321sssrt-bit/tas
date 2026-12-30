@@ -216,7 +216,7 @@ All intrinsics follow the `__tas_*` naming frozen in `docs/NATIVE_BACKEND_SPEC.m
 ### 6.3 NEON `v128` Intrinsics
 12. Load/Store: `__tas_vload(p)`, `__tas_vstore(p, v)`, `__tas_vld3`, `__tas_vst4`, `__tas_vld4`, `__tas_vst3`, `__tas_vdup_16b`, `__tas_vdup_4s`, `__tas_vdup_2d`, `__tas_vmake_2d`, `__tas_vlane_i64`.
 13. ALU & Bitwise: `__tas_vadd_16b`, `__tas_vsub_16b`, `__tas_vqsub_16b` (`uqsub v.16b`), `__tas_vadd_4s`, `__tas_vadd_2d`, `__tas_vand`, `__tas_vorr`, `__tas_veor`, `__tas_vbic`, `__tas_vbsl`, `__tas_vshl_16b`, `__tas_vushr_16b`, `__tas_vsli`, `__tas_vsri`.
-14. Compare, Permute & Reduction: `__tas_vcmeq_16b`, `__tas_vcmgt_16b`, `__tas_vcmhi_16b`, `__tas_vcmge_16b`, `__tas_vcmlt0_16b` (`cmlt v.16b, v.16b, #0`), `__tas_vtbl1`, `__tas_vrev32_16b`, `__tas_vext_16b`, `__tas_vshrn4_u64(v) -> i64` (`shrn v.8b, v.8h, #4; fmov x, d`), `__tas_vaddv_16b`, `__tas_vumaxv_16b`, `__tas_vaddp_2d_sum`.
+14. Compare, Permute & Reduction: `__tas_vcmeq_16b`, `__tas_vcmgt_16b`, `__tas_vcmhi_16b`, `__tas_vcmlt0_16b` (`cmlt v.16b, v.16b, #0`), `__tas_vtbl1`, `__tas_vrev32_16b`, `__tas_vext_16b`, `__tas_vshrn4_u64(v) -> i64` (`shrn v.8b, v.8h, #4; fmov x, d`), `__tas_vaddv_16b`, `__tas_vumaxv_16b`, `__tas_vaddp_2d_sum`.
 
 ### 6.4 Optional Multi-Core Atomics (for `rt_threads.tas`, Stage-2 only)
 15. `__tas_ldar_i64(addr) -> i64`, `__tas_stlr_i64(addr, val)`, `__tas_cas_i64(addr, exp, des) -> i64`, `__tas_yield()`.

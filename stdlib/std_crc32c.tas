@@ -66,13 +66,13 @@ pub fn __tas_crc32c(b: RtBytes) -> i64 {
             c7 = __tas_crc32cx(c7, __tas_load_i64(p7 + i8))
             i += 16
         }
-        let f = __tas_pmull_lo_i64(c0, k7)
-              ^ __tas_pmull_lo_i64(c1, k6)
-              ^ __tas_pmull_lo_i64(c2, k5)
-              ^ __tas_pmull_lo_i64(c3, k4)
-              ^ __tas_pmull_lo_i64(c4, k3)
-              ^ __tas_pmull_lo_i64(c5, k2)
-              ^ __tas_pmull_lo_i64(c6, k1)
+        let f = (__tas_pmull_lo_i64(c0, k7) ^
+                 __tas_pmull_lo_i64(c1, k6) ^
+                 __tas_pmull_lo_i64(c2, k5) ^
+                 __tas_pmull_lo_i64(c3, k4) ^
+                 __tas_pmull_lo_i64(c4, k3) ^
+                 __tas_pmull_lo_i64(c5, k2) ^
+                 __tas_pmull_lo_i64(c6, k1))
         crc = __tas_crc32cx(0, f) ^ c7
         p += 4096
         len -= 4096

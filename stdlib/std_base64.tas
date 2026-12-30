@@ -77,8 +77,9 @@ fn b64_init_tables() {
     __tas_store_i64(bss + 488, flags | 2)
 }
 
-fn b64_enc_map1(x: v128, v51: v128, v26: v128, off_lut: v128) -> v128 {
-    let idx = __tas_vsub_16b(__tas_vqsub_16b(x, v51), __tas_vcmge_16b(x, v26))
+fn b64_enc_map1(x: v128, v51: v128, v25: v128, off_lut: v128) -> v128 {
+    // x in 0..63: (x > 25) unsigned is identical to (x >= 26)
+    let idx = __tas_vsub_16b(__tas_vqsub_16b(x, v51), __tas_vcmhi_16b(x, v25))
     __tas_vadd_16b(x, __tas_vtbl1(off_lut, idx))
 }
 
@@ -109,7 +110,7 @@ pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
     // NEON 48B -> 64B loop (vld3 -> 1-reg vtbl1 -> vst4)
     let off_lut = __tas_vload(bss + 5632)
     let v51 = __tas_vdup_16b(51)
-    let v26 = __tas_vdup_16b(26)
+    let v25 = __tas_vdup_16b(25)
     let m3f = __tas_vdup_16b(0x3F)
     var in0 = __tas_vdup_16b(0)
     var in1 = __tas_vdup_16b(0)
@@ -120,10 +121,10 @@ pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
         let e1 = __tas_vand(__tas_vorr(__tas_vshl_16b(in0, 4), __tas_vushr_16b(in1, 4)), m3f)
         let e2 = __tas_vand(__tas_vorr(__tas_vshl_16b(in1, 2), __tas_vushr_16b(in2, 6)), m3f)
         let e3 = __tas_vand(in2, m3f)
-        let o0 = b64_enc_map1(e0, v51, v26, off_lut)
-        let o1 = b64_enc_map1(e1, v51, v26, off_lut)
-        let o2 = b64_enc_map1(e2, v51, v26, off_lut)
-        let o3 = b64_enc_map1(e3, v51, v26, off_lut)
+        let o0 = b64_enc_map1(e0, v51, v25, off_lut)
+        let o1 = b64_enc_map1(e1, v51, v25, off_lut)
+        let o2 = b64_enc_map1(e2, v51, v25, off_lut)
+        let o3 = b64_enc_map1(e3, v51, v25, off_lut)
         __tas_vst4(dst + j, o0, o1, o2, o3)
         i += 48
         j += 64
@@ -131,9 +132,9 @@ pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
 
     // Scalar 3B -> 4B tail
     while i + 3 <= len {
-        let v = (__tas_load_u8(src + i) << 16)
-              | (__tas_load_u8(src + i + 1) << 8)
-              | __tas_load_u8(src + i + 2)
+        let v = ((__tas_load_u8(src + i) << 16) |
+                 (__tas_load_u8(src + i + 1) << 8) |
+                 __tas_load_u8(src + i + 2))
         __tas_store_u8(dst + j,     __tas_load_u8(enc_tbl + (ushr(v, 18) & 63)))
         __tas_store_u8(dst + j + 1, __tas_load_u8(enc_tbl + (ushr(v, 12) & 63)))
         __tas_store_u8(dst + j + 2, __tas_load_u8(enc_tbl + (ushr(v, 6)  & 63)))
