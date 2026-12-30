@@ -1284,6 +1284,22 @@ pub fn mir_opt_peephole_fn(mut m: MirModule, fid: i64) -> i64 {
     changed
 }
 
+// Strict positive whitelist: returns true ONLY when `ptr` is a compiler-generated
+// `Vec[i64]` / `Bytes` `.data` heap pointer (`LOAD64` of type `MIR_TY_PTR` at offset 0
+// from a 24B container `ALLOCA` or `MIR_TY_PTR PARAM`). Disjoint from all stack allocas
+// and container headers; never matches derived `ADD`/`PHI`/raw `__tas_alloca`/commuted ptrs!
+pub fn mir_is_proven_container_data_ptr(m: MirModule, ptr: i64) -> bool {
+    if ptr < 0 || m.inst_op[ptr] != MIR_OP_LOAD64() || m.inst_ty[ptr] != MIR_TY_PTR() || m.inst_b[ptr] != 0 {
+        return false
+    }
+    let hdr = m.inst_a[ptr]
+    if hdr < 0 { return false }
+    let hop = m.inst_op[hdr]
+    if hop == MIR_OP_ALLOCA() && m.inst_a[hdr] == 24 { return true }
+    if hop == MIR_OP_PARAM() && m.inst_ty[hdr] == MIR_TY_PTR() { return true }
+    false
+}
+
 // ---- Pass 3: Unified Natural Loop Depth Detection & LICM ----
 // Groups ALL backedges (`tail -> hdr` with `hdr <= tail`) per loop header `hdr`,
 // builds the exact natural loop body via reverse-DFS before scanning for memory
@@ -1418,8 +1434,7 @@ pub fn mir_analyze_loops_and_licm_fn(mut m: MirModule, fid: i64) -> i64 {
                         has_direct_store = true
                     } else if iop == MIR_OP_STORE64_IDX() || iop == MIR_OP_STORE32_IDX() || iop == MIR_OP_STORE8_IDX() {
                         has_idx_store = true
-                        let sbase = m.inst_a[iid]
-                        if sbase < 0 || m.inst_op[sbase] == MIR_OP_ALLOCA() || m.inst_op[sbase] == MIR_OP_PARAM() {
+                        if !mir_is_proven_container_data_ptr(m, m.inst_a[iid]) {
                             idx_store_stack_alias = true
                         }
                     }
@@ -2325,7 +2340,7 @@ pub fn mir_opt_local_cse_fn(mut m: MirModule, fid: i64) -> i64 {
                       op == MIR_OP_CALL() || op == MIR_OP_TAILCALL() || op == MIR_OP_SYSCALL() ||
                       op == MIR_OP_STLR_I64() || op == MIR_OP_CAS_I64() {
                 let is_heap_idx = (op == MIR_OP_STORE64_IDX() || op == MIR_OP_STORE32_IDX() || op == MIR_OP_STORE8_IDX()) &&
-                    a >= 0 && m.inst_op[a] != MIR_OP_ALLOCA() && m.inst_op[a] != MIR_OP_PARAM()
+                    mir_is_proven_container_data_ptr(m, a)
                 var k: i64 = 0
                 while k < seen.len() {
                     let sid = seen[k]

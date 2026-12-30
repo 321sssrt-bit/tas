@@ -2010,9 +2010,6 @@ pub fn low_expr_needs_ret_clone(prog: AstProgram, ctx: LowerCtx, eid: i64) -> bo
         }
         return false
     }
-    if k == AST_EXPR_BLOCK() {
-        return low_expr_needs_ret_clone(prog, ctx, prog.blk_tail[prog.expr_a[eid]])
-    }
     false
 }
 
@@ -2485,20 +2482,30 @@ pub fn low_block(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, bid: i64
             skip_nm = prog.str_pool[prog.expr_a[tail]]
         }
         res = low_expr(prog, mut m, mut ctx, tail)
-        // If returning an already-escaped local container/struct from this block, clone before popping scope!
-        if prog.expr_kind[tail] == AST_EXPR_VAR() && res.vid >= 0 {
-            let tidx = low_var_find(ctx, skip_nm)
-            if tidx >= saved_v && ctx.var_escaped[tidx] != 0 {
-                if low_is_owned_container(res.ty_k) {
-                    var ca = Vec.new(); ca.push(res.vid)
-                    res = low_call_named(prog, mut m, mut ctx, low_clone_name_of(res.ty_k), ca, res.ty_k, -1)
-                } else if res.ty_k == AST_TY_STRUCT() && res.ty_id >= 0 {
-                    let bsz = ast_type_byte_size(prog, res.ty_k, res.ty_id)
-                    let tmp = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
-                    low_emit_value_store(prog, mut m, mut ctx, tmp, res, res.ty_k, res.ty_id)
-                    low_clone_struct_fields(prog, mut m, mut ctx, tmp, res.ty_id)
-                    res.vid = tmp
+        // If returning a borrowed outer-scope var, escaped local var, or struct field from this block,
+        // deep-clone before popping scope so callers (`var out = { ...; v }`) never shallow-alias or double-free!
+        var need_blk_clone = false
+        if res.vid >= 0 {
+            let tk_e = prog.expr_kind[tail]
+            if tk_e == AST_EXPR_FIELD() {
+                need_blk_clone = true
+            } else if tk_e == AST_EXPR_VAR() {
+                let tidx = low_var_find(ctx, skip_nm)
+                if tidx >= 0 && (tidx < saved_v || ctx.var_escaped[tidx] != 0) {
+                    need_blk_clone = true
                 }
+            }
+        }
+        if need_blk_clone {
+            if low_is_owned_container(res.ty_k) {
+                var ca = Vec.new(); ca.push(res.vid)
+                res = low_call_named(prog, mut m, mut ctx, low_clone_name_of(res.ty_k), ca, res.ty_k, -1)
+            } else if res.ty_k == AST_TY_STRUCT() && res.ty_id >= 0 {
+                let bsz = ast_type_byte_size(prog, res.ty_k, res.ty_id)
+                let tmp = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
+                low_emit_value_store(prog, mut m, mut ctx, tmp, res, res.ty_k, res.ty_id)
+                low_clone_struct_fields(prog, mut m, mut ctx, tmp, res.ty_id)
+                res.vid = tmp
             }
         }
     }
