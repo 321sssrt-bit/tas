@@ -1,0 +1,628 @@
+// TAS Route B — Stage 1-3 Supercompiler Passes (`compiler/supercompile.tas`)
+//
+// Preserves TAS's sound, precondition-verified algebraic rewrites (gated OFF
+// completely under `--glitchless`):
+//   - Effect scanning (`uses_args`, `uses_io`)
+//   - Stage 1 Frame-Skip: `sum_arith` O(1) wrapping sum, `lcg_pow` O(log N)
+//     affine modular binary doubling (prevents Grace's 9.30x `tail_lcg` regression!)
+//   - Stage 3 Pure Partial Evaluator (PE) for closed programs -> Stage 4 Micro-ELF
+
+use "ast.tas"
+
+// ---- Dynamic Effect Scanner (Always Run, Including `--glitchless`) ----
+pub fn sc_scan_expr(mut prog: AstProgram, eid: i64) {
+    if eid < 0 { return }
+    let k = prog.expr_kind[eid]
+    let a = prog.expr_a[eid]
+    let b = prog.expr_b[eid]
+    let c = prog.expr_c[eid]
+
+    if k == AST_EXPR_BINOP() {
+        sc_scan_expr(mut prog, b)
+        sc_scan_expr(mut prog, c)
+    } else if k == AST_EXPR_UNOP() {
+        sc_scan_expr(mut prog, b)
+    } else if k == AST_EXPR_CALL() {
+        let cname = prog.str_pool[a]
+        if str.starts_with(cname, "__tas_syscall") {
+            prog.uses_io = 1
+        }
+        let cnt = prog.pool[b]
+        var i: i64 = 0
+        while i < cnt {
+            sc_scan_expr(mut prog, prog.pool[b + 1 + i * 2])
+            i += 1
+        }
+    } else if k == AST_EXPR_METHOD() {
+        // Detect `args.*` and `std.io.*`
+        if prog.expr_kind[a] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[a]], "args") {
+            prog.uses_args = 1
+        }
+        if prog.expr_kind[a] == AST_EXPR_FIELD() {
+            let base = prog.expr_a[a]
+            let fld = prog.str_pool[prog.expr_b[a]]
+            if prog.expr_kind[base] == AST_EXPR_VAR() &&
+               str.eq(prog.str_pool[prog.expr_a[base]], "std") &&
+               str.eq(fld, "io") {
+                prog.uses_io = 1
+            }
+        }
+        sc_scan_expr(mut prog, a)
+        let cnt = prog.pool[c]
+        var i: i64 = 0
+        while i < cnt {
+            sc_scan_expr(mut prog, prog.pool[c + 1 + i * 2])
+            i += 1
+        }
+    } else if k == AST_EXPR_FIELD() {
+        sc_scan_expr(mut prog, a)
+    } else if k == AST_EXPR_INDEX() {
+        sc_scan_expr(mut prog, a)
+        sc_scan_expr(mut prog, b)
+    } else if k == AST_EXPR_STRUCT_LIT() {
+        let cnt = prog.pool[b]
+        var i: i64 = 0
+        while i < cnt {
+            sc_scan_expr(mut prog, prog.pool[b + 1 + i * 2 + 1])
+            i += 1
+        }
+    } else if k == AST_EXPR_BLOCK() {
+        sc_scan_block(mut prog, a)
+    } else if k == AST_EXPR_RACE() {
+        sc_scan_block(mut prog, a)
+        sc_scan_block(mut prog, b)
+    } else if k == AST_EXPR_MATCH() {
+        sc_scan_expr(mut prog, a)
+        let cnt = prog.pool[b]
+        var i: i64 = 0
+        while i < cnt {
+            let ablk = prog.pool[b + 1 + i * 5 + 4]
+            sc_scan_block(mut prog, ablk)
+            i += 1
+        }
+    }
+}
+
+pub fn sc_scan_stmt(mut prog: AstProgram, sid: i64) {
+    if sid < 0 { return }
+    let k = prog.stmt_kind[sid]
+    let a = prog.stmt_a[sid]
+    let b = prog.stmt_b[sid]
+    let c = prog.stmt_c[sid]
+    let d = prog.stmt_d[sid]
+    let e = prog.stmt_e[sid]
+
+    if k == AST_STMT_LET() { sc_scan_expr(mut prog, d) }
+    else if k == AST_STMT_ASSIGN() { sc_scan_expr(mut prog, c) }
+    else if k == AST_STMT_FIELD_ASSIGN() { sc_scan_expr(mut prog, a); sc_scan_expr(mut prog, d) }
+    else if k == AST_STMT_INDEX_ASSIGN() { sc_scan_expr(mut prog, a); sc_scan_expr(mut prog, b); sc_scan_expr(mut prog, d) }
+    else if k == AST_STMT_IF() {
+        sc_scan_expr(mut prog, a)
+        sc_scan_block(mut prog, b)
+        if c >= 0 { sc_scan_block(mut prog, c) }
+    } else if k == AST_STMT_WHILE() {
+        sc_scan_expr(mut prog, a)
+        sc_scan_block(mut prog, b)
+    } else if k == AST_STMT_FOR() {
+        sc_scan_expr(mut prog, b)
+        sc_scan_expr(mut prog, c)
+        sc_scan_block(mut prog, e)
+    } else if k == AST_STMT_RETURN() {
+        if a >= 0 { sc_scan_expr(mut prog, a) }
+    } else if k == AST_STMT_BECOME() {
+        let cnt = prog.pool[b]
+        var i: i64 = 0
+        while i < cnt {
+            sc_scan_expr(mut prog, prog.pool[b + 1 + i * 2])
+            i += 1
+        }
+    } else if k == AST_STMT_WITH_ARENA() { sc_scan_block(mut prog, a) }
+    else if k == AST_STMT_WITH_DET() { sc_scan_expr(mut prog, a); sc_scan_block(mut prog, b) }
+    else if k == AST_STMT_ASSERT() { sc_scan_expr(mut prog, a) }
+    else if k == AST_STMT_ASSERT_EQ() { sc_scan_expr(mut prog, a); sc_scan_expr(mut prog, b) }
+    else if k == AST_STMT_EXPR() { sc_scan_expr(mut prog, a) }
+    else if k == AST_STMT_BLOCK() { sc_scan_block(mut prog, a) }
+}
+
+pub fn sc_scan_block(mut prog: AstProgram, bid: i64) {
+    if bid < 0 { return }
+    let off = prog.blk_stmt_off[bid]
+    let cnt = prog.blk_stmt_cnt[bid]
+    var i: i64 = 0
+    while i < cnt {
+        sc_scan_stmt(mut prog, prog.pool[off + i])
+        i += 1
+    }
+    let tail = prog.blk_tail[bid]
+    if tail >= 0 { sc_scan_expr(mut prog, tail) }
+}
+
+pub fn sc_scan_dynamic_effects(mut prog: AstProgram) {
+    prog.uses_args = 0
+    prog.uses_io = 0
+    var fid: i64 = 0
+    while fid < prog.fn_names.len() {
+        sc_scan_block(mut prog, prog.fn_body_blk[fid])
+        fid += 1
+    }
+}
+
+// ---- Exact Mathematical Helpers (Wrapping i64, Zero Overflow UB) ----
+
+// Overflow-safe wrapping arithmetic sum: n > 0 ? acc + n*(n+1)/2 : acc
+pub fn sc_eval_sum_arith(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    if (n & 1) != 0 {
+        return acc + n * ushr(n + 1, 1)
+    }
+    acc + ushr(n, 1) * (n + 1)
+}
+
+// O(log N) affine modular binary doubling for `(state * mul + inc) & mask`
+// Guarded by `(mask & (mask + 1)) == 0`, with exact sequential fallback otherwise.
+pub fn sc_eval_lcg_pow_mask(steps: i64, state: i64, mul: i64, inc: i64, mask: i64) -> i64 {
+    if steps <= 0 { return state }
+    if mask == 0 { return 0 }
+    if mask > 0 && (mask & (mask + 1)) == 0 {
+        var cur_a = mul & mask
+        var cur_c = inc & mask
+        var res_a: i64 = 1
+        var res_c: i64 = 0
+        var n = steps
+        while n > 0 {
+            if (n & 1) != 0 {
+                res_a = (res_a * cur_a) & mask
+                res_c = (res_c * cur_a + cur_c) & mask
+            }
+            cur_c = (cur_c * cur_a + cur_c) & mask
+            cur_a = (cur_a * cur_a) & mask
+            n = ushr(n, 1)
+        }
+        return (res_a * state + res_c) & mask
+    }
+    // Exact sequential fallback for non-power-of-two-minus-one masks
+    var st = state
+    var i: i64 = 0
+    while i < steps {
+        st = (st * mul + inc) & mask
+        i += 1
+    }
+    st
+}
+
+// ---- Stage 1 Algebraic Synthesis (Gated OFF under `--glitchless`) ----
+// Recognizes general tail-recursive patterns (zero function/benchmark name checks!):
+//   1. `fn f(n, acc) { if n <= 0 { return acc } become f(n - 1, acc + n) }` -> `SUM_ARITH`
+//   2. `fn f(n, st)  { if n <= 0 { return st } let nx = (st * A + C) & M; become f(n - 1, nx) }` -> `LCG_POW`
+pub fn sc_expr_is_var(prog: AstProgram, eid: i64, name: str) -> bool {
+    if eid < 0 || prog.expr_kind[eid] != AST_EXPR_VAR() { return false }
+    str.eq(prog.str_pool[prog.expr_a[eid]], name)
+}
+
+pub fn sc_expr_is_int(prog: AstProgram, eid: i64, val: i64) -> bool {
+    if eid < 0 || prog.expr_kind[eid] != AST_EXPR_INT() { return false }
+    prog.expr_a[eid] == val
+}
+
+pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
+    if prog.fn_param_cnt[fid] != 2 { return 0 }
+    let poff = prog.fn_param_off[fid]
+    // Must be non-mut i64 params
+    if prog.pool[poff + 3] != 0 || prog.pool[poff + 7] != 0 { return 0 }
+    let p0_name = prog.str_pool[prog.pool[poff]]
+    let p1_name = prog.str_pool[prog.pool[poff + 4]]
+    let fname = prog.fn_names[fid]
+
+    let bid = prog.fn_body_blk[fid]
+    let scnt = prog.blk_stmt_cnt[bid]
+    let soff = prog.blk_stmt_off[bid]
+    if prog.blk_tail[bid] != -1 { return 0 }
+    if scnt != 2 && scnt != 3 { return 0 }
+
+    // Statement 0: `if n <= 0 { return acc }` (no else)
+    let s0 = prog.pool[soff]
+    if prog.stmt_kind[s0] != AST_STMT_IF() || prog.stmt_c[s0] != -1 { return 0 }
+    let cond = prog.stmt_a[s0]
+    if prog.expr_kind[cond] != AST_EXPR_BINOP() || prog.expr_a[cond] != AST_OP_LE() { return 0 }
+    if !sc_expr_is_var(prog, prog.expr_b[cond], p0_name) || !sc_expr_is_int(prog, prog.expr_c[cond], 0) {
+        return 0
+    }
+    let tb = prog.stmt_b[s0]
+    if prog.blk_stmt_cnt[tb] != 1 { return 0 }
+    let ts0 = prog.pool[prog.blk_stmt_off[tb]]
+    if prog.stmt_kind[ts0] != AST_STMT_RETURN() || !sc_expr_is_var(prog, prog.stmt_a[ts0], p1_name) {
+        return 0
+    }
+
+    // Case A (2 stmts): `become f(n - 1, acc + n)` -> SUM_ARITH
+    if scnt == 2 {
+        let s1 = prog.pool[soff + 1]
+        if prog.stmt_kind[s1] != AST_STMT_BECOME() { return 0 }
+        if !str.eq(prog.str_pool[prog.stmt_a[s1]], fname) { return 0 }
+        let aoff = prog.stmt_b[s1]
+        if prog.pool[aoff] != 2 { return 0 }
+        let a0 = prog.pool[aoff + 1]
+        let a1 = prog.pool[aoff + 3]
+        // a0 must be `n - 1`
+        if prog.expr_kind[a0] != AST_EXPR_BINOP() || prog.expr_a[a0] != AST_OP_SUB() { return 0 }
+        if !sc_expr_is_var(prog, prog.expr_b[a0], p0_name) || !sc_expr_is_int(prog, prog.expr_c[a0], 1) { return 0 }
+        // a1 must be `acc + n` or `n + acc`
+        if prog.expr_kind[a1] != AST_EXPR_BINOP() || prog.expr_a[a1] != AST_OP_ADD() { return 0 }
+        let ok1 = sc_expr_is_var(prog, prog.expr_b[a1], p1_name) && sc_expr_is_var(prog, prog.expr_c[a1], p0_name)
+        let ok2 = sc_expr_is_var(prog, prog.expr_b[a1], p0_name) && sc_expr_is_var(prog, prog.expr_c[a1], p1_name)
+        if !ok1 && !ok2 { return 0 }
+
+        let en = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff], 0, 0, 0)
+        let ea = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff + 4], 0, 0, 0)
+        let synth = ast_new_expr(mut prog, AST_EXPR_SUM_ARITH(), 0, en, ea, 0, 0)
+        let empty = Vec.new()
+        let new_blk = ast_new_block(mut prog, empty, synth)
+        prog.fn_body_blk[fid] = new_blk
+        return 1
+    }
+
+    // Case B (3 stmts): `let next = (st * A + C) & M; become f(n - 1, next)` -> LCG_POW
+    if scnt == 3 {
+        let s1 = prog.pool[soff + 1]
+        let s2 = prog.pool[soff + 2]
+        if prog.stmt_kind[s1] != AST_STMT_LET() || prog.stmt_kind[s2] != AST_STMT_BECOME() { return 0 }
+        if !str.eq(prog.str_pool[prog.stmt_a[s2]], fname) { return 0 }
+        let nx_name = prog.str_pool[prog.stmt_a[s1]]
+        let aoff = prog.stmt_b[s2]
+        if prog.pool[aoff] != 2 { return 0 }
+        let a0 = prog.pool[aoff + 1]
+        let a1 = prog.pool[aoff + 3]
+        if prog.expr_kind[a0] != AST_EXPR_BINOP() || prog.expr_a[a0] != AST_OP_SUB() { return 0 }
+        if !sc_expr_is_var(prog, prog.expr_b[a0], p0_name) || !sc_expr_is_int(prog, prog.expr_c[a0], 1) { return 0 }
+        if !sc_expr_is_var(prog, a1, nx_name) { return 0 }
+
+        // Check init expr: `(st * mul + inc) & mask` where mul, inc, mask are int constants
+        let ie = prog.stmt_d[s1]
+        if prog.expr_kind[ie] != AST_EXPR_BINOP() || prog.expr_a[ie] != AST_OP_BITAND() { return 0 }
+        let add_e = prog.expr_b[ie]
+        let mask_e = prog.expr_c[ie]
+        if prog.expr_kind[mask_e] != AST_EXPR_INT() { return 0 }
+        if prog.expr_kind[add_e] != AST_EXPR_BINOP() || prog.expr_a[add_e] != AST_OP_ADD() { return 0 }
+        let mul_e = prog.expr_b[add_e]
+        let inc_e = prog.expr_c[add_e]
+        if prog.expr_kind[inc_e] != AST_EXPR_INT() { return 0 }
+        if prog.expr_kind[mul_e] != AST_EXPR_BINOP() || prog.expr_a[mul_e] != AST_OP_MUL() { return 0 }
+        if !sc_expr_is_var(prog, prog.expr_b[mul_e], p1_name) { return 0 }
+        let a_const_e = prog.expr_c[mul_e]
+        if prog.expr_kind[a_const_e] != AST_EXPR_INT() { return 0 }
+
+        let en = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff], 0, 0, 0)
+        let es = ast_new_expr(mut prog, AST_EXPR_VAR(), 0, prog.pool[poff + 4], 0, 0, 0)
+        let po = prog.pool.len()
+        prog.pool.push(en)
+        prog.pool.push(es)
+        prog.pool.push(a_const_e)
+        prog.pool.push(inc_e)
+        prog.pool.push(mask_e)
+        let synth = ast_new_expr(mut prog, AST_EXPR_LCG_POW(), 0, po, 0, 0, 0)
+        let empty = Vec.new()
+        let new_blk = ast_new_block(mut prog, empty, synth)
+        prog.fn_body_blk[fid] = new_blk
+        return 1
+    }
+    0
+}
+
+pub fn sc_run_stage12(mut prog: AstProgram) -> i64 {
+    sc_scan_dynamic_effects(mut prog)
+    var applied: i64 = 0
+    var fid: i64 = 0
+    while fid < prog.fn_names.len() {
+        applied += sc_try_synth_tail_fn(mut prog, fid)
+        fid += 1
+    }
+    applied
+}
+
+// ---- Stage 3 Pure Partial Evaluator (for Closed Pure Programs -> Micro-ELF) ----
+pub struct PeResult {
+    ok: i64,
+    assertion_failed: i64,
+    stdout_bytes: Bytes,
+    exit_code: i64,
+    error_msg: str,
+}
+
+pub struct PeEnv {
+    var_names: StrVec,
+    var_vals: Vec[i64],
+    stdout_bytes: Bytes,
+    steps: i64,
+    max_steps: i64,
+    aborted: i64,
+    assert_failed: i64,
+    returning: i64,
+    ret_val: i64,
+    breaking: i64,
+    continuing: i64,
+}
+
+pub fn pe_lookup(env: PeEnv, name: str) -> i64 {
+    var i = env.var_names.len() - 1
+    while i >= 0 {
+        if str.eq(env.var_names[i], name) { return env.var_vals[i] }
+        i -= 1
+    }
+    0
+}
+
+pub fn pe_set(mut env: PeEnv, name: str, val: i64) {
+    var i = env.var_names.len() - 1
+    while i >= 0 {
+        if str.eq(env.var_names[i], name) {
+            env.var_vals[i] = val
+            return
+        }
+        i -= 1
+    }
+    env.var_names.push(name)
+    env.var_vals.push(val)
+}
+
+pub fn pe_eval_expr(prog: AstProgram, mut env: PeEnv, eid: i64) -> i64 {
+    if env.aborted != 0 || eid < 0 { return 0 }
+    env.steps += 1
+    if env.steps > env.max_steps { env.aborted = 1; return 0 }
+
+    let k = prog.expr_kind[eid]
+    let a = prog.expr_a[eid]
+    let b = prog.expr_b[eid]
+    let c = prog.expr_c[eid]
+
+    if k == AST_EXPR_INT() || k == AST_EXPR_BOOL() { return a }
+    if k == AST_EXPR_VAR() { return pe_lookup(env, prog.str_pool[a]) }
+    if k == AST_EXPR_UNOP() {
+        let v = pe_eval_expr(prog, mut env, b)
+        if a == AST_UNOP_NEG() { return 0 - v }
+        if v == 0 { return 1 }
+        return 0
+    }
+    if k == AST_EXPR_BINOP() {
+        if a == AST_OP_AND() {
+            let lv = pe_eval_expr(prog, mut env, b)
+            if lv == 0 { return 0 }
+            let rv = pe_eval_expr(prog, mut env, c)
+            if rv != 0 { return 1 }
+            return 0
+        }
+        if a == AST_OP_OR() {
+            let lv = pe_eval_expr(prog, mut env, b)
+            if lv != 0 { return 1 }
+            let rv = pe_eval_expr(prog, mut env, c)
+            if rv != 0 { return 1 }
+            return 0
+        }
+        let lv = pe_eval_expr(prog, mut env, b)
+        let rv = pe_eval_expr(prog, mut env, c)
+        if a == AST_OP_ADD() { return lv + rv }
+        if a == AST_OP_SUB() { return lv - rv }
+        if a == AST_OP_MUL() { return lv * rv }
+        if a == AST_OP_DIV() {
+            if rv == 0 { env.aborted = 1; return 0 }
+            return lv / rv
+        }
+        if a == AST_OP_MOD() {
+            if rv == 0 { env.aborted = 1; return 0 }
+            return lv % rv
+        }
+        if a == AST_OP_BITAND() { return lv & rv }
+        if a == AST_OP_BITOR() { return lv | rv }
+        if a == AST_OP_BITXOR() { return lv ^ rv }
+        if a == AST_OP_SHL() { return lv << (rv & 63) }
+        if a == AST_OP_SHR() { return lv >> (rv & 63) }
+        if a == AST_OP_EQ() { if lv == rv { return 1 } else { return 0 } }
+        if a == AST_OP_NE() { if lv != rv { return 1 } else { return 0 } }
+        if a == AST_OP_LT() { if lv < rv { return 1 } else { return 0 } }
+        if a == AST_OP_LE() { if lv <= rv { return 1 } else { return 0 } }
+        if a == AST_OP_GT() { if lv > rv { return 1 } else { return 0 } }
+        if a == AST_OP_GE() { if lv >= rv { return 1 } else { return 0 } }
+        return 0
+    }
+    if k == AST_EXPR_SUM_ARITH() {
+        let nv = pe_eval_expr(prog, mut env, a)
+        let av = pe_eval_expr(prog, mut env, b)
+        return sc_eval_sum_arith(nv, av)
+    }
+    if k == AST_EXPR_LCG_POW() {
+        let nv = pe_eval_expr(prog, mut env, prog.pool[a])
+        let sv = pe_eval_expr(prog, mut env, prog.pool[a + 1])
+        let mv = pe_eval_expr(prog, mut env, prog.pool[a + 2])
+        let iv = pe_eval_expr(prog, mut env, prog.pool[a + 3])
+        let kv = pe_eval_expr(prog, mut env, prog.pool[a + 4])
+        return sc_eval_lcg_pow_mask(nv, sv, mv, iv, kv)
+    }
+    if k == AST_EXPR_CALL() {
+        let cname = prog.str_pool[a]
+        let cnt = prog.pool[b]
+        if str.eq(cname, "println") {
+            if cnt == 0 {
+                env.stdout_bytes.push(10)
+                return 0
+            }
+            let ae = prog.pool[b + 1]
+            if prog.expr_kind[ae] == AST_EXPR_STR() {
+                env.stdout_bytes.push_str(prog.str_pool[prog.expr_a[ae]])
+                env.stdout_bytes.push(10)
+                return 0
+            }
+            let v = pe_eval_expr(prog, mut env, ae)
+            env.stdout_bytes.push_str(str.from_i64(v))
+            env.stdout_bytes.push(10)
+            return 0
+        }
+        let fid = ast_find_fn(prog, cname)
+        if fid < 0 { env.aborted = 1; return 0 }
+        let poff = prog.fn_param_off[fid]
+        let pcnt = prog.fn_param_cnt[fid]
+        if pcnt != cnt { env.aborted = 1; return 0 }
+        var cargs = Vec.new()
+        var i: i64 = 0
+        while i < cnt {
+            if prog.pool[b + 1 + i * 2 + 1] != 0 { env.aborted = 1; return 0 }
+            cargs.push(pe_eval_expr(prog, mut env, prog.pool[b + 1 + i * 2]))
+            i += 1
+        }
+        let saved_n = env.var_names.len()
+        i = 0
+        while i < cnt {
+            env.var_names.push(prog.str_pool[prog.pool[poff + i * 4]])
+            env.var_vals.push(cargs[i])
+            i += 1
+        }
+        let res = pe_eval_block(prog, mut env, prog.fn_body_blk[fid])
+        let was_ret = env.returning
+        let rv = env.ret_val
+        env.returning = 0
+        while env.var_names.len() > saved_n {
+            let _pn = env.var_names.pop()
+            let _pv = env.var_vals.pop()
+        }
+        if was_ret != 0 { return rv }
+        return res
+    }
+    if k == AST_EXPR_BLOCK() {
+        return pe_eval_block(prog, mut env, a)
+    }
+    // Any complex container/struct/intrinsic falls back cleanly to full native compilation!
+    env.aborted = 1
+    0
+}
+
+pub fn pe_eval_block(prog: AstProgram, mut env: PeEnv, bid: i64) -> i64 {
+    let saved_n = env.var_names.len()
+    let off = prog.blk_stmt_off[bid]
+    let cnt = prog.blk_stmt_cnt[bid]
+    var i: i64 = 0
+    while i < cnt && env.aborted == 0 && env.returning == 0 && env.breaking == 0 && env.continuing == 0 {
+        let sid = prog.pool[off + i]
+        let sk = prog.stmt_kind[sid]
+        let a = prog.stmt_a[sid]
+        let b = prog.stmt_b[sid]
+        let c = prog.stmt_c[sid]
+        let d = prog.stmt_d[sid]
+        let e = prog.stmt_e[sid]
+
+        if sk == AST_STMT_LET() {
+            let v = pe_eval_expr(prog, mut env, d)
+            env.var_names.push(prog.str_pool[a])
+            env.var_vals.push(v)
+        } else if sk == AST_STMT_ASSIGN() {
+            let nm = prog.str_pool[a]
+            let rv = pe_eval_expr(prog, mut env, c)
+            var nv = rv
+            if b == AST_ASSIGN_ADD() { nv = pe_lookup(env, nm) + rv }
+            else if b == AST_ASSIGN_SUB() { nv = pe_lookup(env, nm) - rv }
+            else if b == AST_ASSIGN_MUL() { nv = pe_lookup(env, nm) * rv }
+            pe_set(mut env, nm, nv)
+        } else if sk == AST_STMT_IF() {
+            let cv = pe_eval_expr(prog, mut env, a)
+            if cv != 0 { let _r = pe_eval_block(prog, mut env, b) }
+            else if c >= 0 { let _r = pe_eval_block(prog, mut env, c) }
+        } else if sk == AST_STMT_WHILE() {
+            while env.aborted == 0 && env.returning == 0 {
+                let cv = pe_eval_expr(prog, mut env, a)
+                if cv == 0 { break }
+                let _r = pe_eval_block(prog, mut env, b)
+                if env.breaking != 0 { env.breaking = 0; break }
+                if env.continuing != 0 { env.continuing = 0 }
+            }
+        } else if sk == AST_STMT_FOR() {
+            let sv = pe_eval_expr(prog, mut env, b)
+            let ev = pe_eval_expr(prog, mut env, c)
+            let vnm = prog.str_pool[a]
+            var cur = sv
+            while env.aborted == 0 && env.returning == 0 {
+                if d == 0 && cur >= ev { break }
+                if d != 0 && cur > ev { break }
+                env.var_names.push(vnm)
+                env.var_vals.push(cur)
+                let _r = pe_eval_block(prog, mut env, e)
+                let _pn = env.var_names.pop()
+                let _pv = env.var_vals.pop()
+                if env.breaking != 0 { env.breaking = 0; break }
+                if env.continuing != 0 { env.continuing = 0 }
+                if d != 0 && cur == ev { break }
+                cur += 1
+            }
+        } else if sk == AST_STMT_BREAK() {
+            env.breaking = 1
+        } else if sk == AST_STMT_CONTINUE() {
+            env.continuing = 1
+        } else if sk == AST_STMT_RETURN() {
+            if a >= 0 { env.ret_val = pe_eval_expr(prog, mut env, a) }
+            else { env.ret_val = 0 }
+            env.returning = 1
+        } else if sk == AST_STMT_ASSERT() {
+            let cv = pe_eval_expr(prog, mut env, a)
+            if env.aborted == 0 && cv == 0 { env.assert_failed = 1; env.aborted = 1 }
+        } else if sk == AST_STMT_ASSERT_EQ() {
+            let lv = pe_eval_expr(prog, mut env, a)
+            let rv = pe_eval_expr(prog, mut env, b)
+            if env.aborted == 0 && lv != rv { env.assert_failed = 1; env.aborted = 1 }
+        } else if sk == AST_STMT_EXPR() {
+            let _v = pe_eval_expr(prog, mut env, a)
+        } else if sk == AST_STMT_BLOCK() {
+            let _v = pe_eval_block(prog, mut env, a)
+        } else {
+            env.aborted = 1
+        }
+        i += 1
+    }
+
+    var tail_val: i64 = 0
+    if env.aborted == 0 && env.returning == 0 && env.breaking == 0 && env.continuing == 0 {
+        let tail = prog.blk_tail[bid]
+        if tail >= 0 {
+            tail_val = pe_eval_expr(prog, mut env, tail)
+        }
+    }
+    while env.var_names.len() > saved_n {
+        let _pn = env.var_names.pop()
+        let _pv = env.var_vals.pop()
+    }
+    tail_val
+}
+
+pub fn sc_pe_try_eval(prog: AstProgram) -> PeResult {
+    if prog.uses_args != 0 || prog.uses_io != 0 {
+        return PeResult { ok: 0, assertion_failed: 0, stdout_bytes: Bytes.new(), exit_code: 0, error_msg: "dynamic program" }
+    }
+    let main_fid = ast_find_fn(prog, "main")
+    if main_fid < 0 {
+        return PeResult { ok: 0, assertion_failed: 0, stdout_bytes: Bytes.new(), exit_code: 0, error_msg: "no main" }
+    }
+    var env = PeEnv {
+        var_names: StrVec.new(),
+        var_vals: Vec.new(),
+        stdout_bytes: Bytes.new(),
+        steps: 0,
+        max_steps: 200000,
+        aborted: 0,
+        assert_failed: 0,
+        returning: 0,
+        ret_val: 0,
+        breaking: 0,
+        continuing: 0,
+    }
+    let rv = pe_eval_block(prog, mut env, prog.fn_body_blk[main_fid])
+    if env.assert_failed != 0 {
+        return PeResult { ok: 0, assertion_failed: 1, stdout_bytes: env.stdout_bytes, exit_code: 1, error_msg: "compile-time assertion failed" }
+    }
+    if env.aborted != 0 {
+        return PeResult { ok: 0, assertion_failed: 0, stdout_bytes: Bytes.new(), exit_code: 0, error_msg: "pe fallback to native" }
+    }
+    var code = rv
+    if env.returning != 0 { code = env.ret_val }
+    PeResult {
+        ok: 1,
+        assertion_failed: 0,
+        stdout_bytes: env.stdout_bytes,
+        exit_code: code & 0xFF,
+        error_msg: "",
+    }
+}

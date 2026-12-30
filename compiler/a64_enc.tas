@@ -1,0 +1,804 @@
+// TAS Route B — Pure .tas AArch64 Machine Code Encoder (`compiler/a64_enc.tas`)
+//
+// Encodes 32-bit little-endian AArch64 (ARMv8-A + crc32 + pmull + sha2 + asimd)
+// instructions into a `Bytes` buffer and patches PC-relative relocations in-place.
+
+// ---- Condition Codes (ARMv8 Table C1-1) ----
+pub fn A64_COND_EQ() -> i64 { 0 }
+pub fn A64_COND_NE() -> i64 { 1 }
+pub fn A64_COND_CS() -> i64 { 2 } // unsigned >= (HS)
+pub fn A64_COND_CC() -> i64 { 3 } // unsigned <  (LO)
+pub fn A64_COND_MI() -> i64 { 4 }
+pub fn A64_COND_PL() -> i64 { 5 }
+pub fn A64_COND_VS() -> i64 { 6 }
+pub fn A64_COND_VC() -> i64 { 7 }
+pub fn A64_COND_HI() -> i64 { 8 } // unsigned >
+pub fn A64_COND_LS() -> i64 { 9 } // unsigned <=
+pub fn A64_COND_GE() -> i64 { 10 } // signed >=
+pub fn A64_COND_LT() -> i64 { 11 } // signed <
+pub fn A64_COND_GT() -> i64 { 12 } // signed >
+pub fn A64_COND_LE() -> i64 { 13 } // signed <=
+pub fn A64_COND_AL() -> i64 { 14 }
+
+pub fn a64_cond_invert(cond: i64) -> i64 {
+    cond ^ 1
+}
+
+// ---- Shift Types ----
+pub fn A64_SHIFT_LSL() -> i64 { 0 }
+pub fn A64_SHIFT_LSR() -> i64 { 1 }
+pub fn A64_SHIFT_ASR() -> i64 { 2 }
+
+// ---- Special Register Indices ----
+pub fn A64_REG_FP() -> i64  { 29 }
+pub fn A64_REG_LR() -> i64  { 30 }
+pub fn A64_REG_SP() -> i64  { 31 }
+pub fn A64_REG_XZR() -> i64 { 31 }
+pub fn A64_REG_IP0() -> i64 { 16 }
+pub fn A64_REG_IP1() -> i64 { 17 }
+pub fn A64_REG_IP2() -> i64 { 8 }
+
+// ---- Emit helper ----
+pub fn a64_emit(mut code: Bytes, insn: i64) {
+    code.push_u32_le(insn & 0xFFFFFFFF)
+}
+
+// =========================================================================
+// 1. Data Processing — Immediate
+// =========================================================================
+
+pub fn a64_add_imm(rd: i64, rn: i64, imm12: i64, shift12: i64) -> i64 {
+    0x91000000 | ((shift12 & 1) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_adds_imm(rd: i64, rn: i64, imm12: i64, shift12: i64) -> i64 {
+    0xB1000000 | ((shift12 & 1) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_sub_imm(rd: i64, rn: i64, imm12: i64, shift12: i64) -> i64 {
+    0xD1000000 | ((shift12 & 1) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_subs_imm(rd: i64, rn: i64, imm12: i64, shift12: i64) -> i64 {
+    0xF1000000 | ((shift12 & 1) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_cmp_imm(rn: i64, imm12: i64) -> i64 {
+    a64_subs_imm(31, rn, imm12, 0)
+}
+
+pub fn a64_cmn_imm(rn: i64, imm12: i64) -> i64 {
+    a64_adds_imm(31, rn, imm12, 0)
+}
+
+pub fn a64_mov_from_sp(rd: i64) -> i64 {
+    a64_add_imm(rd, 31, 0, 0)
+}
+
+pub fn a64_mov_to_sp(rn: i64) -> i64 {
+    a64_add_imm(31, rn, 0, 0)
+}
+
+pub fn a64_movz(rd: i64, imm16: i64, hw: i64) -> i64 {
+    0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+pub fn a64_movn(rd: i64, imm16: i64, hw: i64) -> i64 {
+    0x92800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+pub fn a64_movk(rd: i64, imm16: i64, hw: i64) -> i64 {
+    0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+// Materialize arbitrary 64-bit signed/unsigned constant into Xd in 1..4 instructions.
+pub fn a64_emit_mov_imm64(mut code: Bytes, rd: i64, val: i64) {
+    let h0 = val & 0xFFFF
+    let h1 = ushr(val, 16) & 0xFFFF
+    let h2 = ushr(val, 32) & 0xFFFF
+    let h3 = ushr(val, 48) & 0xFFFF
+
+    var zeros: i64 = 0
+    var ones: i64 = 0
+    if h0 == 0 { zeros += 1 }
+    if h1 == 0 { zeros += 1 }
+    if h2 == 0 { zeros += 1 }
+    if h3 == 0 { zeros += 1 }
+    if h0 == 0xFFFF { ones += 1 }
+    if h1 == 0xFFFF { ones += 1 }
+    if h2 == 0xFFFF { ones += 1 }
+    if h3 == 0xFFFF { ones += 1 }
+
+    if ones > zeros {
+        var started = false
+        if h0 != 0xFFFF {
+            a64_emit(mut code, a64_movn(rd, h0 ^ 0xFFFF, 0))
+            started = true
+        }
+        if h1 != 0xFFFF {
+            if started { a64_emit(mut code, a64_movk(rd, h1, 1)) }
+            else { a64_emit(mut code, a64_movn(rd, h1 ^ 0xFFFF, 1)); started = true }
+        }
+        if h2 != 0xFFFF {
+            if started { a64_emit(mut code, a64_movk(rd, h2, 2)) }
+            else { a64_emit(mut code, a64_movn(rd, h2 ^ 0xFFFF, 2)); started = true }
+        }
+        if h3 != 0xFFFF {
+            if started { a64_emit(mut code, a64_movk(rd, h3, 3)) }
+            else { a64_emit(mut code, a64_movn(rd, h3 ^ 0xFFFF, 3)); started = true }
+        }
+        if !started {
+            a64_emit(mut code, a64_movn(rd, 0, 0))
+        }
+        return
+    }
+
+    var started = false
+    if h0 != 0 {
+        a64_emit(mut code, a64_movz(rd, h0, 0))
+        started = true
+    }
+    if h1 != 0 {
+        if started { a64_emit(mut code, a64_movk(rd, h1, 1)) }
+        else { a64_emit(mut code, a64_movz(rd, h1, 1)); started = true }
+    }
+    if h2 != 0 {
+        if started { a64_emit(mut code, a64_movk(rd, h2, 2)) }
+        else { a64_emit(mut code, a64_movz(rd, h2, 2)); started = true }
+    }
+    if h3 != 0 {
+        if started { a64_emit(mut code, a64_movk(rd, h3, 3)) }
+        else { a64_emit(mut code, a64_movz(rd, h3, 3)); started = true }
+    }
+    if !started {
+        a64_emit(mut code, a64_movz(rd, 0, 0))
+    }
+}
+
+pub fn a64_adr(rd: i64, byte_off: i64) -> i64 {
+    let imm = byte_off & 0x1FFFFF
+    let immlo = imm & 3
+    let immhi = ushr(imm, 2) & 0x7FFFF
+    0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+}
+
+pub fn a64_adrp(rd: i64, page_off: i64) -> i64 {
+    let imm = page_off & 0x1FFFFF
+    let immlo = imm & 3
+    let immhi = ushr(imm, 2) & 0x7FFFF
+    0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+}
+
+// Bitfield immediate shifts (64-bit)
+pub fn a64_ubfm(rd: i64, rn: i64, immr: i64, imms: i64) -> i64 {
+    0xD3400000 | ((immr & 63) << 16) | ((imms & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_sbfm(rd: i64, rn: i64, immr: i64, imms: i64) -> i64 {
+    0x93400000 | ((immr & 63) << 16) | ((imms & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_lsl_imm(rd: i64, rn: i64, shift: i64) -> i64 {
+    let s = shift & 63
+    if s == 0 {
+        return a64_mov_reg(rd, rn)
+    }
+    a64_ubfm(rd, rn, (64 - s) & 63, 63 - s)
+}
+
+pub fn a64_lsr_imm(rd: i64, rn: i64, shift: i64) -> i64 {
+    a64_ubfm(rd, rn, shift & 63, 63)
+}
+
+pub fn a64_asr_imm(rd: i64, rn: i64, shift: i64) -> i64 {
+    a64_sbfm(rd, rn, shift & 63, 63)
+}
+
+// Low-bits contiguous mask immediate (1 <= width <= 63): mask = (1 << width) - 1
+pub fn a64_and_lowmask(rd: i64, rn: i64, width: i64) -> i64 {
+    0x92400000 | (((width - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_tst_lowmask(rn: i64, width: i64) -> i64 {
+    0xF2400000 | (((width - 1) & 63) << 10) | ((rn & 31) << 5) | 31
+}
+
+// =========================================================================
+// 2. Data Processing — Register
+// =========================================================================
+
+pub fn a64_add_reg(rd: i64, rn: i64, rm: i64, shift_type: i64, shift_amt: i64) -> i64 {
+    0x8B000000 | ((shift_type & 3) << 22) | ((rm & 31) << 16) | ((shift_amt & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_adds_reg(rd: i64, rn: i64, rm: i64, shift_type: i64, shift_amt: i64) -> i64 {
+    0xAB000000 | ((shift_type & 3) << 22) | ((rm & 31) << 16) | ((shift_amt & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_sub_reg(rd: i64, rn: i64, rm: i64, shift_type: i64, shift_amt: i64) -> i64 {
+    0xCB000000 | ((shift_type & 3) << 22) | ((rm & 31) << 16) | ((shift_amt & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_subs_reg(rd: i64, rn: i64, rm: i64, shift_type: i64, shift_amt: i64) -> i64 {
+    0xEB000000 | ((shift_type & 3) << 22) | ((rm & 31) << 16) | ((shift_amt & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_cmp_reg(rn: i64, rm: i64) -> i64 {
+    a64_subs_reg(31, rn, rm, 0, 0)
+}
+
+pub fn a64_neg_reg(rd: i64, rm: i64) -> i64 {
+    a64_sub_reg(rd, 31, rm, 0, 0)
+}
+
+pub fn a64_and_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x8A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_bic_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x8A200000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_orr_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0xAA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_eor_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0xCA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_tst_reg(rn: i64, rm: i64) -> i64 {
+    0xEA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | 31
+}
+
+pub fn a64_mov_reg(rd: i64, rm: i64) -> i64 {
+    0xAA0003E0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+pub fn a64_mvn_reg(rd: i64, rm: i64) -> i64 {
+    0xAA2003E0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+// Multiply, Divide, Variable Shifts, Bit-Ops
+pub fn a64_madd(rd: i64, rn: i64, rm: i64, ra: i64) -> i64 {
+    0x9B000000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_msub(rd: i64, rn: i64, rm: i64, ra: i64) -> i64 {
+    0x9B008000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_mul(rd: i64, rn: i64, rm: i64) -> i64 {
+    a64_madd(rd, rn, rm, 31)
+}
+
+pub fn a64_umulh(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9BC07C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_smulh(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9B407C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_udiv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC00800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_sdiv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC00C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_lslv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_lsrv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC02400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_asrv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC02800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_rbit(rd: i64, rn: i64) -> i64 {
+    0xDAC00000 | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_rev32(rd: i64, rn: i64) -> i64 {
+    0xDAC00800 | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_rev(rd: i64, rn: i64) -> i64 {
+    0xDAC00C00 | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_clz(rd: i64, rn: i64) -> i64 {
+    0xDAC01000 | ((rn & 31) << 5) | (rd & 31)
+}
+
+// Conditional Select
+pub fn a64_csel(rd: i64, rn: i64, rm: i64, cond: i64) -> i64 {
+    0x9A800000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_csinc(rd: i64, rn: i64, rm: i64, cond: i64) -> i64 {
+    0x9A800400 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_csinv(rd: i64, rn: i64, rm: i64, cond: i64) -> i64 {
+    0xDA800000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_csneg(rd: i64, rn: i64, rm: i64, cond: i64) -> i64 {
+    0xDA800400 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_cset(rd: i64, cond: i64) -> i64 {
+    a64_csinc(rd, 31, 31, cond ^ 1)
+}
+
+// =========================================================================
+// 3. Branches & System Instructions
+// =========================================================================
+
+pub fn a64_b(byte_off: i64) -> i64 {
+    0x14000000 | ((byte_off >> 2) & 0x03FFFFFF)
+}
+
+pub fn a64_bl(byte_off: i64) -> i64 {
+    0x94000000 | ((byte_off >> 2) & 0x03FFFFFF)
+}
+
+pub fn a64_bcond(cond: i64, byte_off: i64) -> i64 {
+    0x54000000 | (((byte_off >> 2) & 0x7FFFF) << 5) | (cond & 15)
+}
+
+pub fn a64_cbz(rt: i64, byte_off: i64) -> i64 {
+    0xB4000000 | (((byte_off >> 2) & 0x7FFFF) << 5) | (rt & 31)
+}
+
+pub fn a64_cbnz(rt: i64, byte_off: i64) -> i64 {
+    0xB5000000 | (((byte_off >> 2) & 0x7FFFF) << 5) | (rt & 31)
+}
+
+pub fn a64_tbz(rt: i64, bit: i64, byte_off: i64) -> i64 {
+    let b5 = ushr(bit, 5) & 1
+    let b40 = bit & 31
+    0x36000000 | (b5 << 31) | (b40 << 19) | (((byte_off >> 2) & 0x3FFF) << 5) | (rt & 31)
+}
+
+pub fn a64_tbnz(rt: i64, bit: i64, byte_off: i64) -> i64 {
+    let b5 = ushr(bit, 5) & 1
+    let b40 = bit & 31
+    0x37000000 | (b5 << 31) | (b40 << 19) | (((byte_off >> 2) & 0x3FFF) << 5) | (rt & 31)
+}
+
+pub fn a64_br(rn: i64) -> i64 {
+    0xD61F0000 | ((rn & 31) << 5)
+}
+
+pub fn a64_blr(rn: i64) -> i64 {
+    0xD63F0000 | ((rn & 31) << 5)
+}
+
+pub fn a64_ret() -> i64 {
+    0xD65F03C0
+}
+
+pub fn a64_svc(imm16: i64) -> i64 {
+    0xD4000001 | ((imm16 & 0xFFFF) << 5)
+}
+
+pub fn a64_brk(imm16: i64) -> i64 {
+    0xD4200000 | ((imm16 & 0xFFFF) << 5)
+}
+
+pub fn a64_nop() -> i64 {
+    0xD503201F
+}
+
+pub fn a64_yield() -> i64 {
+    0xD503203F
+}
+
+pub fn a64_prfm_pldl1keep(rn: i64) -> i64 {
+    0xF9800000 | ((rn & 31) << 5)
+}
+
+// Atomics (ARMv8-A acquire/release & LL/SC)
+pub fn a64_ldar_x(rt: i64, rn: i64) -> i64 {
+    0xC8DFFC00 | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_stlr_x(rt: i64, rn: i64) -> i64 {
+    0xC89FFC00 | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldaxr_x(rt: i64, rn: i64) -> i64 {
+    0xC85FFC00 | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_stlxr_x(rs: i64, rt: i64, rn: i64) -> i64 {
+    0xC800FC00 | ((rs & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+// =========================================================================
+// 4. Loads & Stores (GPR + SIMD Q)
+// =========================================================================
+
+// Unsigned immediate offset loads/stores
+pub fn a64_ldr_x_uoff(rt: i64, rn: i64, byte_off: i64) -> i64 {
+    0xF9400000 | ((ushr(byte_off, 3) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_str_x_uoff(rt: i64, rn: i64, byte_off: i64) -> i64 {
+    0xF9000000 | ((ushr(byte_off, 3) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldr_w_uoff(rt: i64, rn: i64, byte_off: i64) -> i64 {
+    0xB9400000 | ((ushr(byte_off, 2) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_str_w_uoff(rt: i64, rn: i64, byte_off: i64) -> i64 {
+    0xB9000000 | ((ushr(byte_off, 2) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldrh_uoff(rt: i64, rn: i64, byte_off: i64) -> i64 {
+    0x79400000 | ((ushr(byte_off, 1) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_strh_uoff(rt: i64, rn: i64, byte_off: i64) -> i64 {
+    0x79000000 | ((ushr(byte_off, 1) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldrb_uoff(rt: i64, rn: i64, byte_off: i64) -> i64 {
+    0x39400000 | ((byte_off & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_strb_uoff(rt: i64, rn: i64, byte_off: i64) -> i64 {
+    0x39000000 | ((byte_off & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldr_q_uoff(qt: i64, rn: i64, byte_off: i64) -> i64 {
+    0x3DC00000 | ((ushr(byte_off, 4) & 0xFFF) << 10) | ((rn & 31) << 5) | (qt & 31)
+}
+
+pub fn a64_str_q_uoff(qt: i64, rn: i64, byte_off: i64) -> i64 {
+    0x3D800000 | ((ushr(byte_off, 4) & 0xFFF) << 10) | ((rn & 31) << 5) | (qt & 31)
+}
+
+// Signed unscaled 9-bit immediate loads/stores ([-256, 255]) for FP-relative spill slots
+pub fn a64_ldur_x(rt: i64, rn: i64, simm9: i64) -> i64 {
+    0xF8400000 | ((simm9 & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_stur_x(rt: i64, rn: i64, simm9: i64) -> i64 {
+    0xF8000000 | ((simm9 & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldur_q(qt: i64, rn: i64, simm9: i64) -> i64 {
+    0x3CC00000 | ((simm9 & 0x1FF) << 12) | ((rn & 31) << 5) | (qt & 31)
+}
+
+pub fn a64_stur_q(qt: i64, rn: i64, simm9: i64) -> i64 {
+    0x3C800000 | ((simm9 & 0x1FF) << 12) | ((rn & 31) << 5) | (qt & 31)
+}
+
+// Indexed register loads/stores: [Xn, Xm, lsl #3] / [Xn, Xm]
+pub fn a64_ldr_x_idx_lsl3(rt: i64, rn: i64, rm: i64) -> i64 {
+    0xF8607800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_str_x_idx_lsl3(rt: i64, rn: i64, rm: i64) -> i64 {
+    0xF8207800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldrb_idx(rt: i64, rn: i64, rm: i64) -> i64 {
+    0x38606800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_strb_idx(rt: i64, rn: i64, rm: i64) -> i64 {
+    0x38206800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+// Pair loads/stores (signed offset, pre-index, post-index)
+pub fn a64_stp_x_pre(rt: i64, rt2: i64, rn: i64, byte_off: i64) -> i64 {
+    0xA9800000 | (((byte_off >> 3) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldp_x_post(rt: i64, rt2: i64, rn: i64, byte_off: i64) -> i64 {
+    0xA8C00000 | (((byte_off >> 3) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_stp_x_off(rt: i64, rt2: i64, rn: i64, byte_off: i64) -> i64 {
+    0xA9000000 | (((byte_off >> 3) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldp_x_off(rt: i64, rt2: i64, rn: i64, byte_off: i64) -> i64 {
+    0xA9400000 | (((byte_off >> 3) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldp_w_off(rt: i64, rt2: i64, rn: i64, byte_off: i64) -> i64 {
+    0x29400000 | (((byte_off >> 2) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_stp_q_off(qt: i64, qt2: i64, rn: i64, byte_off: i64) -> i64 {
+    0xAD000000 | (((byte_off >> 4) & 0x7F) << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt & 31)
+}
+
+pub fn a64_ldp_q_off(qt: i64, qt2: i64, rn: i64, byte_off: i64) -> i64 {
+    0xAD400000 | (((byte_off >> 4) & 0x7F) << 15) | ((qt2 & 31) << 10) | ((rn & 31) << 5) | (qt & 31)
+}
+
+// =========================================================================
+// 5. Hardware Crypto, CRC32C & NEON (ASIMD)
+// =========================================================================
+
+// CRC32C (Castagnoli)
+pub fn a64_crc32cb(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x1AC05000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_crc32ch(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x1AC05400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_crc32cw(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x1AC05800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_crc32cx(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC05C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+// PMULL / PMULL2 (64x64 -> 128 carry-less multiply)
+pub fn a64_pmull(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x0EE0E000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_pmull2(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4EE0E000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+// ARMv8 Crypto SHA-256
+pub fn a64_sha256h(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x5E004000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_sha256h2(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x5E005000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_sha256su0(vd: i64, vn: i64) -> i64 {
+    0x5E282800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_sha256su1(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x5E006000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+// NEON Structure Load/Store (16B)
+pub fn a64_ld3_16b(vt: i64, rn: i64) -> i64 {
+    0x4C404000 | ((rn & 31) << 5) | (vt & 31)
+}
+
+pub fn a64_st3_16b(vt: i64, rn: i64) -> i64 {
+    0x4C004000 | ((rn & 31) << 5) | (vt & 31)
+}
+
+pub fn a64_ld4_16b(vt: i64, rn: i64) -> i64 {
+    0x4C400000 | ((rn & 31) << 5) | (vt & 31)
+}
+
+pub fn a64_st4_16b(vt: i64, rn: i64) -> i64 {
+    0x4C000000 | ((rn & 31) << 5) | (vt & 31)
+}
+
+// NEON Dup / Lane Insert / Lane Extract
+pub fn a64_dup_16b(vd: i64, rn: i64) -> i64 {
+    0x4E010C00 | ((rn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_dup_4s(vd: i64, rn: i64) -> i64 {
+    0x4E040C00 | ((rn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_dup_2d(vd: i64, rn: i64) -> i64 {
+    0x4E080C00 | ((rn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_ins_d(vd: i64, lane: i64, rn: i64) -> i64 {
+    0x4E081C00 | ((lane & 1) << 20) | ((rn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_umov_d(rd: i64, vn: i64, lane: i64) -> i64 {
+    0x4E083C00 | ((lane & 1) << 20) | ((vn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_umov_b0(rd: i64, vn: i64) -> i64 {
+    0x0E013C00 | ((vn & 31) << 5) | (rd & 31)
+}
+
+// NEON Vector ALU & Bitwise
+pub fn a64_vadd_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E208400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vsub_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E208400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vuqsub_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E202C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vadd_4s(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4EA08400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vadd_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4EE08400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vsub_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6EE08400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vand_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E201C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vorr_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4EA01C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vmov_16b(vd: i64, vn: i64) -> i64 {
+    a64_vorr_16b(vd, vn, vn)
+}
+
+pub fn a64_veor_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E201C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vbic_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E601C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vbsl_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E601C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+// NEON Byte-Lane Immediate Shifts
+pub fn a64_vshl_16b(vd: i64, vn: i64, imm: i64) -> i64 {
+    0x4F005400 | (((8 + (imm & 7)) & 0x7F) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vushr_16b(vd: i64, vn: i64, imm: i64) -> i64 {
+    0x6F000400 | (((16 - imm) & 0x7F) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vsli_16b(vd: i64, vn: i64, imm: i64) -> i64 {
+    0x6F005400 | (((8 + (imm & 7)) & 0x7F) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vsri_16b(vd: i64, vn: i64, imm: i64) -> i64 {
+    0x6F004400 | (((16 - imm) & 0x7F) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+// NEON Comparisons, Table Lookup, Permute, Reductions
+pub fn a64_vcmeq_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E208C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vcmgt_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E203400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vcmhi_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x6E203400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vcmge_16b(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E203C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vcmge_2d(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4EE03C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vcmlt0_16b(vd: i64, vn: i64) -> i64 {
+    0x4E20A800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vshrn4_8b(vd: i64, vn: i64) -> i64 {
+    0x0F0C8400 | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_fmov_x_d(rd: i64, vn: i64) -> i64 {
+    0x9E660000 | ((vn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_fmov_d_x(vd: i64, rn: i64) -> i64 {
+    0x9E670000 | ((rn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vtbl1(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E000000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vtbl2(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E002000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vtbl4(vd: i64, vn: i64, vm: i64) -> i64 {
+    0x4E006000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vrev32_16b(vd: i64, vn: i64) -> i64 {
+    0x6E200800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vext_16b(vd: i64, vn: i64, vm: i64, imm4: i64) -> i64 {
+    0x6E000000 | ((vm & 31) << 16) | ((imm4 & 15) << 11) | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vaddv_16b(vd: i64, vn: i64) -> i64 {
+    0x4E31B800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vumaxv_16b(vd: i64, vn: i64) -> i64 {
+    0x6E30A800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+pub fn a64_vaddp_2d(vd: i64, vn: i64) -> i64 {
+    0x5EF1B800 | ((vn & 31) << 5) | (vd & 31)
+}
+
+// =========================================================================
+// 6. In-Place Relocation Patchers
+// =========================================================================
+
+pub fn a64_read_u32_le(code: Bytes, off: i64) -> i64 {
+    let b0 = code[off] & 0xFF
+    let b1 = code[off + 1] & 0xFF
+    let b2 = code[off + 2] & 0xFF
+    let b3 = code[off + 3] & 0xFF
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+// Patch B / BL at `patch_off` targeting `target_off` (byte offsets in `.text`).
+pub fn a64_patch_b26(mut code: Bytes, patch_off: i64, target_off: i64) {
+    let orig = a64_read_u32_le(code, patch_off)
+    let delta = target_off - patch_off
+    let patched = (orig & 0xFC000000) | ((delta >> 2) & 0x03FFFFFF)
+    code.set_u32_le(patch_off, patched)
+}
+
+// Patch B.cond / CBZ / CBNZ at `patch_off` targeting `target_off`.
+pub fn a64_patch_b19(mut code: Bytes, patch_off: i64, target_off: i64) {
+    let orig = a64_read_u32_le(code, patch_off)
+    let delta = target_off - patch_off
+    let patched = (orig & 0xFF00001F) | (((delta >> 2) & 0x7FFFF) << 5)
+    code.set_u32_le(patch_off, patched)
+}
+
+// Patch TBZ / TBNZ at `patch_off` targeting `target_off`.
+pub fn a64_patch_tbz14(mut code: Bytes, patch_off: i64, target_off: i64) {
+    let orig = a64_read_u32_le(code, patch_off)
+    let delta = target_off - patch_off
+    let patched = (orig & 0xFFF8001F) | (((delta >> 2) & 0x3FFF) << 5)
+    code.set_u32_le(patch_off, patched)
+}
+
+// Patch ADRP + ADD pair at `patch_off` (vaddr `pc_vaddr`) to target `sym_vaddr`.
+pub fn a64_patch_adrp_add(mut code: Bytes, patch_off: i64, pc_vaddr: i64, sym_vaddr: i64) {
+    let orig_adrp = a64_read_u32_le(code, patch_off)
+    let orig_add = a64_read_u32_le(code, patch_off + 4)
+    let rd = orig_adrp & 31
+    let pc_page = pc_vaddr & -4096
+    let sym_page = sym_vaddr & -4096
+    let page_delta = (sym_page - pc_page) >> 12
+    let lo12 = sym_vaddr & 0xFFF
+    code.set_u32_le(patch_off, a64_adrp(rd, page_delta))
+    code.set_u32_le(patch_off + 4, (orig_add & 0xFFC003FF) | (lo12 << 10))
+}

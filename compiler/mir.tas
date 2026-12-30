@@ -1,0 +1,521 @@
+// TAS Route B — Compact SOA SSA MIR Representation & Builder (`compiler/mir.tas`)
+//
+// Zero-GC Structure-of-Arrays (SOA) flat `Vec[i64]` SSA IR designed for fast
+// self-hosted compilation, LICM, strength reduction, NEON vectorization,
+// loop-depth-weighted linear-scan regalloc, and AArch64 instruction selection.
+
+// ---- MIR Value Types ----
+pub fn MIR_TY_VOID() -> i64 { 0 }
+pub fn MIR_TY_I64() -> i64  { 1 }
+pub fn MIR_TY_PTR() -> i64  { 2 }
+pub fn MIR_TY_V128() -> i64 { 3 }
+pub fn MIR_TY_AGG() -> i64  { 4 }
+
+// ---- MIR Instruction Flags (bitmask) ----
+pub fn MIR_FL_NONE() -> i64      { 0 }
+pub fn MIR_FL_PURE() -> i64      { 1 }
+pub fn MIR_FL_NO_TRAP() -> i64   { 2 }
+pub fn MIR_FL_INVARIANT() -> i64 { 4 }
+pub fn MIR_FL_DEAD() -> i64      { 8 }
+pub fn MIR_FL_NONNEG() -> i64    { 16 }
+
+// ---- MIR Comparison Predicates ----
+pub fn MIR_CMP_EQ() -> i64  { 0 }
+pub fn MIR_CMP_NE() -> i64  { 1 }
+pub fn MIR_CMP_SLT() -> i64 { 2 }
+pub fn MIR_CMP_SLE() -> i64 { 3 }
+pub fn MIR_CMP_SGT() -> i64 { 4 }
+pub fn MIR_CMP_SGE() -> i64 { 5 }
+pub fn MIR_CMP_ULT() -> i64 { 6 }
+pub fn MIR_CMP_ULE() -> i64 { 7 }
+pub fn MIR_CMP_UGT() -> i64 { 8 }
+pub fn MIR_CMP_UGE() -> i64 { 9 }
+
+// ---- MIR Opcodes ----
+// Constants, Params, SSA Control (1..9)
+pub fn MIR_OP_NOP() -> i64        { 0 }
+pub fn MIR_OP_CONST_I64() -> i64  { 1 }
+pub fn MIR_OP_CONST_ADDR() -> i64 { 2 }
+pub fn MIR_OP_PARAM() -> i64      { 3 }
+pub fn MIR_OP_PHI() -> i64        { 4 }
+pub fn MIR_OP_COPY() -> i64       { 5 }
+pub fn MIR_OP_ALLOCA() -> i64     { 6 }
+pub fn MIR_OP_RT_BSS() -> i64     { 7 }
+pub fn MIR_OP_STR_DATA() -> i64   { 8 }
+pub fn MIR_OP_STR_MAKE() -> i64   { 9 }
+
+// Scalar Integer ALU & Bitops (10..39)
+pub fn MIR_OP_ADD() -> i64     { 10 }
+pub fn MIR_OP_SUB() -> i64     { 11 }
+pub fn MIR_OP_MUL() -> i64     { 12 }
+pub fn MIR_OP_UMULH() -> i64   { 13 }
+pub fn MIR_OP_SMULH() -> i64   { 14 }
+pub fn MIR_OP_SDIV() -> i64    { 15 }
+pub fn MIR_OP_SMOD() -> i64    { 16 }
+pub fn MIR_OP_UDIV() -> i64    { 17 }
+pub fn MIR_OP_UMOD() -> i64    { 18 }
+pub fn MIR_OP_AND() -> i64     { 19 }
+pub fn MIR_OP_OR() -> i64      { 20 }
+pub fn MIR_OP_XOR() -> i64     { 21 }
+pub fn MIR_OP_SHL() -> i64     { 22 }
+pub fn MIR_OP_ASR() -> i64     { 23 }
+pub fn MIR_OP_LSR() -> i64     { 24 }
+pub fn MIR_OP_NEG() -> i64     { 25 }
+pub fn MIR_OP_NOT() -> i64     { 26 }
+pub fn MIR_OP_CLZ() -> i64     { 27 }
+pub fn MIR_OP_CTZ() -> i64     { 28 }
+pub fn MIR_OP_RBIT() -> i64    { 29 }
+pub fn MIR_OP_BSWAP64() -> i64 { 30 }
+pub fn MIR_OP_BSWAP32() -> i64 { 31 }
+pub fn MIR_OP_MADD() -> i64    { 32 } // a * b + c
+pub fn MIR_OP_MSUB() -> i64    { 33 } // c - a * b
+pub fn MIR_OP_CMP() -> i64     { 34 } // cmp(a, b, pred=c) -> 0/1
+pub fn MIR_OP_SELECT() -> i64  { 35 } // select(cond=a, true_v=b, false_v=c)
+pub fn MIR_OP_CSEL_GT() -> i64 { 36 } // csel_gt(a, b, extra->[t, f])
+
+// Memory Ops (40..59)
+pub fn MIR_OP_LOAD8_U() -> i64    { 40 }
+pub fn MIR_OP_LOAD16_U() -> i64   { 41 }
+pub fn MIR_OP_LOAD32_U() -> i64   { 42 }
+pub fn MIR_OP_LOAD64() -> i64     { 43 }
+pub fn MIR_OP_STORE8() -> i64     { 44 }
+pub fn MIR_OP_STORE16() -> i64    { 45 }
+pub fn MIR_OP_STORE32() -> i64    { 46 }
+pub fn MIR_OP_STORE64() -> i64    { 47 }
+pub fn MIR_OP_LOAD64_IDX() -> i64 { 48 } // [base + idx*8]
+pub fn MIR_OP_STORE64_IDX() -> i64 { 49 }
+pub fn MIR_OP_LOAD8_IDX() -> i64  { 50 } // [base + idx]
+pub fn MIR_OP_STORE8_IDX() -> i64 { 51 }
+pub fn MIR_OP_PRFM_READ() -> i64  { 52 }
+pub fn MIR_OP_LDAR_I64() -> i64   { 53 }
+pub fn MIR_OP_STLR_I64() -> i64   { 54 }
+pub fn MIR_OP_CAS_I64() -> i64    { 55 }
+pub fn MIR_OP_YIELD() -> i64      { 56 }
+
+// Control Flow & Calls & Syscalls (60..79)
+pub fn MIR_OP_JMP() -> i64      { 60 }
+pub fn MIR_OP_BR() -> i64       { 61 }
+pub fn MIR_OP_BR_CMP() -> i64   { 62 }
+pub fn MIR_OP_BR_TBZ() -> i64   { 63 }
+pub fn MIR_OP_BR_TBNZ() -> i64  { 64 }
+pub fn MIR_OP_CALL() -> i64     { 65 }
+pub fn MIR_OP_TAILCALL() -> i64 { 66 }
+pub fn MIR_OP_RET() -> i64      { 67 }
+pub fn MIR_OP_TRAP() -> i64     { 68 }
+pub fn MIR_OP_SYSCALL() -> i64  { 69 }
+
+// Hardware Crypto & CRC32C Intrinsics (80..99)
+pub fn MIR_OP_CRC32CB() -> i64   { 80 }
+pub fn MIR_OP_CRC32CH() -> i64   { 81 }
+pub fn MIR_OP_CRC32CW() -> i64   { 82 }
+pub fn MIR_OP_CRC32CX() -> i64   { 83 }
+pub fn MIR_OP_PMULL_LO() -> i64     { 84 }
+pub fn MIR_OP_PMULL_HI() -> i64     { 85 }
+pub fn MIR_OP_PMULL_LO_I64() -> i64 { 90 }
+pub fn MIR_OP_SHA256H() -> i64   { 86 }
+pub fn MIR_OP_SHA256H2() -> i64  { 87 }
+pub fn MIR_OP_SHA256SU0() -> i64 { 88 }
+pub fn MIR_OP_SHA256SU1() -> i64 { 89 }
+
+// NEON 128-bit SIMD Intrinsics (100..139)
+pub fn MIR_OP_VLOAD128() -> i64   { 100 }
+pub fn MIR_OP_VSTORE128() -> i64  { 101 }
+pub fn MIR_OP_VLD3_16B() -> i64   { 102 }
+pub fn MIR_OP_VST3_16B() -> i64   { 103 }
+pub fn MIR_OP_VLD4_16B() -> i64   { 104 }
+pub fn MIR_OP_VST4_16B() -> i64   { 105 }
+pub fn MIR_OP_VDUP_U8() -> i64    { 106 }
+pub fn MIR_OP_VDUP_U32() -> i64   { 107 }
+pub fn MIR_OP_VDUP_I64() -> i64   { 108 }
+pub fn MIR_OP_VINS_I64() -> i64   { 109 }
+pub fn MIR_OP_VEXT_I64() -> i64   { 110 }
+pub fn MIR_OP_VADD_16B() -> i64   { 111 }
+pub fn MIR_OP_VSUB_16B() -> i64   { 112 }
+pub fn MIR_OP_VADD_4S() -> i64    { 113 }
+pub fn MIR_OP_VADD_2D() -> i64    { 114 }
+pub fn MIR_OP_VSUB_2D() -> i64    { 115 }
+pub fn MIR_OP_VAND() -> i64       { 116 }
+pub fn MIR_OP_VORR() -> i64       { 117 }
+pub fn MIR_OP_VEOR() -> i64       { 118 }
+pub fn MIR_OP_VBIC() -> i64       { 119 }
+pub fn MIR_OP_VBSL() -> i64       { 120 }
+pub fn MIR_OP_VSHL_16B() -> i64   { 121 }
+pub fn MIR_OP_VUSHR_16B() -> i64  { 122 }
+pub fn MIR_OP_VSLI_16B() -> i64   { 123 }
+pub fn MIR_OP_VSRI_16B() -> i64   { 124 }
+pub fn MIR_OP_VCMEQ_16B() -> i64  { 125 }
+pub fn MIR_OP_VCMGT_16B() -> i64  { 126 }
+pub fn MIR_OP_VCMHI_16B() -> i64  { 127 }
+pub fn MIR_OP_VCMGE_2D() -> i64   { 128 }
+pub fn MIR_OP_VTBL1() -> i64      { 129 }
+pub fn MIR_OP_VTBL2() -> i64      { 130 }
+pub fn MIR_OP_VTBL4() -> i64      { 131 }
+pub fn MIR_OP_VREV32_16B() -> i64 { 132 }
+pub fn MIR_OP_VEXT_16B() -> i64   { 133 }
+pub fn MIR_OP_VADDV_16B() -> i64  { 134 }
+pub fn MIR_OP_VUMAXV_16B() -> i64 { 135 }
+pub fn MIR_OP_VADDP_2D() -> i64   { 136 }
+pub fn MIR_OP_VQSUB_16B() -> i64  { 137 }
+pub fn MIR_OP_VCMLT0_16B() -> i64 { 138 }
+pub fn MIR_OP_VSHRN4_U64() -> i64 { 139 }
+pub fn MIR_OP_VCMGE_16B() -> i64  { 144 }
+
+// Stage 1/2 Supercompiler Algebraic Ops (gated off under --glitchless)
+pub fn MIR_OP_SUM_ARITH() -> i64 { 140 }
+pub fn MIR_OP_LCG_POW() -> i64   { 141 }
+pub fn MIR_OP_TREE_CHECK() -> i64 { 142 }
+pub fn MIR_OP_FLOOR_SUM() -> i64 { 143 }
+
+// ---- SOA MIR Module ----
+pub struct MirModule {
+    // Functions (indexed by fn_id)
+    fn_names: StrVec,
+    fn_map: StrMap,
+    fn_entry_blk: Vec[i64],
+    fn_blk_start: Vec[i64],
+    fn_blk_count: Vec[i64],
+    fn_param_count: Vec[i64],
+    fn_ret_ty: Vec[i64],
+    fn_flags: Vec[i64], // bit 0 = is_extern, bit 1 = is_inline_hint
+
+    // Basic Blocks (indexed by blk_id)
+    blk_fn: Vec[i64],
+    blk_head: Vec[i64],
+    blk_tail: Vec[i64],
+    blk_succ0: Vec[i64],
+    blk_succ1: Vec[i64],
+    blk_loop_depth: Vec[i64],
+    blk_idom: Vec[i64],
+
+    // Instructions / SSA Values (val_id == inst_id)
+    inst_op: Vec[i64],
+    inst_ty: Vec[i64],
+    inst_a: Vec[i64],
+    inst_b: Vec[i64],
+    inst_c: Vec[i64],
+    inst_blk: Vec[i64],
+    inst_flags: Vec[i64],
+    inst_prev: Vec[i64],
+    inst_next: Vec[i64],
+
+    // Extra variadic operand pool (PHI pairs, CALL/SYSCALL args, BR_CMP payloads)
+    extra: Vec[i64],
+
+    // Read-only string/data table (indexed by sym_id)
+    ro_names: StrVec,
+    ro_strings: StrVec,
+}
+
+pub fn mir_module_new() -> MirModule {
+    MirModule {
+        fn_names: StrVec.new(),
+        fn_map: StrMap.new(),
+        fn_entry_blk: Vec.new(),
+        fn_blk_start: Vec.new(),
+        fn_blk_count: Vec.new(),
+        fn_param_count: Vec.new(),
+        fn_ret_ty: Vec.new(),
+        fn_flags: Vec.new(),
+
+        blk_fn: Vec.new(),
+        blk_head: Vec.new(),
+        blk_tail: Vec.new(),
+        blk_succ0: Vec.new(),
+        blk_succ1: Vec.new(),
+        blk_loop_depth: Vec.new(),
+        blk_idom: Vec.new(),
+
+        inst_op: Vec.new(),
+        inst_ty: Vec.new(),
+        inst_a: Vec.new(),
+        inst_b: Vec.new(),
+        inst_c: Vec.new(),
+        inst_blk: Vec.new(),
+        inst_flags: Vec.new(),
+        inst_prev: Vec.new(),
+        inst_next: Vec.new(),
+
+        extra: Vec.new(),
+
+        ro_names: StrVec.new(),
+        ro_strings: StrVec.new(),
+    }
+}
+
+pub fn mir_fn_new(mut m: MirModule, name: str, param_count: i64, ret_ty: i64, is_extern: bool) -> i64 {
+    let fid = m.fn_names.len()
+    m.fn_names.push(name)
+    m.fn_map.insert(name, fid)
+    m.fn_entry_blk.push(-1)
+    m.fn_blk_start.push(m.blk_fn.len())
+    m.fn_blk_count.push(0)
+    m.fn_param_count.push(param_count)
+    m.fn_ret_ty.push(ret_ty)
+    var fl: i64 = 0
+    if is_extern { fl = 1 }
+    m.fn_flags.push(fl)
+    fid
+}
+
+pub fn mir_blk_new(mut m: MirModule, fid: i64) -> i64 {
+    let bid = m.blk_fn.len()
+    m.blk_fn.push(fid)
+    m.blk_head.push(-1)
+    m.blk_tail.push(-1)
+    m.blk_succ0.push(-1)
+    m.blk_succ1.push(-1)
+    m.blk_loop_depth.push(0)
+    m.blk_idom.push(-1)
+    if m.fn_entry_blk[fid] == -1 {
+        m.fn_entry_blk[fid] = bid
+        m.fn_blk_start[fid] = bid
+    }
+    m.fn_blk_count[fid] = m.fn_blk_count[fid] + 1
+    bid
+}
+
+pub fn mir_inst_is_pure(op: i64) -> bool {
+    if op == MIR_OP_CONST_I64() || op == MIR_OP_CONST_ADDR() || op == MIR_OP_COPY() {
+        return true
+    }
+    if op >= MIR_OP_ADD() && op <= MIR_OP_SELECT() {
+        if op == MIR_OP_SDIV() || op == MIR_OP_SMOD() || op == MIR_OP_UDIV() || op == MIR_OP_UMOD() {
+            return false
+        }
+        return true
+    }
+    if op >= MIR_OP_CRC32CB() && op <= MIR_OP_SHA256SU1() {
+        return true
+    }
+    if op >= MIR_OP_VDUP_U8() && op <= MIR_OP_VSHRN4_U64() {
+        return true
+    }
+    if op == MIR_OP_RT_BSS() || op == MIR_OP_STR_DATA() || op == MIR_OP_STR_MAKE() {
+        return true
+    }
+    false
+}
+
+pub fn mir_inst_is_terminator(op: i64) -> bool {
+    op == MIR_OP_JMP() || op == MIR_OP_BR() || op == MIR_OP_BR_CMP() ||
+    op == MIR_OP_BR_TBZ() || op == MIR_OP_BR_TBNZ() ||
+    op == MIR_OP_TAILCALL() || op == MIR_OP_RET() || op == MIR_OP_TRAP()
+}
+
+// Append a new instruction to the end of block `bid`. Returns `inst_id` (`val_id`).
+pub fn mir_append(mut m: MirModule, bid: i64, op: i64, ty: i64, a: i64, b: i64, c: i64) -> i64 {
+    let id = m.inst_op.len()
+    let prev = m.blk_tail[bid]
+    var fl: i64 = MIR_FL_NONE()
+    if mir_inst_is_pure(op) {
+        fl = MIR_FL_PURE() | MIR_FL_NO_TRAP()
+    }
+
+    m.inst_op.push(op)
+    m.inst_ty.push(ty)
+    m.inst_a.push(a)
+    m.inst_b.push(b)
+    m.inst_c.push(c)
+    m.inst_blk.push(bid)
+    m.inst_flags.push(fl)
+    m.inst_prev.push(prev)
+    m.inst_next.push(-1)
+
+    if prev == -1 {
+        m.blk_head[bid] = id
+    } else {
+        m.inst_next[prev] = id
+    }
+    m.blk_tail[bid] = id
+    id
+}
+
+// Prepend a new instruction to the head of block `bid` (used for OP_PHI / entry constants).
+pub fn mir_prepend(mut m: MirModule, bid: i64, op: i64, ty: i64, a: i64, b: i64, c: i64) -> i64 {
+    let id = m.inst_op.len()
+    let head = m.blk_head[bid]
+    var fl: i64 = MIR_FL_NONE()
+    if mir_inst_is_pure(op) {
+        fl = MIR_FL_PURE() | MIR_FL_NO_TRAP()
+    }
+    m.inst_op.push(op)
+    m.inst_ty.push(ty)
+    m.inst_a.push(a)
+    m.inst_b.push(b)
+    m.inst_c.push(c)
+    m.inst_blk.push(bid)
+    m.inst_flags.push(fl)
+    m.inst_prev.push(-1)
+    m.inst_next.push(head)
+
+    if head == -1 {
+        m.blk_tail[bid] = id
+    } else {
+        m.inst_prev[head] = id
+    }
+    m.blk_head[bid] = id
+    id
+}
+
+// Unlink an instruction from its owning block.
+pub fn mir_unlink(mut m: MirModule, id: i64) {
+    let blk = m.inst_blk[id]
+    let p = m.inst_prev[id]
+    let nx = m.inst_next[id]
+    if p != -1 { m.inst_next[p] = nx } else { m.blk_head[blk] = nx }
+    if nx != -1 { m.inst_prev[nx] = p } else { m.blk_tail[blk] = p }
+    m.inst_prev[id] = -1
+    m.inst_next[id] = -1
+    m.inst_flags[id] = m.inst_flags[id] | MIR_FL_DEAD()
+}
+
+// Insert an existing detached instruction `id` right before the terminator of block `bid`
+// (used by LICM to hoist loop-invariant instructions into the loop preheader).
+pub fn mir_move_before_term(mut m: MirModule, id: i64, dst_blk: i64) {
+    // 1. Unlink `id` from its current block
+    let src_blk = m.inst_blk[id]
+    let p = m.inst_prev[id]
+    let nx = m.inst_next[id]
+    if p != -1 {
+        m.inst_next[p] = nx
+    } else {
+        m.blk_head[src_blk] = nx
+    }
+    if nx != -1 {
+        m.inst_prev[nx] = p
+    } else {
+        m.blk_tail[src_blk] = p
+    }
+
+    // 2. Find insertion point before terminator of `dst_blk`
+    let tail = m.blk_tail[dst_blk]
+    m.inst_blk[id] = dst_blk
+    if tail != -1 && mir_inst_is_terminator(m.inst_op[tail]) {
+        let before = m.inst_prev[tail]
+        m.inst_prev[id] = before
+        m.inst_next[id] = tail
+        m.inst_prev[tail] = id
+        if before != -1 {
+            m.inst_next[before] = id
+        } else {
+            m.blk_head[dst_blk] = id
+        }
+    } else {
+        m.inst_prev[id] = tail
+        m.inst_next[id] = -1
+        if tail != -1 {
+            m.inst_next[tail] = id
+        } else {
+            m.blk_head[dst_blk] = id
+        }
+        m.blk_tail[dst_blk] = id
+    }
+}
+
+// ---- High-Level Builder Helpers ----
+
+pub fn mir_const_i64(mut m: MirModule, bid: i64, imm: i64) -> i64 {
+    mir_append(mut m, bid, MIR_OP_CONST_I64(), MIR_TY_I64(), imm, 0, 0)
+}
+
+pub fn mir_param(mut m: MirModule, bid: i64, idx: i64, ty: i64) -> i64 {
+    mir_append(mut m, bid, MIR_OP_PARAM(), ty, idx, 0, 0)
+}
+
+pub fn mir_binop(mut m: MirModule, bid: i64, op: i64, lhs: i64, rhs: i64) -> i64 {
+    mir_append(mut m, bid, op, MIR_TY_I64(), lhs, rhs, 0)
+}
+
+pub fn mir_cmp(mut m: MirModule, bid: i64, pred: i64, lhs: i64, rhs: i64) -> i64 {
+    mir_append(mut m, bid, MIR_OP_CMP(), MIR_TY_I64(), lhs, rhs, pred)
+}
+
+pub fn mir_select(mut m: MirModule, bid: i64, cond: i64, tval: i64, fval: i64, ty: i64) -> i64 {
+    mir_append(mut m, bid, MIR_OP_SELECT(), ty, cond, tval, fval)
+}
+
+pub fn mir_jmp(mut m: MirModule, bid: i64, target: i64) -> i64 {
+    m.blk_succ0[bid] = target
+    m.blk_succ1[bid] = -1
+    mir_append(mut m, bid, MIR_OP_JMP(), MIR_TY_VOID(), target, 0, 0)
+}
+
+pub fn mir_br(mut m: MirModule, bid: i64, cond: i64, t_blk: i64, f_blk: i64) -> i64 {
+    m.blk_succ0[bid] = t_blk
+    m.blk_succ1[bid] = f_blk
+    mir_append(mut m, bid, MIR_OP_BR(), MIR_TY_VOID(), cond, t_blk, f_blk)
+}
+
+pub fn mir_br_cmp(mut m: MirModule, bid: i64, pred: i64, lhs: i64, rhs: i64, t_blk: i64, f_blk: i64) -> i64 {
+    let off = m.extra.len()
+    m.extra.push(pred)
+    m.extra.push(t_blk)
+    m.extra.push(f_blk)
+    m.blk_succ0[bid] = t_blk
+    m.blk_succ1[bid] = f_blk
+    mir_append(mut m, bid, MIR_OP_BR_CMP(), MIR_TY_VOID(), lhs, rhs, off)
+}
+
+pub fn mir_ret(mut m: MirModule, bid: i64, val: i64) -> i64 {
+    m.blk_succ0[bid] = -1
+    m.blk_succ1[bid] = -1
+    mir_append(mut m, bid, MIR_OP_RET(), MIR_TY_VOID(), val, 0, 0)
+}
+
+// Create a 2-incoming PHI node (most common loop/diamond case).
+pub fn mir_phi2(mut m: MirModule, bid: i64, ty: i64, b0: i64, v0: i64, b1: i64, v1: i64) -> i64 {
+    let off = m.extra.len()
+    m.extra.push(2)
+    m.extra.push(b0)
+    m.extra.push(v0)
+    m.extra.push(b1)
+    m.extra.push(v1)
+    mir_append(mut m, bid, MIR_OP_PHI(), ty, off, 0, 0)
+}
+
+// Emit a function call with argument list `cargs: Vec[i64]`.
+pub fn mir_call(mut m: MirModule, bid: i64, callee_fid: i64, cargs: Vec[i64], ret_ty: i64) -> i64 {
+    let off = m.extra.len()
+    let n = cargs.len()
+    m.extra.push(n)
+    var i: i64 = 0
+    while i < n {
+        m.extra.push(cargs[i])
+        i += 1
+    }
+    mir_append(mut m, bid, MIR_OP_CALL(), ret_ty, callee_fid, off, 0)
+}
+
+// Emit a raw Linux AArch64 syscall (`OP_SYSCALL`).
+pub fn mir_syscall(mut m: MirModule, bid: i64, nr_val: i64, cargs: Vec[i64]) -> i64 {
+    let off = m.extra.len()
+    let n = cargs.len()
+    m.extra.push(n)
+    var i: i64 = 0
+    while i < n {
+        m.extra.push(cargs[i])
+        i += 1
+    }
+    mir_append(mut m, bid, MIR_OP_SYSCALL(), MIR_TY_I64(), nr_val, off, 0)
+}
+
+// Structural MIR sanity check: returns 0 if valid, >0 error code otherwise.
+pub fn mir_verify_fn(m: MirModule, fid: i64) -> i64 {
+    let b0 = m.fn_blk_start[fid]
+    let bn = m.fn_blk_count[fid]
+    if bn <= 0 {
+        return 1
+    }
+    var b = b0
+    while b < b0 + bn {
+        let tail = m.blk_tail[b]
+        if tail == -1 {
+            return 2 // empty block without terminator
+        }
+        if !mir_inst_is_terminator(m.inst_op[tail]) {
+            return 3 // block does not end in terminator
+        }
+        b += 1
+    }
+    0
+}

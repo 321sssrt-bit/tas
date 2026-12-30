@@ -1,0 +1,539 @@
+// TAS Route B — Static Zero-Libc Linux AArch64 ELF-64 Emitter (`compiler/elf_emit.tas`)
+//
+// Provides BOTH:
+//   1. Full static zero-libc Linux AArch64 ELF-64 executable builder (`ElfImage`)
+//      with W^X 2-segment layout (RX `.text+.rodata`, RW `.data+.bss`), `_start`
+//      entry stub reading `argc/argv` off initial `sp`, and in-memory relocation
+//      resolution (zero external assembler/linker, zero libc).
+//   2. Byte-for-byte compatible Stage 3 PE Micro-ELF-64 emitter in all 3 modes:
+//      `compact` (140+N B / 124 B empty), `clean` (188+N B gABI + write-retry),
+//      `golf` (124+N B / 112 B empty).
+
+use "a64_enc.tas"
+
+// ---- ELF Constants ----
+pub fn ELF_BASE_VADDR() -> i64   { 0x00400000 }
+pub fn ELF_PAGE_ALIGN() -> i64   { 0x10000 } // 64 KiB alignment (4K/16K/64K Linux kernel safe)
+pub fn ELF_FULL_HDR_SIZE() -> i64 { 176 }    // 64B Ehdr + 2 * 56B Phdr
+
+// ---- Micro-ELF Modes ----
+pub fn ELF_MODE_COMPACT() -> i64 { 0 }
+pub fn ELF_MODE_CLEAN() -> i64   { 1 }
+pub fn ELF_MODE_GOLF() -> i64    { 2 }
+
+// ---- Relocation Kinds ----
+pub fn ELF_REL_CALL26() -> i64   { 1 } // B / BL to text symbol
+pub fn ELF_REL_COND19() -> i64   { 2 } // B.cond / CBZ / CBNZ to text symbol
+pub fn ELF_REL_TBZ14() -> i64    { 3 } // TBZ / TBNZ to text symbol
+pub fn ELF_REL_ADRP_ADD() -> i64 { 4 } // ADRP + ADD to any section symbol
+
+// ---- Section Kinds ----
+pub fn ELF_SEC_TEXT() -> i64   { 0 }
+pub fn ELF_SEC_RODATA() -> i64 { 1 }
+pub fn ELF_SEC_DATA() -> i64   { 2 }
+pub fn ELF_SEC_BSS() -> i64    { 3 }
+
+// ---- Full Native ELF Image Builder ----
+pub struct ElfImage {
+    text: Bytes,
+    rodata: Bytes,
+    data: Bytes,
+    bss_size: i64,
+
+    // Symbol table (SOA + StrMap lookup)
+    sym_map: StrMap,
+    sym_sec: Vec[i64],
+    sym_off: Vec[i64],
+    sym_defined: Vec[i64],
+
+    // Relocations in `.text` (SOA)
+    rel_off: Vec[i64],
+    rel_kind: Vec[i64],
+    rel_sym: Vec[i64],
+    rel_addend: Vec[i64],
+}
+
+pub fn elf_align_up(val: i64, align: i64) -> i64 {
+    let rem = val & (align - 1)
+    if rem == 0 {
+        return val
+    }
+    val + (align - rem)
+}
+
+pub fn elf_pad_bytes(mut b: Bytes, align: i64) {
+    let rem = b.len() & (align - 1)
+    if rem == 0 {
+        return
+    }
+    let need = align - rem
+    var i: i64 = 0
+    while i < need {
+        b.push(0)
+        i += 1
+    }
+}
+
+pub fn elf_image_new() -> ElfImage {
+    ElfImage {
+        text: Bytes.with_capacity(4096),
+        rodata: Bytes.with_capacity(1024),
+        data: Bytes.with_capacity(256),
+        bss_size: 0,
+        sym_map: StrMap.new(),
+        sym_sec: Vec.new(),
+        sym_off: Vec.new(),
+        sym_defined: Vec.new(),
+        rel_off: Vec.new(),
+        rel_kind: Vec.new(),
+        rel_sym: Vec.new(),
+        rel_addend: Vec.new(),
+    }
+}
+
+// Get or create a symbol ID by name.
+pub fn elf_sym_intern(mut img: ElfImage, name: str) -> i64 {
+    if img.sym_map.has(name) {
+        return img.sym_map.get(name)
+    }
+    let id = img.sym_sec.len()
+    img.sym_map.insert(name, id)
+    img.sym_sec.push(ELF_SEC_TEXT())
+    img.sym_off.push(0)
+    img.sym_defined.push(0)
+    id
+}
+
+pub fn elf_sym_define(mut img: ElfImage, name: str, sec: i64, off: i64) -> i64 {
+    let id = elf_sym_intern(mut img, name)
+    img.sym_sec[id] = sec
+    img.sym_off[id] = off
+    img.sym_defined[id] = 1
+    id
+}
+
+pub fn elf_add_rodata(mut img: ElfImage, name: str, payload: Bytes, align: i64) -> i64 {
+    if align > 1 {
+        elf_pad_bytes(mut img.rodata, align)
+    }
+    let off = img.rodata.len()
+    img.rodata.push_bytes(payload)
+    elf_sym_define(mut img, name, ELF_SEC_RODATA(), off)
+}
+
+pub fn elf_add_rodata_cstr(mut img: ElfImage, name: str, s: str) -> i64 {
+    let off = img.rodata.len()
+    img.rodata.push_str(s)
+    img.rodata.push(0)
+    elf_sym_define(mut img, name, ELF_SEC_RODATA(), off)
+}
+
+pub fn elf_add_bss(mut img: ElfImage, name: str, size: i64, align: i64) -> i64 {
+    var a: i64 = 8
+    if align > 1 { a = align }
+    let off = elf_align_up(img.bss_size, a)
+    img.bss_size = off + size
+    elf_sym_define(mut img, name, ELF_SEC_BSS(), off)
+}
+
+pub fn elf_add_reloc(mut img: ElfImage, text_off: i64, kind: i64, sym_id: i64, addend: i64) {
+    img.rel_off.push(text_off)
+    img.rel_kind.push(kind)
+    img.rel_sym.push(sym_id)
+    img.rel_addend.push(addend)
+}
+
+// Emit standard Linux AArch64 `_start` at offset 0 of `.text`.
+// Allocates a zero-initialized 16 KiB `.bss` block `__tas_rt_bss` (64B-aligned),
+// writes `argc` at `[0]` and `argv` at `[8]`, passes `(argc, argv)` in `(x0, x1)`
+// to `__tas_rt_init(argc, argv)`, calls `tas_main`, calls `__tas_rt_fini()`,
+// and exits via `exit_group(94)`.
+pub fn elf_emit_linux_start(mut img: ElfImage, has_rt_init: bool, has_rt_fini: bool) {
+    let sym_bss = elf_add_bss(mut img, "__tas_rt_bss", 16384, 64)
+    let _sym_start = elf_sym_define(mut img, "_start", ELF_SEC_TEXT(), img.text.len())
+
+    // Terminate backtrace frame chain
+    a64_emit(mut img.text, a64_movz(29, 0, 0))           // mov x29, #0
+    a64_emit(mut img.text, a64_movz(30, 0, 0))           // mov x30, #0
+    // Read argc = [sp], argv = sp + 8
+    a64_emit(mut img.text, a64_ldr_x_uoff(0, 31, 0))     // ldr x0, [sp, #0]
+    a64_emit(mut img.text, a64_add_imm(1, 31, 8, 0))     // add x1, sp, #8
+    // Store argc & argv into .bss [__tas_rt_bss + 0, + 8]
+    let adrp_off = img.text.len()
+    a64_emit(mut img.text, a64_adrp(2, 0))               // adrp x2, __tas_rt_bss
+    a64_emit(mut img.text, a64_add_imm(2, 2, 0, 0))      // add  x2, x2, #:lo12:__tas_rt_bss
+    elf_add_reloc(mut img, adrp_off, ELF_REL_ADRP_ADD(), sym_bss, 0)
+    a64_emit(mut img.text, a64_str_x_uoff(0, 2, 0))      // str x0, [x2, #0]
+    a64_emit(mut img.text, a64_str_x_uoff(1, 2, 8))      // str x1, [x2, #8]
+
+    if has_rt_init {
+        let sym_init = elf_sym_intern(mut img, "__tas_rt_init")
+        let call_off = img.text.len()
+        a64_emit(mut img.text, a64_bl(0))
+        elf_add_reloc(mut img, call_off, ELF_REL_CALL26(), sym_init, 0)
+    }
+
+    // Call user main() -> returns exit code in x0
+    let sym_main = elf_sym_intern(mut img, "tas_main")
+    let main_off = img.text.len()
+    a64_emit(mut img.text, a64_bl(0))
+    elf_add_reloc(mut img, main_off, ELF_REL_CALL26(), sym_main, 0)
+
+    if has_rt_fini {
+        a64_emit(mut img.text, a64_mov_reg(19, 0))       // mov x19, x0
+        let sym_fini = elf_sym_intern(mut img, "__tas_rt_fini")
+        let fini_off = img.text.len()
+        a64_emit(mut img.text, a64_bl(0))
+        elf_add_reloc(mut img, fini_off, ELF_REL_CALL26(), sym_fini, 0)
+        a64_emit(mut img.text, a64_and_lowmask(0, 19, 8)) // and x0, x19, #0xff
+    } else {
+        a64_emit(mut img.text, a64_and_lowmask(0, 0, 8))  // and x0, x0, #0xff
+    }
+
+    // Linux AArch64 exit_group(94)
+    a64_emit(mut img.text, a64_movz(8, 94, 0))           // movz x8, #94
+    a64_emit(mut img.text, a64_svc(0))                   // svc #0
+    a64_emit(mut img.text, a64_brk(0))                   // brk #0
+}
+
+// Helper to append little-endian u16
+pub fn elf_push_u16_le(mut b: Bytes, v: i64) {
+    b.push(v & 0xFF)
+    b.push(ushr(v, 8) & 0xFF)
+}
+
+// Finalize relocations and serialize complete static zero-libc Linux AArch64 ELF-64.
+pub fn elf_image_link(mut img: ElfImage) -> Bytes {
+    let base_vaddr = ELF_BASE_VADDR()
+    let hdr_size = ELF_FULL_HDR_SIZE()
+    let text_file_off = hdr_size
+    let text_vaddr = base_vaddr + text_file_off
+
+    // Place .rodata right after .text (16-byte aligned) inside RX PT_LOAD #0
+    let rodata_file_off = elf_align_up(text_file_off + img.text.len(), 16)
+    let rodata_vaddr = base_vaddr + rodata_file_off
+    let seg0_filesz = rodata_file_off + img.rodata.len()
+
+    // Segment 1 (RW: .data + .bss) on a fresh 64 KiB page boundary (W^X clean)
+    let seg1_file_off = elf_align_up(seg0_filesz, ELF_PAGE_ALIGN())
+    let seg1_vaddr = base_vaddr + seg1_file_off
+    let data_vaddr = seg1_vaddr
+    let bss_off_in_seg1 = elf_align_up(img.data.len(), 16)
+    let bss_vaddr = seg1_vaddr + bss_off_in_seg1
+    let seg1_filesz = img.data.len()
+    let seg1_memsz = bss_off_in_seg1 + img.bss_size
+
+    // Resolve all relocations in img.text
+    let nrel = img.rel_off.len()
+    var i: i64 = 0
+    while i < nrel {
+        let patch_off = img.rel_off[i]
+        let kind = img.rel_kind[i]
+        let sym_id = img.rel_sym[i]
+        let addend = img.rel_addend[i]
+        let sec = img.sym_sec[sym_id]
+        let soff = img.sym_off[sym_id]
+
+        var sym_vaddr: i64 = text_vaddr + soff
+        if sec == ELF_SEC_RODATA() {
+            sym_vaddr = rodata_vaddr + soff
+        } else if sec == ELF_SEC_DATA() {
+            sym_vaddr = data_vaddr + soff
+        } else if sec == ELF_SEC_BSS() {
+            sym_vaddr = bss_vaddr + soff
+        }
+        sym_vaddr += addend
+
+        let pc_vaddr = text_vaddr + patch_off
+        if kind == ELF_REL_CALL26() {
+            let target_off = sym_vaddr - text_vaddr
+            a64_patch_b26(mut img.text, patch_off, target_off)
+        } else if kind == ELF_REL_COND19() {
+            let target_off = sym_vaddr - text_vaddr
+            a64_patch_b19(mut img.text, patch_off, target_off)
+        } else if kind == ELF_REL_TBZ14() {
+            let target_off = sym_vaddr - text_vaddr
+            a64_patch_tbz14(mut img.text, patch_off, target_off)
+        } else if kind == ELF_REL_ADRP_ADD() {
+            a64_patch_adrp_add(mut img.text, patch_off, pc_vaddr, sym_vaddr)
+        }
+        i += 1
+    }
+
+    // Determine entry point (`_start` if defined, else start of `.text`)
+    var entry_vaddr = text_vaddr
+    if img.sym_map.has("_start") {
+        let sid = img.sym_map.get("_start")
+        if img.sym_defined[sid] != 0 {
+            entry_vaddr = text_vaddr + img.sym_off[sid]
+        }
+    }
+
+    let has_rw = seg1_memsz > 0
+    var phnum: i64 = 1
+    var total_file_size = seg0_filesz
+    if has_rw {
+        phnum = 2
+        total_file_size = seg1_file_off + seg1_filesz
+    }
+
+    var out = Bytes.with_capacity(total_file_size)
+
+    // ---- Elf64_Ehdr (64 bytes) ----
+    out.push(0x7F)
+    out.push(69)  // 'E'
+    out.push(76)  // 'L'
+    out.push(70)  // 'F'
+    out.push(2)   // ELFCLASS64
+    out.push(1)   // ELFDATA2LSB
+    out.push(1)   // EV_CURRENT
+    out.push(0)   // ELFOSABI_NONE
+    out.push_u64_le(0)            // e_ident padding [8..15]
+    elf_push_u16_le(mut out, 2)   // e_type = ET_EXEC
+    elf_push_u16_le(mut out, 183) // e_machine = EM_AARCH64
+    out.push_u32_le(1)            // e_version = EV_CURRENT
+    out.push_u64_le(entry_vaddr)  // e_entry
+    out.push_u64_le(64)           // e_phoff
+    out.push_u64_le(0)            // e_shoff
+    out.push_u32_le(0)            // e_flags
+    elf_push_u16_le(mut out, 64)  // e_ehsize
+    elf_push_u16_le(mut out, 56)  // e_phentsize
+    elf_push_u16_le(mut out, phnum) // e_phnum
+    elf_push_u16_le(mut out, 0)   // e_shentsize
+    elf_push_u16_le(mut out, 0)   // e_shnum
+    elf_push_u16_le(mut out, 0)   // e_shstrndx
+
+    // ---- Phdr #0: PT_LOAD (PF_R | PF_X = 5) ----
+    out.push_u32_le(1)            // p_type = PT_LOAD
+    out.push_u32_le(5)            // p_flags = PF_R | PF_X
+    out.push_u64_le(0)            // p_offset
+    out.push_u64_le(base_vaddr)   // p_vaddr
+    out.push_u64_le(base_vaddr)   // p_paddr
+    out.push_u64_le(seg0_filesz)  // p_filesz
+    out.push_u64_le(seg0_filesz)  // p_memsz
+    out.push_u64_le(ELF_PAGE_ALIGN()) // p_align
+
+    // ---- Phdr #1: PT_LOAD (PF_R | PF_W = 6) ----
+    if has_rw {
+        out.push_u32_le(1)            // p_type = PT_LOAD
+        out.push_u32_le(6)            // p_flags = PF_R | PF_W
+        out.push_u64_le(seg1_file_off)
+        out.push_u64_le(seg1_vaddr)
+        out.push_u64_le(seg1_vaddr)
+        out.push_u64_le(seg1_filesz)
+        out.push_u64_le(seg1_memsz)
+        out.push_u64_le(ELF_PAGE_ALIGN())
+    } else {
+        // Keep text_file_off == 176 invariant by padding unused 56B Phdr slot
+        var p: i64 = 0
+        while p < 56 {
+            out.push(0)
+            p += 1
+        }
+    }
+
+    // ---- .text ----
+    out.push_bytes(img.text)
+
+    // ---- pad to .rodata & emit .rodata ----
+    while out.len() < rodata_file_off {
+        out.push(0)
+    }
+    out.push_bytes(img.rodata)
+
+    // ---- pad to Segment 1 & emit .data ----
+    if has_rw && seg1_filesz > 0 {
+        while out.len() < seg1_file_off {
+            out.push(0)
+        }
+        out.push_bytes(img.data)
+    }
+
+    out
+}
+
+// =========================================================================
+// Stage 3 PE Micro-ELF-64 Emitter (exact port of `src/elf_arm64.c`)
+// =========================================================================
+
+pub fn elf_micro_predicted_size(mode: i64, payload_len: i64) -> i64 {
+    if mode == ELF_MODE_CLEAN() {
+        if payload_len == 0 { return 132 }
+        if payload_len > 65535 { return 192 + payload_len }
+        return 188 + payload_len
+    }
+    if mode == ELF_MODE_GOLF() {
+        if payload_len == 0 { return 112 }
+        return 124 + payload_len
+    }
+    // ELF_MODE_COMPACT (default)
+    if payload_len == 0 { return 124 }
+    140 + payload_len
+}
+
+pub fn elf_build_micro_arm64(payload: Bytes, exit_code: i64, mode: i64) -> Bytes {
+    let payload_len = payload.len()
+    let status = exit_code & 0xFF
+    let total_size = elf_micro_predicted_size(mode, payload_len)
+    let base_vaddr = ELF_BASE_VADDR()
+
+    var buf = Bytes.zeroed(total_size)
+
+    // Common e_ident
+    buf[0] = 0x7F
+    buf[1] = 69 // 'E'
+    buf[2] = 76 // 'L'
+    buf[3] = 70 // 'F'
+    buf[4] = 2  // ELFCLASS64
+    buf[5] = 1  // ELFDATA2LSB
+    buf[6] = 1  // EV_CURRENT
+    buf[7] = 0  // ELFOSABI_NONE
+
+    if mode == ELF_MODE_CLEAN() {
+        // Separated 64B Ehdr + 56B Phdr (120 B) + write-retry loop
+        var code = Bytes.with_capacity(80)
+        if payload_len == 0 {
+            a64_emit(mut code, a64_movz(0, status, 0))
+            a64_emit(mut code, a64_movz(8, 94, 0))
+            a64_emit(mut code, a64_svc(0))
+        } else {
+            let has_hi = payload_len > 65535
+            var total_insns: i64 = 17
+            if has_hi { total_insns = 18 }
+            a64_emit(mut code, a64_adr(1, total_insns * 4))
+            a64_emit(mut code, a64_movz(2, payload_len & 0xFFFF, 0))
+            if has_hi {
+                a64_emit(mut code, a64_movk(2, ushr(payload_len, 16) & 0xFFFF, 1))
+            }
+            let loop_off = code.len()
+            a64_emit(mut code, a64_movz(0, 1, 0))
+            a64_emit(mut code, a64_movz(8, 64, 0))
+            a64_emit(mut code, a64_svc(0))
+            a64_emit(mut code, a64_cmp_imm(0, 0))
+            a64_emit(mut code, a64_bcond(A64_COND_GT(), 5 * 4))
+            a64_emit(mut code, a64_cmn_imm(0, 4))
+            a64_emit(mut code, a64_bcond(A64_COND_EQ(), loop_off - code.len()))
+            a64_emit(mut code, a64_movz(0, 1, 0))
+            a64_emit(mut code, a64_b(5 * 4))
+            // ok:
+            a64_emit(mut code, a64_add_reg(1, 1, 0, 0, 0))
+            a64_emit(mut code, a64_subs_reg(2, 2, 0, 0, 0))
+            a64_emit(mut code, a64_bcond(A64_COND_HI(), loop_off - code.len()))
+            a64_emit(mut code, a64_movz(0, status, 0))
+            // do_exit:
+            a64_emit(mut code, a64_movz(8, 94, 0))
+            a64_emit(mut code, a64_svc(0))
+        }
+
+        // Ehdr
+        buf[0x10] = 2
+        buf[0x12] = 183
+        buf.set_u32_le(0x14, 1)
+        buf.set_u64_le(0x18, base_vaddr + 120)
+        buf.set_u64_le(0x20, 64)
+        buf[0x34] = 64
+        buf[0x36] = 56
+        buf[0x38] = 1
+
+        // Phdr at 64
+        buf.set_u32_le(64 + 0x00, 1)
+        buf.set_u32_le(64 + 0x04, 5)
+        buf.set_u64_le(64 + 0x10, base_vaddr)
+        buf.set_u64_le(64 + 0x18, base_vaddr)
+        buf.set_u64_le(64 + 0x20, total_size)
+        buf.set_u64_le(64 + 0x28, total_size)
+        buf.set_u64_le(64 + 0x30, 0x1000)
+
+        var k: i64 = 0
+        while k < code.len() {
+            buf[120 + k] = code[k]
+            k += 1
+        }
+        var j: i64 = 0
+        while j < payload_len {
+            buf[120 + code.len() + j] = payload[j]
+            j += 1
+        }
+        return buf
+    }
+
+    if mode == ELF_MODE_GOLF() {
+        var entry = base_vaddr + 0x68
+        if payload_len == 0 { entry = base_vaddr + 0x28 }
+        buf[0x10] = 2
+        buf[0x12] = 183
+        buf.set_u32_le(0x14, 1)
+        buf.set_u64_le(0x18, entry)
+        buf.set_u64_le(0x20, 0x38)
+        buf[0x34] = 64
+        buf[0x36] = 56
+
+        var paddr_g = base_vaddr
+        if payload_len > 0 { paddr_g = 1 | (payload_len << 32) }
+        buf.set_u32_le(0x38 + 0x00, 1)
+        buf.set_u32_le(0x38 + 0x04, 5)
+        buf.set_u64_le(0x38 + 0x10, base_vaddr)
+        buf.set_u64_le(0x38 + 0x18, paddr_g)
+        buf.set_u64_le(0x38 + 0x20, total_size)
+        buf.set_u64_le(0x38 + 0x28, total_size)
+        buf.set_u64_le(0x38 + 0x30, 0x1000)
+
+        // Exit stub inside e_shoff + e_flags [0x28..0x33]
+        buf.set_u32_le(0x28, a64_movz(0, status, 0))
+        buf.set_u32_le(0x2C, a64_movz(8, 94, 0))
+        buf.set_u32_le(0x30, a64_svc(0))
+
+        if payload_len > 0 {
+            buf.set_u32_le(0x68, a64_adr(1, 20))
+            buf.set_u32_le(0x6C, a64_ldp_w_off(0, 2, 1, -44))
+            buf.set_u32_le(0x70, a64_movz(8, 64, 0))
+            buf.set_u32_le(0x74, a64_svc(0))
+            buf.set_u32_le(0x78, a64_b(0x28 - 0x78))
+            var j: i64 = 0
+            while j < payload_len {
+                buf[0x7C + j] = payload[j]
+                j += 1
+            }
+        }
+        return buf
+    }
+
+    // ELF_MODE_COMPACT (default): 140 + N bytes (124 B empty)
+    buf[0x10] = 2
+    buf[0x12] = 183
+    buf.set_u32_le(0x14, 1)
+    buf.set_u64_le(0x18, base_vaddr + 0x70)
+    buf.set_u64_le(0x20, 0x38)
+    buf[0x34] = 64
+    buf[0x36] = 56
+
+    var paddr_c = base_vaddr
+    if payload_len > 0 { paddr_c = 1 | (payload_len << 32) }
+    buf.set_u32_le(0x38 + 0x00, 1)
+    buf.set_u32_le(0x38 + 0x04, 5)
+    buf.set_u64_le(0x38 + 0x10, base_vaddr)
+    buf.set_u64_le(0x38 + 0x18, paddr_c)
+    buf.set_u64_le(0x38 + 0x20, total_size)
+    buf.set_u64_le(0x38 + 0x28, total_size)
+    buf.set_u64_le(0x38 + 0x30, 0x1000)
+
+    if payload_len == 0 {
+        buf.set_u32_le(0x70, a64_movz(0, status, 0))
+        buf.set_u32_le(0x74, a64_movz(8, 94, 0))
+        buf.set_u32_le(0x78, a64_svc(0))
+    } else {
+        buf.set_u32_le(0x70, a64_adr(1, 28))
+        buf.set_u32_le(0x74, a64_ldp_w_off(0, 2, 1, -60))
+        buf.set_u32_le(0x78, a64_movz(8, 64, 0))
+        buf.set_u32_le(0x7C, a64_svc(0))
+        buf.set_u32_le(0x80, a64_movz(0, status, 0))
+        buf.set_u32_le(0x84, a64_movz(8, 94, 0))
+        buf.set_u32_le(0x88, a64_svc(0))
+        var j: i64 = 0
+        while j < payload_len {
+            buf[0x8C + j] = payload[j]
+            j += 1
+        }
+    }
+    buf
+}

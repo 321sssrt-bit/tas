@@ -1,0 +1,511 @@
+// TAS Route B — Loop-Depth-Weighted Linear-Scan AArch64 Register Allocator
+// (`compiler/a64_regalloc.tas`)
+//
+// Allocates physical GPRs (`x9..x15`, `x0..x7`, `x19..x28`) and SIMD registers
+// (`v16..v29`, `v0..v7`, `v8..v15`) while reserving scratch (`x16, x17, v30, v31`)
+// and ABI registers (`x8, x18, x29, x30, sp`).
+//
+// Key anti-regression properties:
+//   - Spill weight = sum(10 ^ min(loop_depth, 5)) -> hot inner-loop vars NEVER
+//     evicted by cold outer-loop vars.
+//   - Call-crossing intervals prefer callee-saved `x19..x28` / `v8..v15`.
+//   - Non-call-crossing intervals prefer caller-saved `x9..x15` / `x0..x7` / `v16..v29`.
+//   - Tracks exact callee-saved bitmasks and 16B-aligned frame layout so leaf
+//     functions with no spills emit ZERO prologue/epilogue.
+
+use "mir.tas"
+
+// Allocation result per SSA `val_id`:
+//   loc_reg[v] >= 0  : assigned physical register (GPR 0..28 or SIMD 0..29)
+//   loc_reg[v] == -1 : spilled to stack slot at [x29 + loc_spill[v]] (or unallocated)
+pub struct RegAllocResult {
+    loc_reg: Vec[i64],
+    loc_spill: Vec[i64],      // byte offset from spill_base if spilled
+    loc_alloca: Vec[i64],     // byte offset from alloca_base for OP_ALLOCA (NEVER overwritten by spill!)
+    inst_pos: Vec[i64],       // linear instruction position per inst_id
+    callee_gpr_mask: i64,     // bitmask of used callee-saved x19..x28
+    callee_vec_mask: i64,     // bitmask of used callee-saved v8..v15
+    spill_bytes: i64,         // total bytes reserved for spills
+    alloca_bytes: i64,        // total bytes reserved for OP_ALLOCA
+    has_calls: i64,           // 1 if function contains OP_CALL
+    frame_size: i64,          // final 16-byte-aligned stack frame size (0 for pure leaf)
+}
+
+pub fn ra_pow10(depth: i64) -> i64 {
+    if depth <= 0 { return 1 }
+    if depth == 1 { return 10 }
+    if depth == 2 { return 100 }
+    if depth == 3 { return 1000 }
+    if depth == 4 { return 10000 }
+    100000
+}
+
+// Allocate GPR pool in preference order:
+//   call_crossing == 0: x9..x15, x0..x7, x19..x28 (25 regs)
+//   call_crossing == 1: x19..x28 only (10 callee-saved regs)
+pub fn ra_pick_free_gpr(used_mask: i64, crosses_call: i64, hint: i64) -> i64 {
+    // Check hint register first if valid & free
+    if hint >= 0 && hint <= 28 && hint != 8 && hint != 16 && hint != 17 && hint != 18 {
+        if crosses_call == 0 || (hint >= 19 && hint <= 28) {
+            if (used_mask & (1 << hint)) == 0 {
+                return hint
+            }
+        }
+    }
+
+    if crosses_call == 0 {
+        // Caller-saved scratch first: x9..x15
+        var r: i64 = 9
+        while r <= 15 {
+            if (used_mask & (1 << r)) == 0 { return r }
+            r += 1
+        }
+        // Argument caller-saved: x0..x7
+        r = 0
+        while r <= 7 {
+            if (used_mask & (1 << r)) == 0 { return r }
+            r += 1
+        }
+    }
+
+    // Callee-saved: x19..x28
+    var r: i64 = 19
+    while r <= 28 {
+        if (used_mask & (1 << r)) == 0 { return r }
+        r += 1
+    }
+    -1
+}
+
+// Allocate SIMD pool in preference order (v28..v31 reserved as 4 consecutive vector scratches):
+//   call_crossing == 0: v16..v27, v0..v7, v8..v15 (28 regs)
+//   call_crossing == 1: v8..v15 (8 callee-saved regs)
+pub fn ra_pick_free_vec(used_mask: i64, crosses_call: i64, hint: i64) -> i64 {
+    if hint >= 0 && hint <= 27 {
+        if crosses_call == 0 || (hint >= 8 && hint <= 15) {
+            if (used_mask & (1 << hint)) == 0 {
+                return hint
+            }
+        }
+    }
+
+    if crosses_call == 0 {
+        var r: i64 = 16
+        while r <= 27 {
+            if (used_mask & (1 << r)) == 0 { return r }
+            r += 1
+        }
+        r = 0
+        while r <= 7 {
+            if (used_mask & (1 << r)) == 0 { return r }
+            r += 1
+        }
+    }
+
+    var r: i64 = 8
+    while r <= 15 {
+        if (used_mask & (1 << r)) == 0 { return r }
+        r += 1
+    }
+    -1
+}
+
+pub fn ra_record_use(mut iv_end: Vec[i64], mut iv_weight: Vec[i64], vid: i64, pos: i64, w: i64) {
+    if vid < 0 || vid >= iv_end.len() {
+        return
+    }
+    if pos > iv_end[vid] {
+        iv_end[vid] = pos
+    }
+    iv_weight[vid] = iv_weight[vid] + w
+}
+
+pub fn ra_align16(x: i64) -> i64 {
+    (x + 15) & -16
+}
+
+// Perform loop-depth-weighted linear-scan register allocation for function `fid`.
+pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
+    let n_inst = m.inst_op.len()
+    var loc_reg = Vec.zeroed(n_inst)
+    var loc_spill = Vec.zeroed(n_inst)
+    var loc_alloca = Vec.zeroed(n_inst)
+    var inst_pos = Vec.zeroed(n_inst)
+    var iv_start = Vec.zeroed(n_inst)
+    var iv_end = Vec.zeroed(n_inst)
+    var iv_weight = Vec.zeroed(n_inst)
+    var iv_hint = Vec.zeroed(n_inst)
+    var phi_coalesce = Vec.zeroed(n_inst) // if >= 0: prefer same physical reg as this PHI!
+
+    var init_i: i64 = 0
+    while init_i < n_inst {
+        loc_reg[init_i] = -1
+        loc_spill[init_i] = -1
+        loc_alloca[init_i] = -1
+        iv_start[init_i] = -1
+        iv_end[init_i] = -1
+        iv_hint[init_i] = -1
+        phi_coalesce[init_i] = -1
+        init_i += 1
+    }
+
+    let b0 = m.fn_blk_start[fid]
+    let bn = m.fn_blk_count[fid]
+
+    // Step 1: Linearize instructions, track call positions, block ranges, and alloca sizes
+    var blk_start_pos = Vec.zeroed(bn)
+    var blk_end_pos = Vec.zeroed(bn)
+    var call_positions = Vec.new()
+    var fn_vals = Vec.new()
+    var alloca_bytes: i64 = 0
+    var has_calls: i64 = 0
+    var pos: i64 = 1
+
+    var b = b0
+    while b < b0 + bn {
+        blk_start_pos[b - b0] = pos
+        let depth = m.blk_loop_depth[b]
+        let w = ra_pow10(depth)
+
+        var id = m.blk_head[b]
+        while id != -1 {
+            inst_pos[id] = pos
+            let op = m.inst_op[id]
+            let ty = m.inst_ty[id]
+
+            if op == MIR_OP_CALL() {
+                has_calls = 1
+                call_positions.push(pos)
+            } else if op == MIR_OP_SYSCALL() {
+                // Syscall argument marshaling + svc #0 clobbers x0..x5/x8; keep live values in callee-saved regs!
+                call_positions.push(pos)
+            }
+            if op == MIR_OP_ALLOCA() {
+                let sz = ra_align16(m.inst_a[id])
+                loc_alloca[id] = alloca_bytes
+                alloca_bytes += sz
+            }
+
+            if ty == MIR_TY_I64() || ty == MIR_TY_PTR() || ty == MIR_TY_V128() {
+                iv_start[id] = pos
+                iv_end[id] = pos
+                iv_weight[id] = w
+                if op == MIR_OP_PARAM() && m.inst_a[id] < 8 {
+                    iv_hint[id] = m.inst_a[id]
+                }
+                fn_vals.push(id)
+            }
+
+            // Record operand uses
+            let a = m.inst_a[id]
+            let bb = m.inst_b[id]
+            let c = m.inst_c[id]
+
+            if op == MIR_OP_PHI() {
+                // PHI incoming uses are recorded at the END of each predecessor block in Step 1b
+            } else if op == MIR_OP_CSEL_GT() {
+                ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, bb, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, m.extra[c], pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, m.extra[c + 1], pos, w)
+            } else if op == MIR_OP_VTBL2() || op == MIR_OP_VTBL4() {
+                var cnt: i64 = 2
+                if op == MIR_OP_VTBL4() { cnt = 4 }
+                var k: i64 = 0
+                while k < cnt {
+                    ra_record_use(mut iv_end, mut iv_weight, m.extra[a + k], pos, w)
+                    k += 1
+                }
+                ra_record_use(mut iv_end, mut iv_weight, bb, pos, w)
+            } else if op == MIR_OP_VLD3_16B() || op == MIR_OP_VST3_16B() ||
+                      op == MIR_OP_VLD4_16B() || op == MIR_OP_VST4_16B() {
+                ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
+                var cnt: i64 = 3
+                if op == MIR_OP_VLD4_16B() || op == MIR_OP_VST4_16B() { cnt = 4 }
+                var k: i64 = 0
+                while k < cnt {
+                    ra_record_use(mut iv_end, mut iv_weight, m.extra[bb + k], pos, w)
+                    k += 1
+                }
+            } else if op == MIR_OP_CALL() || op == MIR_OP_TAILCALL() || op == MIR_OP_SYSCALL() {
+                if op == MIR_OP_SYSCALL() {
+                    ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
+                }
+                let cnt = m.extra[bb]
+                var k: i64 = 0
+                while k < cnt {
+                    let v = m.extra[bb + 1 + k]
+                    ra_record_use(mut iv_end, mut iv_weight, v, pos, w)
+                    k += 1
+                }
+            } else if op == MIR_OP_RET() {
+                if a >= 0 {
+                    ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
+                    if iv_hint[a] == -1 { iv_hint[a] = 0 } // hint x0 / v0
+                }
+            } else if op != MIR_OP_CONST_I64() && op != MIR_OP_CONST_ADDR() &&
+                      op != MIR_OP_PARAM() && op != MIR_OP_ALLOCA() &&
+                      op != MIR_OP_RT_BSS() && op != MIR_OP_JMP() && op != MIR_OP_TRAP() &&
+                      op != MIR_OP_YIELD() {
+                ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
+                if op != MIR_OP_BR() && op != MIR_OP_BR_TBZ() && op != MIR_OP_BR_TBNZ() &&
+                   op != MIR_OP_LOAD8_U() && op != MIR_OP_LOAD16_U() &&
+                   op != MIR_OP_LOAD32_U() && op != MIR_OP_LOAD64() && op != MIR_OP_VLOAD128() &&
+                   op != MIR_OP_NEG() && op != MIR_OP_NOT() && op != MIR_OP_CLZ() &&
+                   op != MIR_OP_CTZ() && op != MIR_OP_RBIT() &&
+                   op != MIR_OP_BSWAP64() && op != MIR_OP_BSWAP32() && op != MIR_OP_COPY() &&
+                   op != MIR_OP_STR_DATA() && op != MIR_OP_PRFM_READ() && op != MIR_OP_LDAR_I64() &&
+                   op != MIR_OP_VDUP_U8() && op != MIR_OP_VDUP_U32() && op != MIR_OP_VDUP_I64() &&
+                   op != MIR_OP_VINS_I64() && op != MIR_OP_VEXT_I64() &&
+                   op != MIR_OP_VSHL_16B() && op != MIR_OP_VUSHR_16B() &&
+                   op != MIR_OP_VCMLT0_16B() && op != MIR_OP_VSHRN4_U64() && op != MIR_OP_VREV32_16B() &&
+                   op != MIR_OP_VADDV_16B() && op != MIR_OP_VUMAXV_16B() && op != MIR_OP_VADDP_2D() {
+                    ra_record_use(mut iv_end, mut iv_weight, bb, pos, w)
+                }
+                if op == MIR_OP_SELECT() || op == MIR_OP_MADD() || op == MIR_OP_MSUB() ||
+                   op == MIR_OP_STORE64_IDX() || op == MIR_OP_STORE8_IDX() ||
+                   op == MIR_OP_CAS_I64() || op == MIR_OP_SHA256H() || op == MIR_OP_SHA256H2() ||
+                   op == MIR_OP_SHA256SU1() || op == MIR_OP_VBSL() || op == MIR_OP_VINS_I64() {
+                    ra_record_use(mut iv_end, mut iv_weight, c, pos, w)
+                }
+            }
+
+            pos += 2
+            id = m.inst_next[id]
+        }
+        blk_end_pos[b - b0] = pos
+        b += 1
+    }
+
+    // Step 1b: Record PHI incoming operand uses at the END of each predecessor block
+    // (critical for backedges where the incoming value is defined AFTER the PHI!)
+    var pb_scan = b0
+    while pb_scan < b0 + bn {
+        var pid = m.blk_head[pb_scan]
+        while pid != -1 && m.inst_op[pid] == MIR_OP_PHI() {
+            let off = m.inst_a[pid]
+            let cnt = m.extra[off]
+            var k: i64 = 0
+            while k < cnt {
+                let pred_b = m.extra[off + 1 + k * 2]
+                let pv = m.extra[off + 1 + k * 2 + 1]
+                if pred_b >= b0 && pred_b < b0 + bn {
+                    let pred_end = blk_end_pos[pred_b - b0]
+                    let pw = ra_pow10(m.blk_loop_depth[pred_b])
+                    ra_record_use(mut iv_end, mut iv_weight, pv, pred_end, pw)
+                    // Hint backedge incoming value to coalesce with PHI's register!
+                    if pred_b >= pb_scan && pv >= 0 && pv < n_inst && phi_coalesce[pv] == -1 {
+                        phi_coalesce[pv] = pid
+                    }
+                }
+                k += 1
+            }
+            pid = m.inst_next[pid]
+        }
+        pb_scan += 1
+    }
+
+    // Step 2: Extend live intervals across loop backedges!
+    // Any value defined before a loop header and live inside/across the loop must
+    // stay live until the end of the loop's backedge block.
+    var tail = b0
+    while tail < b0 + bn {
+        var s_idx: i64 = 0
+        while s_idx < 2 {
+            var hdr = m.blk_succ0[tail]
+            if s_idx == 1 { hdr = m.blk_succ1[tail] }
+            if hdr >= b0 && hdr <= tail {
+                let loop_start = blk_start_pos[hdr - b0]
+                let loop_end = blk_end_pos[tail - b0]
+                var vi: i64 = 0
+                while vi < fn_vals.len() {
+                    let v = fn_vals[vi]
+                    if iv_start[v] < loop_start && iv_end[v] >= loop_start && iv_end[v] < loop_end {
+                        iv_end[v] = loop_end
+                    }
+                    vi += 1
+                }
+            }
+            s_idx += 1
+        }
+        tail += 1
+    }
+
+    // Step 3: Linear-scan allocation (fn_vals is already sorted by iv_start!)
+    var active_gpr = Vec.new()
+    var active_vec = Vec.new()
+    var used_gpr_mask: i64 = 0
+    var used_vec_mask: i64 = 0
+    var callee_gpr_mask: i64 = 0
+    var callee_vec_mask: i64 = 0
+    var spill_bytes: i64 = 0
+
+    var vi: i64 = 0
+    while vi < fn_vals.len() {
+        let v = fn_vals[vi]
+        let s = iv_start[v]
+        let e = iv_end[v]
+        let is_vec = (m.inst_ty[v] == MIR_TY_V128())
+
+        // Expire old active GPR intervals ending before `s`
+        var k: i64 = 0
+        while k < active_gpr.len() {
+            let av = active_gpr[k]
+            if iv_end[av] < s {
+                let reg = loc_reg[av]
+                used_gpr_mask = used_gpr_mask & ((1 << reg) ^ -1)
+                let last = active_gpr.pop()
+                if k < active_gpr.len() {
+                    active_gpr[k] = last
+                }
+            } else {
+                k += 1
+            }
+        }
+
+        // Expire old active SIMD intervals ending before `s`
+        k = 0
+        while k < active_vec.len() {
+            let av = active_vec[k]
+            if iv_end[av] < s {
+                let reg = loc_reg[av]
+                used_vec_mask = used_vec_mask & ((1 << reg) ^ -1)
+                let last = active_vec.pop()
+                if k < active_vec.len() {
+                    active_vec[k] = last
+                }
+            } else {
+                k += 1
+            }
+        }
+
+        // Determine if interval crosses any OP_CALL strictly inside (s, e)
+        var crosses_call: i64 = 0
+        var ci: i64 = 0
+        while ci < call_positions.len() {
+            let cp = call_positions[ci]
+            if cp > s && cp < e {
+                crosses_call = 1
+                break
+            }
+            ci += 1
+        }
+
+        var eff_hint = iv_hint[v]
+        if eff_hint == -1 && phi_coalesce[v] >= 0 && loc_reg[phi_coalesce[v]] >= 0 {
+            eff_hint = loc_reg[phi_coalesce[v]]
+        }
+
+        if !is_vec {
+            let r = ra_pick_free_gpr(used_gpr_mask, crosses_call, eff_hint)
+            if r >= 0 {
+                loc_reg[v] = r
+                used_gpr_mask = used_gpr_mask | (1 << r)
+                if r >= 19 && r <= 28 {
+                    callee_gpr_mask = callee_gpr_mask | (1 << r)
+                }
+                active_gpr.push(v)
+            } else {
+                // Loop-depth-weighted eviction: find lowest-weight active GPR compatible w/ crosses_call
+                var victim_idx: i64 = -1
+                var min_w = iv_weight[v]
+                var ai: i64 = 0
+                while ai < active_gpr.len() {
+                    let av = active_gpr[ai]
+                    let ar = loc_reg[av]
+                    if (crosses_call == 0 || (ar >= 19 && ar <= 28)) && iv_weight[av] < min_w {
+                        min_w = iv_weight[av]
+                        victim_idx = ai
+                    }
+                    ai += 1
+                }
+                if victim_idx >= 0 {
+                    let victim = active_gpr[victim_idx]
+                    let vr = loc_reg[victim]
+                    loc_reg[victim] = -1
+                    loc_spill[victim] = spill_bytes
+                    spill_bytes += 8
+                    loc_reg[v] = vr
+                    active_gpr[victim_idx] = v
+                } else {
+                    loc_reg[v] = -1
+                    loc_spill[v] = spill_bytes
+                    spill_bytes += 8
+                }
+            }
+        } else {
+            let r = ra_pick_free_vec(used_vec_mask, crosses_call, eff_hint)
+            if r >= 0 {
+                loc_reg[v] = r
+                used_vec_mask = used_vec_mask | (1 << r)
+                if r >= 8 && r <= 15 {
+                    callee_vec_mask = callee_vec_mask | (1 << r)
+                }
+                active_vec.push(v)
+            } else {
+                var victim_idx: i64 = -1
+                var min_w = iv_weight[v]
+                var ai: i64 = 0
+                while ai < active_vec.len() {
+                    let av = active_vec[ai]
+                    let ar = loc_reg[av]
+                    if (crosses_call == 0 || (ar >= 8 && ar <= 15)) && iv_weight[av] < min_w {
+                        min_w = iv_weight[av]
+                        victim_idx = ai
+                    }
+                    ai += 1
+                }
+                if victim_idx >= 0 {
+                    let victim = active_vec[victim_idx]
+                    let vr = loc_reg[victim]
+                    loc_reg[victim] = -1
+                    spill_bytes = ra_align16(spill_bytes)
+                    loc_spill[victim] = spill_bytes
+                    spill_bytes += 16
+                    loc_reg[v] = vr
+                    active_vec[victim_idx] = v
+                } else {
+                    loc_reg[v] = -1
+                    spill_bytes = ra_align16(spill_bytes)
+                    loc_spill[v] = spill_bytes
+                    spill_bytes += 16
+                }
+            }
+        }
+
+        vi += 1
+    }
+
+    // Step 4: Compute exact 16-byte-aligned stack frame size (0 for pure leaf!)
+    var saved_gpr_cnt: i64 = 0
+    var gr: i64 = 19
+    while gr <= 28 {
+        if (callee_gpr_mask & (1 << gr)) != 0 { saved_gpr_cnt += 1 }
+        gr += 1
+    }
+    var saved_vec_cnt: i64 = 0
+    var vr: i64 = 8
+    while vr <= 15 {
+        if (callee_vec_mask & (1 << vr)) != 0 { saved_vec_cnt += 1 }
+        vr += 1
+    }
+
+    var frame_size: i64 = 0
+    if has_calls != 0 || saved_gpr_cnt > 0 || saved_vec_cnt > 0 || spill_bytes > 0 || alloca_bytes > 0 {
+        let save_area = 16 + ra_align16(saved_gpr_cnt * 8) + saved_vec_cnt * 16
+        frame_size = ra_align16(save_area + ra_align16(spill_bytes) + ra_align16(alloca_bytes))
+    }
+
+    RegAllocResult {
+        loc_reg: loc_reg,
+        loc_spill: loc_spill,
+        loc_alloca: loc_alloca,
+        inst_pos: inst_pos,
+        callee_gpr_mask: callee_gpr_mask,
+        callee_vec_mask: callee_vec_mask,
+        spill_bytes: spill_bytes,
+        alloca_bytes: alloca_bytes,
+        has_calls: has_calls,
+        frame_size: frame_size,
+    }
+}

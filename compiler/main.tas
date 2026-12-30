@@ -1,0 +1,242 @@
+// TAS Route B — Pure .tas Self-Hosted Native Compiler Driver (`compiler/main.tas`)
+//
+// Zero-LLVM, zero-C, zero-linker, zero-libc native Linux AArch64 compiler.
+// Pipeline:
+//   Source (.tas + stdlib/*.tas)
+//     -> lexer.tas -> parser.tas (AstProgram)
+//     -> supercompile.tas (Stage 1/2 algebraic rewrites + Stage 3 PE -> Micro-ELF)
+//     -> lower_mir.tas (SOA SSA MIR)
+//     -> mir_opt.tas (const fold, LICM, peephole fusion, magic div, DCE)
+//     -> a64_regalloc.tas (loop-depth-weighted linear scan)
+//     -> a64_isel.tas + a64_enc.tas (direct AArch64 machine code)
+//     -> elf_emit.tas (static zero-libc Linux AArch64 ELF-64)
+
+use "lexer.tas"
+use "ast.tas"
+use "parser.tas"
+use "supercompile.tas"
+use "mir.tas"
+use "mir_opt.tas"
+use "a64_enc.tas"
+use "elf_emit.tas"
+use "a64_regalloc.tas"
+use "a64_isel.tas"
+use "lower_mir.tas"
+
+pub fn cli_default_out_path(in_path: str) -> str {
+    if str.ends_with(in_path, ".tas") && in_path.len() > 4 {
+        return str.slice(in_path, 0, in_path.len() - 4)
+    }
+    str.concat(in_path, ".out")
+}
+
+pub fn cli_parse_elf_mode(s: str) -> i64 {
+    if str.eq(s, "clean") { return ELF_MODE_CLEAN() }
+    if str.eq(s, "golf") { return ELF_MODE_GOLF() }
+    ELF_MODE_COMPACT()
+}
+
+pub fn cli_elf_mode_name(m: i64) -> str {
+    if m == ELF_MODE_CLEAN() { return "clean" }
+    if m == ELF_MODE_GOLF() { return "golf" }
+    "compact"
+}
+
+pub fn cli_print_usage() {
+    std.io.eprintln("TAS 0.114.514.1-native — Pure .tas Zero-Libc Linux AArch64 Compiler")
+    std.io.eprintln("Usage:")
+    std.io.eprintln("  tas build   <file.tas> [-o <out>] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
+    std.io.eprintln("  tas inspect <file.tas> [--no-pe] [--glitchless] [--elf-mode compact|clean|golf]")
+    std.io.eprintln("  tas --version")
+}
+
+pub fn cli_dump_mir_summary(m: MirModule) {
+    println(str.concat("MIR summary: ", str.concat(str.from_i64(m.fn_names.len()),
+        str.concat(" fns, ", str.concat(str.from_i64(m.blk_fn.len()),
+        str.concat(" blocks, ", str.concat(str.from_i64(m.inst_op.len()), " insts")))))))
+}
+
+pub fn compile_native(in_path: str, out_path: str, no_pe: bool, glitchless: bool, elf_mode: i64, stdlib_path: str, use_stdlib: bool, emit_mir: bool) -> i64 {
+    var prog = ast_program_new()
+    var loaded = StrMap.new()
+
+    // Parse user program first (and its `use "rel/path.tas"` dependencies)
+    let perr = parse_file(in_path, mut prog, mut loaded)
+    if perr.len() > 0 {
+        std.io.eprintln(str.concat("tas: parse error: ", perr))
+        return 1
+    }
+
+    // Stage 1/2 supercompilation (or effect scan only under --glitchless)
+    var eff_no_pe = no_pe
+    if glitchless {
+        sc_scan_dynamic_effects(mut prog)
+        eff_no_pe = true
+    } else {
+        let _applied = sc_run_stage12(mut prog)
+    }
+
+    // Stage 3 PE + Stage 4 Micro-ELF fast path (when eligible & enabled)
+    if !eff_no_pe && prog.uses_args == 0 && prog.uses_io == 0 {
+        let pe = sc_pe_try_eval(prog)
+        if pe.assertion_failed != 0 {
+            std.io.eprintln(str.concat("tas: ", pe.error_msg))
+            return 1
+        }
+        if pe.ok != 0 {
+            let micro = elf_build_micro_arm64(pe.stdout_bytes, pe.exit_code, elf_mode)
+            if !std.io.write_exec(out_path, micro) {
+                std.io.eprintln(str.concat("tas: failed to write ", out_path))
+                return 1
+            }
+            return 0
+        }
+    }
+
+    // Optionally bundle zero-libc native stdlib (`stdlib/stdlib.tas`) for standalone ELF
+    var has_rt = false
+    if use_stdlib && std.io.file_exists(stdlib_path) {
+        let serr = parse_file(stdlib_path, mut prog, mut loaded)
+        if serr.len() > 0 {
+            std.io.eprintln(str.concat("tas: stdlib parse error: ", serr))
+            return 1
+        }
+        has_rt = true
+    }
+
+    // Lower AST -> SOA SSA MIR
+    var mir = lower_program_to_mir(prog)
+    mir_optimize_module(mut mir)
+    if emit_mir {
+        cli_dump_mir_summary(mir)
+    }
+
+    // Emit static zero-libc Linux AArch64 ELF-64 directly from memory
+    var img = elf_image_new()
+    elf_emit_linux_start(mut img, has_rt, has_rt)
+
+    // Register .rodata string literals deterministically
+    var ri: i64 = 0
+    while ri < mir.ro_names.len() {
+        let _rs = elf_add_rodata_cstr(mut img, mir.ro_names[ri], mir.ro_strings[ri])
+        ri += 1
+    }
+
+    // Emit all compiled AArch64 functions & resolve relocations
+    isel_emit_module(mir, mut img)
+    let elf_bytes = elf_image_link(mut img)
+
+    if !std.io.write_exec(out_path, elf_bytes) {
+        std.io.eprintln(str.concat("tas: failed to write ", out_path))
+        return 1
+    }
+    0
+}
+
+pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64) -> i64 {
+    var prog = ast_program_new()
+    var loaded = StrMap.new()
+    let perr = parse_file(in_path, mut prog, mut loaded)
+    if perr.len() > 0 {
+        std.io.eprintln(str.concat("tas: parse error: ", perr))
+        return 1
+    }
+
+    var applied: i64 = 0
+    var eff_no_pe = no_pe
+    if glitchless {
+        sc_scan_dynamic_effects(mut prog)
+        eff_no_pe = true
+    } else {
+        applied = sc_run_stage12(mut prog)
+    }
+
+    println(str.concat("TAS 0.114.514.1-native Inspection: ", in_path))
+    println(str.concat("  AST      : ", str.concat(str.from_i64(prog.struct_names.len()),
+        str.concat(" struct(s), ", str.concat(str.from_i64(prog.enum_names.len()),
+        str.concat(" enum(s), ", str.concat(str.from_i64(prog.fn_names.len()), " fn(s)")))))))
+    println(str.concat("  Stage1+2 : ", str.concat(str.from_i64(applied), " algebraic synthesis pass(es)")))
+    if !eff_no_pe && prog.uses_args == 0 && prog.uses_io == 0 {
+        let pe = sc_pe_try_eval(prog)
+        if pe.ok != 0 {
+            let sz = elf_micro_predicted_size(elf_mode, pe.stdout_bytes.len())
+            println(str.concat("  Stage 4  : Micro-ELF (", str.concat(cli_elf_mode_name(elf_mode),
+                str.concat(" = ", str.concat(str.from_i64(sz), " B)")))))
+            return 0
+        }
+    }
+    println("  Stage 4  : Native static zero-libc Linux AArch64 ELF-64")
+    0
+}
+
+pub fn main() -> i64 {
+    let nargs = args.count()
+    if nargs < 1 {
+        cli_print_usage()
+        return 1
+    }
+
+    let cmd = args.str(0)
+    if str.eq(cmd, "--version") || str.eq(cmd, "-V") {
+        println("TAS 0.114.514.1-native (aarch64-linux zero-libc)")
+        return 0
+    }
+    if str.eq(cmd, "--help") || str.eq(cmd, "-h") {
+        cli_print_usage()
+        return 0
+    }
+
+    if !str.eq(cmd, "build") && !str.eq(cmd, "inspect") {
+        std.io.eprintln(str.concat("tas: unknown command: ", cmd))
+        cli_print_usage()
+        return 1
+    }
+
+    var in_path = ""
+    var out_path = ""
+    var no_pe = false
+    var glitchless = false
+    var elf_mode = ELF_MODE_COMPACT()
+    var stdlib_path = "stdlib/stdlib.tas"
+    var use_stdlib = true
+    var emit_mir = false
+
+    var i: i64 = 1
+    while i < nargs {
+        let a = args.str(i)
+        if str.eq(a, "-o") && i + 1 < nargs {
+            i += 1
+            out_path = args.str(i)
+        } else if str.eq(a, "--no-pe") {
+            no_pe = true
+        } else if str.eq(a, "--glitchless") || str.eq(a, "--no-deforest") {
+            glitchless = true
+        } else if str.eq(a, "--elf-mode") && i + 1 < nargs {
+            i += 1
+            elf_mode = cli_parse_elf_mode(args.str(i))
+        } else if str.eq(a, "--stdlib") && i + 1 < nargs {
+            i += 1
+            stdlib_path = args.str(i)
+        } else if str.eq(a, "--no-stdlib") {
+            use_stdlib = false
+        } else if str.eq(a, "--emit-mir") {
+            emit_mir = true
+        } else if !str.starts_with(a, "-") && in_path.len() == 0 {
+            in_path = a
+        }
+        i += 1
+    }
+
+    if in_path.len() == 0 {
+        std.io.eprintln("tas: missing input .tas file")
+        return 1
+    }
+    if out_path.len() == 0 {
+        out_path = cli_default_out_path(in_path)
+    }
+
+    if str.eq(cmd, "inspect") {
+        return cmd_inspect(in_path, no_pe, glitchless, elf_mode)
+    }
+    compile_native(in_path, out_path, no_pe, glitchless, elf_mode, stdlib_path, use_stdlib, emit_mir)
+}
