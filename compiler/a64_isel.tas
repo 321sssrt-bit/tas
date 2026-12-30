@@ -560,8 +560,8 @@ pub fn isel_emit_phi_copies(mut code: Bytes, m: MirModule, ra: RegAllocResult, f
     }
 }
 
-// ---- Emit a single MIR function into `ElfImage` ----
-pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
+// ---- Emit a single MIR function into `ElfImage` for target OS ----
+pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os: i64) {
     let fname = m.fn_names[fid]
     let ra = regalloc_fn(m, fid)
     let fl = isel_compute_frame(ra)
@@ -777,11 +777,16 @@ pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
                 } else {
                     let rm = isel_read_gpr(mut img.text, ra, fl, bb, A64_REG_IP1())
                     if (m.inst_flags[id] & MIR_FL_NO_TRAP()) == 0 {
-                        // Guard div by zero -> exit_group(1)
+                        // Guard div by zero -> exit(1)
                         a64_emit(mut img.text, a64_cbnz(rm, 16))
                         a64_emit(mut img.text, a64_movz(0, 1, 0))
-                        a64_emit(mut img.text, a64_movz(8, 94, 0))
-                        a64_emit(mut img.text, a64_svc(0))
+                        if target_os == TARGET_MACOS_ARM64() {
+                            a64_emit(mut img.text, a64_movz(16, 1, 0))
+                            a64_emit(mut img.text, a64_svc(0x80))
+                        } else {
+                            a64_emit(mut img.text, a64_movz(8, 94, 0))
+                            a64_emit(mut img.text, a64_svc(0))
+                        }
                     }
                     if op == MIR_OP_SDIV() {
                         a64_emit(mut img.text, a64_sdiv(rd, rn, rm))
@@ -797,8 +802,13 @@ pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
                 if (m.inst_flags[id] & MIR_FL_NO_TRAP()) == 0 {
                     a64_emit(mut img.text, a64_cbnz(rm, 16))
                     a64_emit(mut img.text, a64_movz(0, 1, 0))
-                    a64_emit(mut img.text, a64_movz(8, 94, 0))
-                    a64_emit(mut img.text, a64_svc(0))
+                    if target_os == TARGET_MACOS_ARM64() {
+                        a64_emit(mut img.text, a64_movz(16, 1, 0))
+                        a64_emit(mut img.text, a64_svc(0x80))
+                    } else {
+                        a64_emit(mut img.text, a64_movz(8, 94, 0))
+                        a64_emit(mut img.text, a64_svc(0))
+                    }
                 }
                 // Use IP2 (x8) for quotient so rn (even if spilled in IP0) is never clobbered!
                 if op == MIR_OP_SMOD() {
@@ -1429,12 +1439,20 @@ pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
                     sys_args.push(m.extra[bb + 1 + k])
                     k += 1
                 }
-                // Move syscall nr into x8 first if it doesn't live in x0..x5, else save via IP1
+                // Move syscall nr into x8 (Linux) or x16 (macOS) via IP1
                 let rnr_orig = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP1())
                 a64_emit(mut img.text, a64_mov_reg(A64_REG_IP1(), rnr_orig))
                 isel_move_args_gpr(mut img.text, ra, fl, sys_args)
-                a64_emit(mut img.text, a64_mov_reg(8, A64_REG_IP1()))
-                a64_emit(mut img.text, a64_svc(0))
+                if target_os == TARGET_MACOS_ARM64() {
+                    a64_emit(mut img.text, a64_mov_reg(16, A64_REG_IP1()))
+                    a64_emit(mut img.text, a64_svc(0x80))
+                    // Normalize Darwin Carry-set positive errno to Linux-style -errno
+                    a64_emit(mut img.text, a64_bcond(A64_COND_CC(), 8))
+                    a64_emit(mut img.text, a64_neg_reg(0, 0))
+                } else {
+                    a64_emit(mut img.text, a64_mov_reg(8, A64_REG_IP1()))
+                    a64_emit(mut img.text, a64_svc(0))
+                }
                 let rd = isel_write_gpr_reg(ra, id, A64_REG_IP0())
                 if rd != 0 {
                     a64_emit(mut img.text, a64_mov_reg(rd, 0))
@@ -1697,8 +1715,13 @@ pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
                 isel_emit_epilogue(mut img.text, ra, fl)
             } else if op == MIR_OP_TRAP() {
                 a64_emit(mut img.text, a64_movz(0, a & 0xFF, 0))
-                a64_emit(mut img.text, a64_movz(8, 94, 0))
-                a64_emit(mut img.text, a64_svc(0))
+                if target_os == TARGET_MACOS_ARM64() {
+                    a64_emit(mut img.text, a64_movz(16, 1, 0))
+                    a64_emit(mut img.text, a64_svc(0x80))
+                } else {
+                    a64_emit(mut img.text, a64_movz(8, 94, 0))
+                    a64_emit(mut img.text, a64_svc(0))
+                }
             }
 
             id = m.inst_next[id]
@@ -1724,14 +1747,23 @@ pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
     }
 }
 
-// Emit all defined functions in `MirModule` into `ElfImage`.
-pub fn isel_emit_module(m: MirModule, mut img: ElfImage) {
+pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
+    isel_emit_fn_target(m, fid, mut img, TARGET_LINUX_ARM64())
+}
+
+// Emit all defined functions in `MirModule` into `ElfImage` for target OS.
+pub fn isel_emit_module_target(m: MirModule, mut img: ElfImage, target_os: i64) {
     let nfn = m.fn_names.len()
     var fid: i64 = 0
     while fid < nfn {
         if (m.fn_flags[fid] & 1) == 0 && m.fn_blk_count[fid] > 0 {
-            isel_emit_fn(m, fid, mut img)
+            isel_emit_fn_target(m, fid, mut img, target_os)
         }
         fid += 1
     }
+}
+
+// Emit all defined functions in `MirModule` into `ElfImage` (Linux default).
+pub fn isel_emit_module(m: MirModule, mut img: ElfImage) {
+    isel_emit_module_target(m, mut img, TARGET_LINUX_ARM64())
 }

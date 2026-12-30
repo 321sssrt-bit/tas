@@ -236,7 +236,16 @@ pub fn low_try_intrinsic_call(prog: AstProgram, mut m: MirModule, mut ctx: Lower
     let bid = ctx.cur_blk
     let cnt = prog.pool[aoff]
 
-    // 1. Raw Linux syscalls: __tas_syscall0..6(nr, a0..a5)
+    // 0. Host OS target bridge: `tas_host_os_target()` delegates to stdlib `rt_os_target()`
+    //    when compiled natively, while remaining a plain 0-returning stub under Stage-0 C11.
+    if str.eq(cname, "tas_host_os_target") {
+        if ast_find_fn(prog, "rt_os_target") >= 0 {
+            let empty = Vec.new()
+            return low_call_named(prog, mut m, mut ctx, "rt_os_target", empty, AST_TY_I64(), -1)
+        }
+    }
+
+    // 1. Raw OS syscalls: __tas_syscall0..6(nr, a0..a5)
     if str.starts_with(cname, "__tas_syscall") {
         let nr = low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid
         var sargs = Vec.new()
