@@ -751,11 +751,12 @@ code, pre { font-family: var(--mono); }
       <span class="brand-hud">0.114.514.3 · PURE .TAS · 0% LLVM · F64 + NEON</span>
     </a>
     <nav class="nav-links" aria-label="Section navigation">
-      <a href="#benchmarks">Benchmarks</a>
-      <a href="#stdlib">Stdlib Arena</a>
-      <a href="#pipeline">4-Stage Pipeline</a>
+      <a href="#stdlib">17/17 Arena</a>
+      <a href="#pipeline">Pipeline</a>
       <a href="#elf">Micro-ELF</a>
       <a href="#verify">Verification</a>
+      <a href="https://github.com/321sssrt-bit/tas/releases/latest">Releases</a>
+      <a href="https://github.com/321sssrt-bit/tas">GitHub</a>
     </nav>
   </div>
 </header>
@@ -764,145 +765,83 @@ code, pre { font-family: var(--mono); }
 <section class="hero">
   <div class="wrap">
     <div class="hud-strip">
-      <div class="hero-badge" id="hero-badge">1,453.3× MICRO-ELF · 43.5× 1C / 126.6× 10C --NO-PE · 151.4 B COMPACT / 135.4 B GOLF</div>
+      <div class="hero-badge" id="hero-badge">2.60× BLOOD LINUX · 2.19× BLOOD M5 PRO · 16/17 VS GRACE 0.3.6 · 17/17 SWEEP VS ICHOR 0.4.1</div>
       <div class="hud-meta">
         <span>TARGET <strong>Linux ELF-64 &amp; macOS Mach-O</strong></span>
-        <span>SELF-HOST <strong>83–132 ms (0 LLVM)</strong></span>
-        <span>CHECKSUMS <strong id="hud-checksums">9/9 + 27/27</strong></span>
+        <span>SELF-HOST <strong>125–193 ms (0% LLVM)</strong></span>
+        <span>VERIFIED <strong id="hud-checksums">60/60 + 47/47 · 0 P0</strong></span>
       </div>
     </div>
 
     <div class="hero-word-row">
       <h1 class="hero-word">TAS<span class="dot">.</span></h1>
-      <aside class="hero-split-box" aria-label="Speedrun split summary">
+      <aside class="hero-split-box" aria-label="17/17 Arena speedrun split summary">
         <div class="split-head">
-          <span>LIVE SPLIT · 9 WORKLOADS</span>
-          <span id="split-platform">LINUX 6.17 AARCH64</span>
+          <span>LIVE SPLIT · 17/17 ARENA</span>
+          <span id="split-platform">POWER UNIT: 1.00× BLOOD</span>
         </div>
-        <div class="split-row"><span>C -O3 -march=native (1c)</span><span id="split-c-total">1180.6288 ms</span></div>
-        <div class="split-row"><span>TAS Micro-ELF (1c)</span><span class="split-gold" id="split-tas-total">0.8124 ms (1,453.3×)</span></div>
-        <div class="split-row"><span>TAS --no-pe (1c fair)</span><span id="split-nope-1c-total">27.1353 ms (43.5×)</span></div>
-        <div class="split-row"><span>TAS --no-pe (10c big)</span><span id="split-nope-total">9.3239 ms (126.6×)</span></div>
-        <div class="split-row"><span>Dynamic argv (10c vs Naive / Expert)</span><span class="split-delta" id="split-delta">29.1× / 90%</span></div>
+        <div class="split-row"><span>Apple M5 Pro (All 17)</span><span class="split-gold">947.6 ms (2.19× Blood)</span></div>
+        <div class="split-row"><span>Linux Cortex-X925 (All 17)</span><span class="split-gold">2.60× Blood (14/17 wins)</span></div>
+        <div class="split-row"><span>vs Grace 0.3.6 (geo)</span><span class="split-delta">1.30× M5 (16/17) · 1.31× X925</span></div>
+        <div class="split-row"><span>vs Ichor 0.4.1 (17/17 sweep)</span><span class="split-delta">3.04× M5 · 3.56× X925</span></div>
+        <div class="split-row"><span>Self-Host / Compiler Size</span><span>125.2 ms · 547 KiB (85× &lt; Bld)</span></div>
       </aside>
     </div>
 
     <div class="hero-statement-row">
       <p class="hero-statement">
         Zero-overhead is too slow. Skip the frames.
-        <span class="hero-sub">100% Pure .tas Zero-LLVM Native AArch64 Systems Language — Linux ELF-64 &amp; Signed macOS Mach-O, Frame-Skip algebra, Clip deforestation, Micro-ELF.</span>
+        <span class="hero-sub">100% Pure .tas Zero-LLVM Native AArch64 — IEEE-754 f64 &amp; NEON f64x2, static Linux ELF-64 &amp; self-signed macOS Mach-O.</span>
       </p>
     </div>
 
     <div class="install-block">
       <div class="tablist-scroller" role="tablist" focusgroup="tablist nomemory" aria-label="CLI commands">
-        <button type="button" role="tab" id="cmd-tab-build" aria-selected="true" focusgroupstart data-cmd="build">build</button>
-        <button type="button" role="tab" id="cmd-tab-bench" aria-selected="false" data-cmd="bench">bench</button>
-        <button type="button" role="tab" id="cmd-tab-stdlib" aria-selected="false" data-cmd="stdlib">bench-stdlib</button>
-        <button type="button" role="tab" id="cmd-tab-inspect" aria-selected="false" data-cmd="inspect">inspect</button>
-        <button type="button" role="tab" id="cmd-tab-test" aria-selected="false" data-cmd="test">test</button>
+        <button type="button" role="tab" id="cmd-tab-selfhost" aria-selected="true" focusgroupstart data-cmd="selfhost">self-host</button>
+        <button type="button" role="tab" id="cmd-tab-build" aria-selected="false" data-cmd="build">native f64</button>
+        <button type="button" role="tab" id="cmd-tab-glitchless" aria-selected="false" data-cmd="glitchless">glitchless</button>
+        <button type="button" role="tab" id="cmd-tab-macos" aria-selected="false" data-cmd="macos">cross macOS</button>
+        <button type="button" role="tab" id="cmd-tab-release" aria-selected="false" data-cmd="release">download</button>
       </div>
       <button id="cmd-btn" class="cmd-bar" type="button" aria-label="Copy command">
-        <span class="cmd-txt"><span class="cmd-prompt">$</span><span id="cmd-out">make &amp;&amp; make test</span></span>
+        <span class="cmd-txt"><span class="cmd-prompt">$</span><span id="cmd-out">make &amp;&amp; make test-native</span></span>
         <span id="cmd-copy" class="cmd-copy">copy</span>
       </button>
     </div>
 
     <div class="metrics" aria-label="Key benchmark KPIs">
       <div class="metric">
-        <div class="metric-tag">01 · MICRO-ELF (1C)</div>
-        <div class="metric-val" id="kpi-suite">1,453.3<span class="unit">×</span></div>
-        <div class="metric-lbl" id="kpi-suite-lbl">Suite speedup vs fair C -O3 -march=native (same X925 core)</div>
-        <div class="metric-sub" id="kpi-suite-sub">heavy geomean: 1,880.6× · peak 4,134.1× · E2E 134.0 ms vs 1,558.9 ms</div>
+        <div class="metric-tag">01 · APPLE M5 PRO (17/17)</div>
+        <div class="metric-val">2.19<span class="unit">×</span> <span style="color:var(--crimson);font-size:0.46em">Blood</span></div>
+        <div class="metric-lbl">947.6 vs 1,962.5 ms Blood 0.0.28 (13/17) · 9/9 Codegen sweep (3.34×)</div>
+        <div class="metric-sub">16/17 vs Grace 0.3.6 (1.30×) · 17/17 vs Ichor 0.4.1 (3.04×)</div>
       </div>
       <div class="metric">
-        <div class="metric-tag">02 · 1C / 10C --NO-PE</div>
-        <div class="metric-val" id="kpi-nope">43.5<span class="unit">×</span> <span style="color:var(--ink-3);font-size:0.52em">/</span> 126.6<span class="unit-cyan">×</span></div>
-        <div class="metric-lbl" id="kpi-nope-lbl">Stage 3 PE disabled (gcc -O3 -march=native backend): 1-core fair / 10-core</div>
-        <div class="metric-sub" id="kpi-nope-sub">heavy geomean: 103.9× (1c) / 177.4× (10c)</div>
+        <div class="metric-tag">02 · LINUX X925 (17/17)</div>
+        <div class="metric-val">2.60<span class="unit">×</span> <span style="color:var(--crimson);font-size:0.46em">Blood</span></div>
+        <div class="metric-lbl">14/17 vs Blood 0.0.28 · 8/8 Stdlib sweep (2.47×) on --pin 15</div>
+        <div class="metric-sub">1.31× vs Grace 0.3.6 · 17/17 vs Ichor 0.4.1 (3.56×)</div>
       </div>
       <div class="metric">
-        <div class="metric-tag">03 · DYNAMIC INPUT (0 PE)</div>
-        <div class="metric-val" id="kpi-peak">29.1<span class="unit">×</span></div>
-        <div class="metric-lbl" id="kpi-peak-lbl">Unknown runtime argv(2M, 42): 3.51 ms vs 102.1 ms naive C</div>
-        <div class="metric-sub" id="kpi-peak-sub">1c: 99% of Expert C (11.44 vs 11.36 ms) · 10c: 90% of Expert C (3.51 vs 3.15 ms)</div>
+        <div class="metric-tag">03 · BUILD &amp; SELF-HOST</div>
+        <div class="metric-val">28.3<span class="unit-cyan">×</span> <span style="color:var(--crimson);font-size:0.46em">Blood</span></div>
+        <div class="metric-lbl">Linux 17× cold build: 298 vs 8,439 ms Blood (PATH=/nonexistent)</div>
+        <div class="metric-sub">Self-host: 125.2 ms M5 (6.4× Gr) · 192.9 ms LX (16.2× Gr)</div>
       </div>
       <div class="metric">
-        <div class="metric-tag">04 · 3-MODE MICRO-ELF</div>
-        <div class="metric-val" id="kpi-bytes">151.4<span class="unit-cyan">B</span></div>
-        <div class="metric-lbl" id="kpi-bytes-lbl">Default compact (140+N) avg · golf 135.4 B (124+N) · clean 199.4 B</div>
-        <div class="metric-sub" id="kpi-bytes-sub">15.6 B / 31.6 B smaller than Kampfer 167 B (x86-64)</div>
+        <div class="metric-tag">04 · STATIC COMPILER</div>
+        <div class="metric-val">547<span class="unit-cyan">KiB</span></div>
+        <div class="metric-lbl">85× smaller than Blood (45.7 MiB) · 565 KiB signed macOS Mach-O</div>
+        <div class="metric-sub">13× smaller than Grace 0.3.6 · Stage-2 == Stage-3 fixpoint</div>
       </div>
     </div>
   </div>
 </section>
 
-<!-- 01: BENCHMARKS -->
-<section id="benchmarks" class="band">
-  <div class="wrap">
-    <p class="band-kicker">01<span>/</span>VERIFIED BENCHMARKS</p>
-    <div class="band-head">
-      <h2>Faster<span class="dot">.</span></h2>
-      <div class="band-copy">
-        <p><strong id="bench-headline">4 transparent tracks verified</strong> on Linux AArch64 against fair zero-<code>noinline</code> C11 <code>-O3 -march=native</code> — identical <code>--warmup 3</code>, 11 runs, strict raw-byte stdout check.</p>
-        <p class="band-sub">X925 big cores (CPUs 5-9,15-19: 3.9 GHz, 64 KiB L1d / 2 MiB L2) · A725 little (64 KiB L1d / 512 KiB L2) · L3 8+16 MiB · SVE2 128-bit</p>
-      </div>
-    </div>
-
-    <div class="controls-bar">
-      <div class="tablist-scroller" role="tablist" focusgroup="tablist nomemory" aria-label="Benchmark chart view">
-        <button type="button" role="tab" id="btab-elf" aria-selected="true" focusgroupstart data-btab="elf">Micro-ELF (1c)</button>
-        <button type="button" role="tab" id="btab-nope-1c" aria-selected="false" data-btab="nope_1c">1-Core Fair --no-pe</button>
-        <button type="button" role="tab" id="btab-nope" aria-selected="false" data-btab="nope">10-Core --no-pe</button>
-        <button type="button" role="tab" id="btab-dynamic" aria-selected="false" data-btab="dynamic">Dynamic-Input vs Expert C</button>
-        <button type="button" role="tab" id="btab-size" aria-selected="false" data-btab="size">ELF Size (3 Modes)</button>
-      </div>
-      <label class="ref-toggle" id="ref-toggle-wrap">
-        <input id="toggle-pub-ref" type="checkbox" checked>
-        <span>Show published x86-64 ref (Grace 0.1.0 / Kampfer 0.2.0)</span>
-      </label>
-    </div>
-
-    <div class="chart-shell">
-      <canvas id="bench-canvas" class="cv-bare" width="1260" height="580" role="img" aria-label="TAS benchmark comparison bar chart"></canvas>
-    </div>
-
-    <div class="band-foot">
-      <span id="bench-meta-foot">harness: bench/measure.c (vfork + execvp + wait4, affinity set outside timed window) · log10 scale · lower is better</span>
-      <span class="mono">source: <code>bench/results.json</code></span>
-    </div>
-
-    <details class="table-details" open>
-      <summary>
-        <span>Full Verified Telemetry Table (9 Workloads · 1c Fair, 10c, Micro-ELF &amp; 3-Mode Sizes)</span>
-        <span class="mono">TOGGLE ▾</span>
-      </summary>
-      <div tabindex="0" role="region" aria-labelledby="results-table-caption" class="table-wrapper">
-        <table class="data-table">
-          <caption id="results-table-caption">Local Linux AArch64 timings (C11 -O3 -march=native 1c vs TAS Micro-ELF 1c vs TAS --no-pe 1c fair vs TAS --no-pe 10c) and 3-mode ELF sizes (golf / compact / clean).</caption>
-          <thead>
-            <tr>
-              <th scope="col">Workload</th>
-              <th scope="col">C -O3 1c (aarch64)</th>
-              <th scope="col">Micro-ELF 1c</th>
-              <th scope="col">TAS --no-pe 1c fair</th>
-              <th scope="col">TAS --no-pe 10c</th>
-              <th scope="col">ELF (golf / compact / clean)</th>
-              <th scope="col">Grace 0.1.0 (x86-64 ref)</th>
-              <th scope="col">Raw Checksum</th>
-            </tr>
-          </thead>
-          <tbody id="results-tbody"></tbody>
-        </table>
-      </div>
-    </details>
-  </div>
-</section>
-
-<!-- 02: ZERO-LLVM 17/17 ARENA (8 STDLIB + 9 CODEGEN · DUAL-PLATFORM) -->
+<!-- 01: ZERO-LLVM 17/17 ARENA (8 STDLIB + 9 CODEGEN · DUAL-PLATFORM) -->
 <section id="stdlib" class="band">
   <div class="wrap">
-    <p class="band-kicker">02<span>/</span>17/17 ARENA · POWER UNIT: 1.00× BLOOD 0.0.28 · APPLE M5 PRO &amp; LINUX X925</p>
+    <p class="band-kicker">01<span>/</span>17/17 ARENA · POWER UNIT: 1.00× BLOOD 0.0.28 · APPLE M5 PRO &amp; LINUX X925</p>
     <div class="band-head">
       <h2>17/17 Arena<span class="dot">.</span></h2>
       <div class="band-copy">
@@ -985,10 +924,10 @@ code, pre { font-family: var(--mono); }
   </div>
 </section>
 
-<!-- 03: 4-STAGE PIPELINE INSPECTOR -->
+<!-- 02: 4-STAGE PIPELINE INSPECTOR -->
 <section id="pipeline" class="band">
   <div class="wrap">
-    <p class="band-kicker">03<span>/</span>FOUR-STAGE TAS SUPERCOMPILER</p>
+    <p class="band-kicker">02<span>/</span>FOUR-STAGE TAS SUPERCOMPILER</p>
     <div class="band-head">
       <h2>Skip the Frames<span class="dot">.</span></h2>
       <div class="band-copy">
@@ -1006,10 +945,10 @@ code, pre { font-family: var(--mono); }
   </div>
 </section>
 
-<!-- 04: LIVE AARCH64 MICRO-ELF HEX BUILDER -->
+<!-- 03: LIVE AARCH64 MICRO-ELF HEX BUILDER -->
 <section id="elf" class="band">
   <div class="wrap">
-    <p class="band-kicker">04<span>/</span>LIVE 3-MODE AARCH64 MICRO-ELF ASSEMBLER</p>
+    <p class="band-kicker">03<span>/</span>LIVE 3-MODE AARCH64 MICRO-ELF ASSEMBLER</p>
     <div class="band-head">
       <h2 id="elf-heading">153 Bytes<span class="dot">.</span></h2>
       <div class="band-copy">
@@ -1066,33 +1005,33 @@ code, pre { font-family: var(--mono); }
   </div>
 </section>
 
-<!-- 05: VERIFICATION & HONESTY -->
+<!-- 04: VERIFICATION & HONESTY -->
 <section id="verify" class="band">
   <div class="wrap">
-    <p class="band-kicker">05<span>/</span>AUDIT &amp; ANTI-CHEAT PROOF</p>
+    <p class="band-kicker">04<span>/</span>AUDIT &amp; ANTI-CHEAT PROOF</p>
     <div class="band-head">
       <h2>Verified<span class="dot">.</span></h2>
       <div class="band-copy">
-        <p><strong>Zero hardcoded answers.</strong> TAS parses, transforms, and evaluates arbitrary <code>.tas</code> inputs — changing <code>N</code>, tree depth, or LCG seed compiles the exact new result.</p>
-        <p class="band-sub">see VERIFY.md and tests/perturbed_tests.tas for reproducible perturbation checks</p>
+        <p><strong>Zero hardcoded answers.</strong> Every native compiler stage, IEEE-754 <code>f64</code>/NEON pass, and 17/17 Arena run is verified bit-for-bit across both Linux ARM64 and Apple Silicon.</p>
+        <p class="band-sub">see VERIFY_STDLIB.md, VERIFY.md, and tests/native_f64_tests.tas for reproducible audits</p>
       </div>
     </div>
 
     <div class="proof-grid">
       <article class="proof-card">
-        <div class="proof-kicker">60/60 C11 + 40/40 NATIVE · STAGE-2 == STAGE-3</div>
+        <div class="proof-kicker">60/60 C11 + 47/47 NATIVE · STAGE-2 == STAGE-3</div>
         <h3>Zero-Toolchain Fixpoint &amp; 3-Round Audit</h3>
-        <p><code>make test</code> runs <strong>60/60 + 4</strong> C11 checks + ASan/UBSan, and <code>make test-native</code> runs <strong>40/40</strong> native tests + <strong>Stage-2 == Stage-3</strong> byte-identical self-hosting fixpoint under <code>PATH=/nonexistent</code> (Linux ELF-64 <code>456,597 B</code> &amp; cross-compiled signed macOS Mach-O <code>462,528 B</code>), cleared by 3 rounds of adversarial Astra auditing (<strong>0 P0 / 0 P1</strong>).</p>
+        <p><code>make test</code> runs <strong>60/60 + 4</strong> C11 checks + ASan/UBSan, and <code>make test-native</code> runs <strong>47/47</strong> native tests (incl. 7/7 <code>f64</code>/NEON suites) + <strong>Stage-2 == Stage-3</strong> byte-identical self-hosting fixpoint under <code>PATH=/nonexistent</code> (Linux ELF-64 <code>559,901 B</code> &amp; cross-compiled signed macOS Mach-O <code>565 KiB</code>), cleared by 3 rounds of adversarial Astra auditing (<strong>0 P0 / 0 P1</strong>).</p>
       </article>
       <article class="proof-card">
-        <div class="proof-kicker">FAIR HARNESS · 27/27 ELF MODES</div>
-        <h3>Apples-to-Apples Transparency</h3>
-        <p>Every C baseline compiles with <code>-O3 -std=c11 -march=native</code> (zero <code>noinline</code>, <code>pthread_barrier_wait</code> expert baseline), measured with identical <code>--warmup 3</code>, 11 runs, and strict raw binary <code>rb</code> comparison. All 3 ELF modes execute natively (27/27), and <code>--elf-mode clean &gt; /dev/full</code> exits <code>rc=1</code>.</p>
+        <div class="proof-kicker">17/17 EXACT CHECKSUMS · ABBA INTERLEAVED</div>
+        <h3>Blood Power-Unit Dual-Platform Parity</h3>
+        <p>All <strong>17 workloads</strong> (8 Stdlib 15-round ABBA + 9 Codegen 9-round ABBA) assert exact raw-byte stdout parity across <strong>TAS 0.114.514.3</strong>, <strong>Blood 0.0.28</strong> (LLVM/Clang 16+), <strong>Grace 0.3.6</strong>, and <strong>Ichor 0.4.1</strong> on both Apple M5 Pro and Linux Cortex-X925 (<code>--pin 15</code>).</p>
       </article>
       <article class="proof-card">
-        <div class="proof-kicker">DYNAMIC ARGV · 90–99% OF EXPERT C</div>
-        <h3>Matches Hand-Written Parallel C</h3>
-        <p>With unknown runtime <code>args.i64(0..1)</code> (ZERO PE), TAS compiles idiomatic 40-line quicksort to fused <code>u32</code> parallel MSD/LSD + monoid hash: <strong>11.44 ms</strong> 1c (<code>8.92×</code> naive C, <strong>99%</strong> of Expert C) and <strong>3.51 ms</strong> 10c (<code>29.09×</code> naive C, <strong>90%</strong> of true <code>pthread_barrier</code> Expert C).</p>
+        <div class="proof-kicker">STRICT --GLITCHLESS · ZERO-TOOLCHAIN</div>
+        <h3>No LLVM, No C Runtime, No Codesign</h3>
+        <p>Pure <code>.tas</code> emits raw AArch64 ELF-64 and ad-hoc SHA-256 signed Mach-O directly under <code>PATH=/nonexistent</code>. Under <code>--glitchless</code>, TAS cleanly disables scalar FMA contraction, FP reassociation, and invariant loop hoisting for strict bit-exact scalar IEEE-754 execution.</p>
       </article>
     </div>
   </div>
@@ -1103,11 +1042,12 @@ code, pre { font-family: var(--mono); }
   <footer class="colophon">
     <span>TAS 0.114.514.3 · 100% Pure .tas Zero-LLVM Native AArch64 · Full IEEE-754 f64 &amp; NEON f64x2 · Linux ELF-64 &amp; Signed macOS Mach-O</span>
     <div class="colophon-links">
-      <a href="#benchmarks">Benchmarks</a>
-      <a href="#stdlib">Stdlib Arena</a>
+      <a href="#stdlib">17/17 Arena</a>
       <a href="#pipeline">Pipeline</a>
       <a href="#elf">Micro-ELF</a>
       <a href="#verify">Verification</a>
+      <a href="https://github.com/321sssrt-bit/tas/releases/latest">Releases</a>
+      <a href="https://github.com/321sssrt-bit/tas">GitHub</a>
     </div>
   </footer>
 </div>
@@ -2073,67 +2013,17 @@ const SUMMARY = (() => {
   return { ...s, avgCBytes };
 })();
 
-function hydrateHeroAndTable() {
-  const dyn0 = RESULTS_DATA.dynamic_pipeline[0];
-  document.getElementById('hero-badge').textContent =
-    `${fmtX(SUMMARY.total_speedup_elf)}× MICRO-ELF · ${fmtX(SUMMARY.total_speedup_nope_1c)}× 1C / ${fmtX(SUMMARY.total_speedup_nope)}× 10C --NO-PE · ${SUMMARY.avg_elf_bytes.toFixed(1)} B COMPACT / ${SUMMARY.avg_elf_golf_bytes.toFixed(1)} B GOLF`;
-
-  document.getElementById('split-platform').textContent = RESULTS_DATA.meta.platform.toUpperCase();
-  document.getElementById('split-c-total').textContent = `${SUMMARY.total_c_o3_ms.toFixed(4)} ms`;
-  document.getElementById('split-tas-total').textContent = `${SUMMARY.total_tas_elf_ms.toFixed(4)} ms (${fmtX(SUMMARY.total_speedup_elf)}×)`;
-  document.getElementById('split-nope-1c-total').textContent = `${SUMMARY.total_tas_nope_1c_ms.toFixed(4)} ms (${fmtX(SUMMARY.total_speedup_nope_1c)}×)`;
-  document.getElementById('split-nope-total').textContent = `${SUMMARY.total_tas_nope_ms.toFixed(4)} ms (${fmtX(SUMMARY.total_speedup_nope)}×)`;
-  document.getElementById('split-delta').textContent = `${dyn0.speedup_tas_10c_vs_naive_1c.toFixed(1)}× / ${Math.round(dyn0.ratio_tas_10c_vs_expert_10c * 100)}%`;
-
-  document.getElementById('kpi-suite').innerHTML = `${fmtX(SUMMARY.total_speedup_elf)}<span class="unit">×</span>`;
-  document.getElementById('kpi-suite-sub').textContent =
-    `heavy geomean: ${fmtX(SUMMARY.heavy_geomean_speedup_elf)}× · peak ${fmtX(SUMMARY.max_speedup_elf)}× · E2E ${SUMMARY.total_e2e_tas_elf_ms.toFixed(1)} ms vs ${SUMMARY.total_e2e_c_o3_ms.toFixed(1)} ms`;
-
-  document.getElementById('kpi-nope').innerHTML =
-    `${fmtX(SUMMARY.total_speedup_nope_1c)}<span class="unit">×</span> <span style="color:var(--ink-3);font-size:0.52em">/</span> ${fmtX(SUMMARY.total_speedup_nope)}<span class="unit-cyan">×</span>`;
-  document.getElementById('kpi-nope-sub').textContent =
-    `heavy geomean: ${fmtX(SUMMARY.heavy_geomean_speedup_nope_1c)}× (1c) / ${fmtX(SUMMARY.heavy_geomean_speedup_nope)}× (10c)`;
-
-  document.getElementById('kpi-peak').innerHTML = `${dyn0.speedup_tas_10c_vs_naive_1c.toFixed(1)}<span class="unit">×</span>`;
-  document.getElementById('kpi-peak-lbl').textContent =
-    `Unknown runtime argv(2M, 42): ${dyn0.tas_10c_ms.toFixed(2)} ms vs ${dyn0.naive_c_1c_ms.toFixed(1)} ms naive C`;
-  document.getElementById('kpi-peak-sub').textContent =
-    `1c: ${Math.round(dyn0.ratio_tas_1c_vs_expert_1c * 100)}% of Expert C (${dyn0.tas_1c_ms.toFixed(2)} vs ${dyn0.expert_c_1c_ms.toFixed(2)} ms) · 10c: ${Math.round(dyn0.ratio_tas_10c_vs_expert_10c * 100)}% of Expert C`;
-
-  document.getElementById('kpi-bytes').innerHTML = `${SUMMARY.avg_elf_bytes.toFixed(1)}<span class="unit-cyan">B</span>`;
-  document.getElementById('kpi-bytes-lbl').textContent =
-    `Default compact (140+N) avg · golf ${SUMMARY.avg_elf_golf_bytes.toFixed(1)} B (124+N) · clean ${SUMMARY.avg_elf_clean_bytes.toFixed(1)} B`;
-  document.getElementById('kpi-bytes-sub').textContent =
-    `${SUMMARY.elf_bytes_saved_vs_kampfer.toFixed(1)} B / ${SUMMARY.golf_bytes_saved_vs_kampfer.toFixed(1)} B smaller than Kampfer 167 B`;
-
-  document.getElementById('bench-headline').textContent =
-    `${SUMMARY.total_c_o3_ms.toFixed(2)} ms → ${SUMMARY.total_tas_elf_ms.toFixed(4)} ms (ELF) · ${SUMMARY.total_tas_nope_1c_ms.toFixed(2)} ms (1c --no-pe) · ${SUMMARY.total_tas_nope_ms.toFixed(2)} ms (10c --no-pe)`;
-
-  // Populate responsive table
-  const tbody = document.getElementById('results-tbody');
-  tbody.innerHTML = RESULTS_DATA.workloads.map(w => `<tr>
-      <th scope="row">${w.id}</th>
-      <td>${fmtMs(w.c_o3_ms)}</td>
-      <td class="td-gold">${fmtMs(w.tas_elf_ms)} (${fmtX(w.speedup_vs_c_elf)}×)</td>
-      <td class="td-ok">${fmtMs(w.tas_nope_1c_ms)} (${fmtX(w.speedup_vs_c_nope_1c)}×)</td>
-      <td class="td-cyan">${fmtMs(w.tas_nope_ms)} (${fmtX(w.speedup_vs_c_nope)}×)</td>
-      <td>${w.elf_modes_bytes.golf} / ${w.elf_modes_bytes.compact} / ${w.elf_modes_bytes.clean} B</td>
-      <td class="td-muted">${fmtMs(w.grace_ms)}</td>
-      <td class="td-muted">${w.checksum}</td>
-    </tr>`).join('');
-}
-
 // ============================================================================
-// 7. COMMAND BAR
+// 7. COMMAND BAR (ver0.114.514.3 Zero-Toolchain Pure .tas Native)
 // ============================================================================
 const CLI_CMDS = {
-  build: 'make && ./build/tas build --elf-mode compact bench/tas/vec_churn.tas -o /tmp/vec_churn && /tmp/vec_churn',
-  bench: 'make bench        # 4 tracks (1c fair, 10c, dynamic vs expert C, 3-mode ELF)',
-  stdlib: 'make bench-stdlib # 8 Glitchless stdlib workloads on --pin 15 (0 PE, 0 deforest)',
-  inspect: './build/tas inspect bench/tas/dynamic_pipeline.tas',
-  test: 'make test         # 60/60 tests (core + perturbed + adversarial + stdlib + ASan)'
+  selfhost: 'make && make test-native   # Stage-2 == Stage-3 fixpoint + 47/47 native tests (PATH=/nonexistent)',
+  build: 'PATH=/nonexistent ./build/tas-stage2 build bench/tas_codegen/spectral_norm.tas -o /tmp/sn && /tmp/sn',
+  glitchless: 'PATH=/nonexistent ./build/tas-stage2 build --glitchless bench/tas_stdlib/crc32c.tas -o /tmp/crc && /tmp/crc',
+  macos: 'PATH=/nonexistent ./build/tas-stage2 build compiler/main.tas --target macos-arm64 -o /tmp/tas-macos',
+  release: 'curl -LO https://github.com/321sssrt-bit/tas/releases/latest/download/tas-0.114.514.3-macos-arm64.tar.gz'
 };
-let activeCmd = CLI_CMDS.build;
+let activeCmd = CLI_CMDS.selfhost;
 wireTablist(document.querySelector('[aria-label="CLI commands"]'), tab => {
   activeCmd = CLI_CMDS[tab.dataset.cmd];
   document.getElementById('cmd-out').textContent = activeCmd;
@@ -2146,249 +2036,7 @@ document.getElementById('cmd-btn').addEventListener('click', () => {
   setTimeout(() => { el.textContent = 'copy'; el.classList.remove('done'); }, 1200);
 });
 
-// ============================================================================
-// 8. INTERACTIVE BENCHMARK CANVAS CHART (5 Transparent Views)
-// ============================================================================
-let activeBenchTab = 'elf';
-let showPubRef = true;
-
-function drawDynamicChart(ctx, cssW, padL, padR, padT, padB) {
-  const cases = RESULTS_DATA.dynamic_pipeline;
-  const rowH = 148;
-  const cssH = padT + cases.length * rowH + padB;
-  return { cssH, render: () => {
-    const plotW = Math.max(180, cssW - padL - padR);
-    ctx.fillStyle = '#0d1015';
-    ctx.fillRect(0, 0, cssW, cssH);
-
-    // Legend
-    ctx.font = '700 11.5px "JetBrains Mono", monospace';
-    let lx = padL;
-    const drawLeg = (color, text) => {
-      ctx.fillStyle = color; ctx.fillRect(lx, 18, 11, 11);
-      ctx.fillStyle = '#c9d0dc'; ctx.fillText(text, lx + 16, 28);
-      lx += ctx.measureText(text).width + 30;
-    };
-    drawLeg('#d4ff00', 'TAS 0.114.514.3 (10c)');
-    drawLeg('#00e5ff', 'TAS 0.114.514.3 (1c)');
-    drawLeg('#b98cff', 'Expert C (10c / 1c)');
-    if (lx < cssW - 140) drawLeg('#424e63', 'Naive C -O3 (1c)');
-
-    const maxVal = 130;
-    const norm = v => Math.max(0.02, Math.min(1, v / maxVal));
-
-    [10, 25, 50, 75, 100].forEach(t => {
-      const x = padL + norm(t) * plotW;
-      ctx.strokeStyle = '#18202c'; ctx.beginPath(); ctx.moveTo(x, padT - 10); ctx.lineTo(x, cssH - padB); ctx.stroke();
-      ctx.fillStyle = '#5c677b'; ctx.font = '500 10.5px "JetBrains Mono", monospace';
-      ctx.fillText(`${t} ms`, x + 4, padT - 14);
-    });
-
-    cases.forEach((c, idx) => {
-      const y = padT + idx * rowH;
-      if (idx > 0) {
-        ctx.strokeStyle = '#19202b'; ctx.beginPath(); ctx.moveTo(18, y - 6); ctx.lineTo(cssW - 18, y - 6); ctx.stroke();
-      }
-      ctx.fillStyle = '#f4f5f7'; ctx.font = '700 13px "JetBrains Mono", monospace';
-      ctx.fillText(c.label, 20, y + 26);
-      ctx.fillStyle = '#7f8a9c'; ctx.font = '500 11px "JetBrains Mono", monospace';
-      ctx.fillText(`hash: ${c.checksum}`, 20, y + 46);
-      ctx.fillText('ZERO compile-time PE', 20, y + 64);
-
-      const bars = [
-        { val: c.tas_10c_ms, col: '#d4ff00', txt: `${fmtMs(c.tas_10c_ms)}  TAS 10c (${c.speedup_tas_10c_vs_naive_1c.toFixed(1)}× naive · ${Math.round(c.ratio_tas_10c_vs_expert_10c * 100)}% of Expert C)` },
-        { val: c.expert_c_10c_ms, col: '#b98cff', txt: `${fmtMs(c.expert_c_10c_ms)}  Expert Hand-Written C (10c, pthread_barrier)` },
-        { val: c.tas_1c_ms, col: '#00e5ff', txt: `${fmtMs(c.tas_1c_ms)}  TAS 1c (${c.speedup_tas_1c_vs_naive_1c.toFixed(2)}× naive · ${Math.round(c.ratio_tas_1c_vs_expert_1c * 100)}% of Expert C)` },
-        { val: c.expert_c_1c_ms, col: '#7c5cbf', txt: `${fmtMs(c.expert_c_1c_ms)}  Expert Hand-Written C (1c)` },
-        { val: c.naive_c_1c_ms, col: '#424e63', txt: `${fmtMs(c.naive_c_1c_ms)}  Naive C11 -O3 -march=native (1c)` }
-      ];
-      bars.forEach((b, bi) => {
-        const by = y + 10 + bi * 24;
-        const bw = norm(b.val) * plotW;
-        ctx.fillStyle = b.col;
-        ctx.fillRect(padL, by, bw, 15);
-        const isTas = bi === 0 || bi === 2;
-        ctx.fillStyle = isTas ? b.col : '#c9d0dc';
-        ctx.font = (isTas ? '700' : '500') + ' 11.5px "JetBrains Mono", monospace';
-        ctx.fillText(b.txt, padL + bw + 8, by + 12);
-      });
-    });
-  }};
-}
-
-function drawBenchChart() {
-  const cv = document.getElementById('bench-canvas');
-  const refWrap = document.getElementById('ref-toggle-wrap');
-  refWrap.style.visibility = activeBenchTab === 'dynamic' ? 'hidden' : 'visible';
-
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const cssW = Math.max(620, cv.parentElement.clientWidth || 1200);
-  const padL = cssW < 760 ? 150 : 206;
-  const padR = cssW < 760 ? 96 : 132;
-  const padT = 56, padB = 20;
-
-  if (activeBenchTab === 'dynamic') {
-    const dyn = drawDynamicChart(cv.getContext('2d'), cssW, padL, padR, padT, padB);
-    cv.width = Math.round(cssW * dpr);
-    cv.height = Math.round(dyn.cssH * dpr);
-    cv.style.height = dyn.cssH + 'px';
-    const ctx = cv.getContext('2d');
-    ctx.scale(dpr, dpr);
-    drawDynamicChart(ctx, cssW, padL, padR, padT, padB).render();
-    return;
-  }
-
-  const rowH = showPubRef ? 60 : 52;
-  const cssH = padT + RESULTS_DATA.workloads.length * rowH + padB;
-  cv.width = Math.round(cssW * dpr);
-  cv.height = Math.round(cssH * dpr);
-  cv.style.height = cssH + 'px';
-
-  const ctx = cv.getContext('2d');
-  ctx.scale(dpr, dpr);
-
-  ctx.fillStyle = '#0d1015';
-  ctx.fillRect(0, 0, cssW, cssH);
-
-  const plotW = Math.max(180, cssW - padL - padR);
-  const isSize = activeBenchTab === 'size';
-
-  // Legend
-  ctx.font = '700 12px "JetBrains Mono", monospace';
-  const primaryLabel = activeBenchTab === 'elf'
-    ? 'TAS 0.114.514.3 Micro-ELF 1c (compact 140+N)'
-    : activeBenchTab === 'nope_1c'
-      ? 'TAS 0.114.514.3 --no-pe 1c fair (Stage 1+2, zero PE)'
-      : activeBenchTab === 'nope'
-        ? 'TAS 0.114.514.3 --no-pe 10c big cores (zero PE)'
-        : 'TAS compact (140+N) / golf (124+N) B';
-  const baseLabel = isSize
-    ? 'C11 -O3 ELF (aarch64)'
-    : 'Fair C11 -O3 -march=native 1c';
-  const refLabel = isSize
-    ? 'Kampfer 0.2.0 (x86-64 pub)'
-    : 'Grace 0.1.0 (x86-64 pub)';
-
-  let lx = padL;
-  const drawLeg = (color, text) => {
-    ctx.fillStyle = color;
-    ctx.fillRect(lx, 18, 11, 11);
-    ctx.fillStyle = '#c9d0dc';
-    ctx.fillText(text, lx + 17, 28);
-    lx += ctx.measureText(text).width + 32;
-  };
-  const primaryCol = activeBenchTab === 'nope' ? '#00e5ff' : activeBenchTab === 'nope_1c' ? '#00e699' : '#d4ff00';
-  drawLeg(primaryCol, primaryLabel);
-  drawLeg('#424e63', baseLabel);
-  if (showPubRef && lx < cssW - 180) drawLeg('#ff3b6b', refLabel);
-
-  // Grid ticks
-  const maxVal = isSize
-    ? Math.max(...RESULTS_DATA.workloads.map(w => w.c_bytes), 80000) * 1.4
-    : Math.max(...RESULTS_DATA.workloads.map(w => Math.max(w.c_o3_ms, w.grace_ms)), 500) * 1.3;
-  const minVal = isSize ? 80 : 0.05;
-  const logMin = Math.log10(minVal);
-  const logMax = Math.log10(maxVal);
-  const norm = v => Math.max(0.015, Math.min(1, (Math.log10(Math.max(v, minVal)) - logMin) / (logMax - logMin)));
-
-  const ticks = isSize ? [100, 1000, 10000, 100000] : [0.05, 0.1, 1, 10, 100, 500];
-  ctx.strokeStyle = '#18202c';
-  ctx.lineWidth = 1;
-  ctx.font = '500 10.5px "JetBrains Mono", monospace';
-  ticks.forEach(t => {
-    if (t < minVal || t > maxVal) return;
-    const x = padL + norm(t) * plotW;
-    ctx.beginPath(); ctx.moveTo(x, padT - 12); ctx.lineTo(x, cssH - padB); ctx.stroke();
-    ctx.fillStyle = '#5c677b';
-    const lbl = isSize ? (t >= 1000 ? `${t / 1000}K B` : `${t} B`) : `${t} ms`;
-    ctx.fillText(lbl, x + 4, padT - 15);
-  });
-
-  RESULTS_DATA.workloads.forEach((w, i) => {
-    const y = padT + i * rowH;
-    if (i > 0) {
-      ctx.strokeStyle = '#19202b'; ctx.beginPath(); ctx.moveTo(18, y - 4); ctx.lineTo(cssW - 18, y - 4); ctx.stroke();
-    }
-
-    ctx.fillStyle = '#f4f5f7';
-    ctx.font = '700 13px "JetBrains Mono", monospace';
-    ctx.fillText(w.id, 20, y + (showPubRef ? 26 : 22));
-
-    let tv, bv, rv, badge, tLabel;
-    if (activeBenchTab === 'elf') {
-      tv = w.tas_elf_ms; bv = w.c_o3_ms; rv = w.grace_ms;
-      badge = fmtX(w.speedup_vs_c_elf) + '×';
-      tLabel = fmtMs(tv);
-    } else if (activeBenchTab === 'nope_1c') {
-      tv = w.tas_nope_1c_ms; bv = w.c_o3_ms; rv = w.grace_ms;
-      badge = fmtX(w.speedup_vs_c_nope_1c) + '×';
-      tLabel = fmtMs(tv);
-    } else if (activeBenchTab === 'nope') {
-      tv = w.tas_nope_ms; bv = w.c_o3_ms; rv = w.grace_ms;
-      badge = fmtX(w.speedup_vs_c_nope) + '×';
-      tLabel = fmtMs(tv);
-    } else {
-      tv = w.tas_elf_bytes; bv = w.c_bytes; rv = w.kampfer_bytes;
-      badge = Math.round(bv / tv) + '×';
-      tLabel = `${w.elf_modes_bytes.compact} B (golf ${w.elf_modes_bytes.golf} B · clean ${w.elf_modes_bytes.clean} B)`;
-    }
-
-    const barH = showPubRef ? 11 : 13;
-    const gap = 4;
-
-    // 1. TAS bar
-    const tw = norm(tv) * plotW;
-    const grad = ctx.createLinearGradient(padL, 0, padL + Math.max(tw, 40), 0);
-    if (activeBenchTab === 'nope') {
-      grad.addColorStop(0, '#0099ff'); grad.addColorStop(1, '#00e5ff');
-    } else if (activeBenchTab === 'nope_1c') {
-      grad.addColorStop(0, '#00b377'); grad.addColorStop(1, '#00e699');
-    } else {
-      grad.addColorStop(0, '#99cc00'); grad.addColorStop(1, '#d4ff00');
-    }
-    ctx.fillStyle = grad;
-    ctx.fillRect(padL, y + 6, tw, barH);
-    ctx.fillStyle = primaryCol;
-    ctx.font = '700 11.5px "JetBrains Mono", monospace';
-    ctx.fillText(tLabel, padL + tw + 8, y + 6 + barH - 1);
-
-    // 2. Local C -O3 bar
-    const bw = norm(bv) * plotW;
-    ctx.fillStyle = '#384356';
-    ctx.fillRect(padL, y + 6 + barH + gap, bw, barH);
-    ctx.fillStyle = '#9aa5b8';
-    ctx.font = '500 11px "JetBrains Mono", monospace';
-    ctx.fillText(isSize ? `${bv.toLocaleString()} B` : fmtMs(bv), padL + bw + 8, y + 6 + barH * 2 + gap - 1);
-
-    // 3. Optional published x86-64 reference bar
-    if (showPubRef) {
-      const rw = norm(rv) * plotW;
-      ctx.fillStyle = 'rgba(255, 59, 107, 0.55)';
-      ctx.fillRect(padL, y + 6 + (barH + gap) * 2, rw, barH - 2);
-      ctx.fillStyle = '#ff7b9c';
-      ctx.font = '500 10.5px "JetBrains Mono", monospace';
-      const refTag = isSize ? `${rv} B (Kampfer x86)` : `${fmtMs(rv)} (Grace x86)`;
-      ctx.fillText(refTag, padL + rw + 8, y + 6 + (barH + gap) * 2 + barH - 3);
-    }
-
-    // Speedup badge on right
-    ctx.fillStyle = '#00e699';
-    ctx.font = '800 15px "JetBrains Mono", monospace';
-    ctx.textAlign = 'right';
-    ctx.fillText(badge, cssW - 20, y + (showPubRef ? 28 : 24));
-    ctx.textAlign = 'left';
-  });
-}
-
-wireTablist(document.querySelector('[aria-label="Benchmark chart view"]'), tab => {
-  activeBenchTab = tab.dataset.btab;
-  drawBenchChart();
-});
-document.getElementById('toggle-pub-ref').addEventListener('change', e => {
-  showPubRef = e.target.checked;
-  drawBenchChart();
-});
-window.addEventListener('resize', () => drawBenchChart());
+// Section 01 chart is rendered by drawStdlibChart() below.
 
 // ============================================================================
 // 9. 4-STAGE PIPELINE INSPECTOR (hidden="until-found" + beforematch)
@@ -2819,8 +2467,6 @@ wireTablist(document.querySelector('[aria-label="Stdlib Arena chart view"]'), ta
 window.addEventListener('resize', () => drawStdlibChart());
 
 // Boot
-hydrateHeroAndTable();
-drawBenchChart();
 hydrateStdlib();
 drawStdlibChart();
 initPipelineInspector();
