@@ -359,7 +359,7 @@ fn rt_strmap_hash(ptr: i64, len: i64) -> i64 {
 }
 
 fn rt_strmap_group_idx(h: i64, ng: i64) -> i64 {
-    ushr((ushr(h, 32) & 0xFFFFFFFF) * ng, 32)
+    umulh(h, ng)
 }
 
 fn rt_strmap_match_byte(grp: i64, tag: i64) -> i64 {
