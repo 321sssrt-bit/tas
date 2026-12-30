@@ -160,15 +160,30 @@ pub fn __tas_args_i64(idx: i64) -> i64 {
     if i >= n {
         __tas_trap_msg("args.i64 invalid integer")
     }
+    let imax: i64 = 9223372036854775807
+    let imin: i64 = -9223372036854775807 - 1
+    var lim: i64 = imax
+    if neg { lim = imin }
     var acc: i64 = 0
+    var overflow = false
     while i < n {
         let ch = __tas_load_u8(p + i)
         if ch < 48 || ch > 57 {
             __tas_trap_msg("args.i64 invalid integer")
         }
-        let d = ch - 48
-        acc = acc * 10 + d
+        if !overflow {
+            let d = ch - 48
+            if ugt(acc, udiv(lim - d, 10)) {
+                overflow = true
+            } else {
+                acc = acc * 10 + d
+            }
+        }
         i += 1
+    }
+    if overflow {
+        if neg { return imin }
+        return imax
     }
     if neg { return 0 - acc }
     acc

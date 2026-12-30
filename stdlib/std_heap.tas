@@ -15,6 +15,7 @@ pub struct RtBinaryHeap {
 }
 
 fn heap_alloc_buf(cap: i64) -> i64 {
+    if cap < 0 || cap > (1 << 57) { __tas_trap_oom() }
     let bytes = (cap + 16) << 3
     var align: i64 = 64
     let two_mb: i64 = 2097152
@@ -35,7 +36,8 @@ pub fn __tas_heap_new() -> RtBinaryHeap {
 }
 
 pub fn __tas_heap_with_capacity(cap: i64) -> RtBinaryHeap {
-    if cap <= 0 {
+    if cap < 0 || cap > (1 << 57) { __tas_trap_oom() }
+    if cap == 0 {
         return RtBinaryHeap { data: 0, len: 0, cap: 0 }
     }
     let d = heap_alloc_buf(cap)
@@ -59,7 +61,10 @@ pub fn __tas_heap_clone(src: RtBinaryHeap) -> RtBinaryHeap {
 
 fn heap_grow(mut h: RtBinaryHeap) {
     var nc: i64 = 64
-    if h.cap > 0 { nc = h.cap << 1 }
+    if h.cap > 0 {
+        if h.cap > (1 << 56) { __tas_trap_oom() }
+        nc = h.cap << 1
+    }
     let nd = heap_alloc_buf(nc)
     if h.len > 0 {
         __tas_memcpy(nd, h.data, h.len << 3)

@@ -84,6 +84,7 @@ pub fn __tas_base64_encode(b: RtBytes) -> RtBytes {
     if b.data == 0 || len <= 0 {
         return RtBytes { data: 0, len: 0, cap: 0 }
     }
+    if len > (1 << 57) { __tas_trap_oom() }
     b64_init_tables()
     let bss = __tas_rt_bss()
     let enc_tbl = bss + 5696

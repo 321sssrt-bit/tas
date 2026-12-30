@@ -22,6 +22,7 @@ pub struct RtHashMap {
 fn map_alloc(mut m: RtHashMap, ng0: i64) {
     var ng = ng0
     if ng < 1 { ng = 1 }
+    if ng > (1 << 52) { __tas_trap_oom() }
     let cap = ng << 4
     let ctrl_bytes = (cap + 63) & (63 ^ -1)
     let total_bytes = ctrl_bytes + (cap << 4)
@@ -41,8 +42,9 @@ pub fn __tas_map_new() -> RtHashMap {
 }
 
 pub fn __tas_map_with_capacity(n: i64) -> RtHashMap {
+    if n < 0 || n > (1 << 56) { __tas_trap_oom() }
     var m = RtHashMap { ctrl: 0, slots: 0, num_groups: 0, len: 0, growth_left: 0 }
-    if n <= 0 { return m }
+    if n == 0 { return m }
     let need = ((n << 3) + 6) / 7
     let ng = ushr(need + 15, 4)
     map_alloc(mut m, ng)

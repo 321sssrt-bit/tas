@@ -40,7 +40,8 @@ pub fn __tas_vec_new() -> RtVec {
 }
 
 pub fn __tas_vec_with_capacity(cap: i64) -> RtVec {
-    if cap <= 0 {
+    if cap < 0 || cap > (1 << 58) { __tas_trap_oom() }
+    if cap == 0 {
         return RtVec { data: 0, len: 0, cap: 0 }
     }
     let d = __tas_alloc(cap << 3)
@@ -48,7 +49,8 @@ pub fn __tas_vec_with_capacity(cap: i64) -> RtVec {
 }
 
 pub fn __tas_vec_zeroed(n: i64) -> RtVec {
-    if n <= 0 {
+    if n < 0 || n > (1 << 58) { __tas_trap_oom() }
+    if n == 0 {
         return RtVec { data: 0, len: 0, cap: 0 }
     }
     let d = __tas_alloc_zeroed(n << 3)
@@ -59,6 +61,7 @@ pub fn __tas_vec_clone(src: RtVec) -> RtVec {
     if src.len <= 0 {
         return RtVec { data: 0, len: 0, cap: 0 }
     }
+    if src.len > (1 << 58) { __tas_trap_oom() }
     let bytes = src.len << 3
     let d = __tas_alloc(bytes)
     __tas_memcpy(d, src.data, bytes)
@@ -66,9 +69,14 @@ pub fn __tas_vec_clone(src: RtVec) -> RtVec {
 }
 
 pub fn __tas_vec_grow(mut v: RtVec, need: i64) {
+    if need < 0 || need > (1 << 58) { __tas_trap_oom() }
     var nc = v.cap
     if nc <= 0 { nc = 16 }
     while nc < need {
+        if nc > (1 << 57) {
+            nc = need
+            break
+        }
         nc = nc << 1
     }
     let nd = __tas_realloc(v.data, nc << 3)
@@ -132,7 +140,8 @@ pub fn __tas_bytes_new() -> RtBytes {
 }
 
 pub fn __tas_bytes_with_capacity(cap: i64) -> RtBytes {
-    if cap <= 0 {
+    if cap < 0 || cap > (1 << 58) { __tas_trap_oom() }
+    if cap == 0 {
         return RtBytes { data: 0, len: 0, cap: 0 }
     }
     let d = __tas_alloc(cap)
@@ -140,7 +149,8 @@ pub fn __tas_bytes_with_capacity(cap: i64) -> RtBytes {
 }
 
 pub fn __tas_bytes_zeroed(n: i64) -> RtBytes {
-    if n <= 0 {
+    if n < 0 || n > (1 << 58) { __tas_trap_oom() }
+    if n == 0 {
         return RtBytes { data: 0, len: 0, cap: 0 }
     }
     // Uses kernel demand-zero mmap for >= 2 MiB: zero memset cost!
@@ -152,16 +162,22 @@ pub fn __tas_bytes_clone(src: RtBytes) -> RtBytes {
     if src.len <= 0 {
         return RtBytes { data: 0, len: 0, cap: 0 }
     }
+    if src.len > (1 << 58) { __tas_trap_oom() }
     let d = __tas_alloc(src.len)
     __tas_memcpy(d, src.data, src.len)
     RtBytes { data: d, len: src.len, cap: src.len }
 }
 
 pub fn __tas_bytes_grow(mut b: RtBytes, need: i64) {
+    if need < 0 || need > (1 << 58) { __tas_trap_oom() }
     var nc = b.cap
     if nc <= 0 { nc = 16 }
     while nc < need {
-        nc *= 2
+        if nc > (1 << 57) {
+            nc = need
+            break
+        }
+        nc = nc << 1
     }
     let nd = __tas_realloc(b.data, nc)
     b.data = nd
@@ -263,10 +279,11 @@ pub fn __tas_strvec_new() -> RtStrVec {
 }
 
 pub fn __tas_strvec_with_capacity(cap: i64) -> RtStrVec {
-    if cap <= 0 {
+    if cap < 0 || cap > (1 << 57) { __tas_trap_oom() }
+    if cap == 0 {
         return RtStrVec { data: 0, len: 0, cap: 0 }
     }
-    let d = __tas_alloc(cap * 16)
+    let d = __tas_alloc(cap << 4)
     RtStrVec { data: d, len: 0, cap: cap }
 }
 
@@ -274,19 +291,25 @@ pub fn __tas_strvec_clone(src: RtStrVec) -> RtStrVec {
     if src.len <= 0 {
         return RtStrVec { data: 0, len: 0, cap: 0 }
     }
-    let bytes = src.len * 16
+    if src.len > (1 << 57) { __tas_trap_oom() }
+    let bytes = src.len << 4
     let d = __tas_alloc(bytes)
     __tas_memcpy(d, src.data, bytes)
     RtStrVec { data: d, len: src.len, cap: src.len }
 }
 
 pub fn __tas_strvec_grow(mut sv: RtStrVec, need: i64) {
+    if need < 0 || need > (1 << 57) { __tas_trap_oom() }
     var nc = sv.cap
     if nc <= 0 { nc = 16 }
     while nc < need {
-        nc *= 2
+        if nc > (1 << 56) {
+            nc = need
+            break
+        }
+        nc = nc << 1
     }
-    let nd = __tas_realloc(sv.data, nc * 16)
+    let nd = __tas_realloc(sv.data, nc << 4)
     sv.data = nd
     sv.cap = nc
 }
@@ -387,6 +410,7 @@ fn rt_strmap_bytes_eq(p1: i64, p2: i64, len: i64) -> bool {
 fn rt_strmap_alloc(mut m: RtStrMap, ng0: i64) {
     var ng = ng0
     if ng < 1 { ng = 1 }
+    if ng > (1 << 52) { __tas_trap_oom() }
     let cap = ng * 16
     let ctrl_bytes = (cap + 63) & (63 ^ -1)
     let total_bytes = ctrl_bytes + cap * 24
@@ -406,10 +430,11 @@ pub fn __tas_strmap_new() -> RtStrMap {
 }
 
 pub fn __tas_strmap_with_capacity(n: i64) -> RtStrMap {
+    if n < 0 || n > (1 << 56) { __tas_trap_oom() }
     var m = RtStrMap { ctrl: 0, slots: 0, num_groups: 0, len: 0, growth_left: 0 }
-    if n <= 0 { return m }
-    let need = (n * 8 + 6) / 7
-    let ng = (need + 15) / 16
+    if n == 0 { return m }
+    let need = ((n << 3) + 6) / 7
+    let ng = ushr(need + 15, 4)
     rt_strmap_alloc(mut m, ng)
     m
 }
