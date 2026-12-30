@@ -293,6 +293,11 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
             if op == MIR_OP_CALL() {
                 has_calls = 1
                 call_positions.push(pos)
+            } else if op == MIR_OP_TAILCALL() {
+                // If tailcall exceeds 8 register args, isel falls back to BL + epilogue -> must save x30!
+                if m.extra[m.inst_b[id]] > 8 {
+                    has_calls = 1
+                }
             } else if op == MIR_OP_SYSCALL() {
                 // Syscall argument marshaling + svc #0 clobbers x0..x5/x8; keep live values in callee-saved regs!
                 call_positions.push(pos)

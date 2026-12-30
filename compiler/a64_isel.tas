@@ -209,9 +209,10 @@ pub fn isel_emit_prologue(mut code: Bytes, ra: RegAllocResult, fl: FrameLayout) 
     }
 }
 
-pub fn isel_emit_epilogue(mut code: Bytes, ra: RegAllocResult, fl: FrameLayout) {
+// Restore callee-saved regs + pop stack frame WITHOUT emitting `ret`
+// (shared by `isel_emit_epilogue` and O(1)-stack `MIR_OP_TAILCALL`).
+pub fn isel_emit_epilogue_body(mut code: Bytes, ra: RegAllocResult, fl: FrameLayout) {
     if fl.frame_size == 0 {
-        a64_emit(mut code, a64_ret())
         return
     }
 
@@ -241,6 +242,10 @@ pub fn isel_emit_epilogue(mut code: Bytes, ra: RegAllocResult, fl: FrameLayout) 
         a64_emit(mut code, a64_ldp_x_off(29, 30, 31, 0))
         isel_emit_add_sp(mut code, fl.frame_size)
     }
+}
+
+pub fn isel_emit_epilogue(mut code: Bytes, ra: RegAllocResult, fl: FrameLayout) {
+    isel_emit_epilogue_body(mut code, ra, fl)
     a64_emit(mut code, a64_ret())
 }
 
@@ -599,7 +604,7 @@ pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
             if op == MIR_OP_NOP() || op == MIR_OP_PHI() {
                 // PHI resolved on incoming edges
             } else if op == MIR_OP_PARAM() {
-                // Move incoming ABI arg register into allocated home if different
+                // Move incoming ABI arg register (or stack arg >= 8) into allocated home
                 if m.inst_ty[id] == MIR_TY_V128() {
                     let dr = isel_write_vec_reg(ra, id, 30)
                     if a < 8 && dr != a {
@@ -608,8 +613,27 @@ pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
                     isel_commit_vec(mut img.text, ra, fl, id, dr)
                 } else {
                     let dr = isel_write_gpr_reg(ra, id, A64_REG_IP0())
-                    if a < 8 && dr != a {
-                        a64_emit(mut img.text, a64_mov_reg(dr, a))
+                    if a < 8 {
+                        if dr != a {
+                            a64_emit(mut img.text, a64_mov_reg(dr, a))
+                        }
+                    } else {
+                        // Incoming stack argument #a sits at [old_sp + (a - 8) * 8]:
+                        // - leaf (frame_size == 0): SP == old_sp
+                        // - framed (frame_size > 0): x29 == old_sp - frame_size -> [x29 + frame_size + (a-8)*8]
+                        let soff = (a - 8) * 8
+                        if fl.frame_size == 0 {
+                            if soff <= 32760 {
+                                a64_emit(mut img.text, a64_ldr_x_uoff(dr, 31, soff))
+                            } else {
+                                a64_emit(mut img.text, a64_mov_from_sp(A64_REG_IP1()))
+                                a64_emit_mov_imm64(mut img.text, A64_REG_IP2(), soff)
+                                a64_emit(mut img.text, a64_add_reg(A64_REG_IP1(), A64_REG_IP1(), A64_REG_IP2(), 0, 0))
+                                a64_emit(mut img.text, a64_ldr_x_uoff(dr, A64_REG_IP1(), 0))
+                            }
+                        } else {
+                            isel_emit_load_fp_gpr(mut img.text, dr, fl.frame_size + soff)
+                        }
                     }
                     isel_commit_gpr(mut img.text, ra, fl, id, dr)
                 }
@@ -1336,31 +1360,63 @@ pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
                 isel_commit_gpr(mut img.text, ra, fl, id, rd)
             } else if op == MIR_OP_CALL() || op == MIR_OP_TAILCALL() {
                 let cnt = m.extra[bb]
-                var gpr_args = Vec.new()
+                var reg_gpr_args = Vec.new()
+                var stk_gpr_args = Vec.new()
                 var vec_args = Vec.new()
+                var has_ptr_arg = false
                 var k: i64 = 0
                 while k < cnt {
                     let av = m.extra[bb + 1 + k]
                     if m.inst_ty[av] == MIR_TY_V128() {
                         if vec_args.len() < 8 { vec_args.push(av) }
-                    } else if gpr_args.len() < 8 {
-                        gpr_args.push(av)
+                    } else {
+                        if m.inst_ty[av] == MIR_TY_PTR() { has_ptr_arg = true }
+                        if reg_gpr_args.len() < 8 { reg_gpr_args.push(av) }
+                        else { stk_gpr_args.push(av) }
                     }
                     k += 1
                 }
-                isel_move_args_gpr(mut img.text, ra, fl, gpr_args)
-                isel_move_args_vec(mut img.text, ra, fl, vec_args)
                 let cname = m.fn_names[a]
                 let csym = elf_sym_intern(mut img, cname)
-                if op == MIR_OP_TAILCALL() && fl.frame_size == 0 {
-                    // Pure sibling tail-call -> direct B!
+                // True O(1)-stack tailcall (works for frame_size == 0 AND frame_size > 0!)
+                // whenever all args fit in regs and no local OP_ALLOCA address can escape.
+                let can_direct_tail = (op == MIR_OP_TAILCALL()) && (stk_gpr_args.len() == 0) &&
+                                      (ra.alloca_bytes == 0 || !has_ptr_arg)
+                if can_direct_tail {
+                    isel_move_args_gpr(mut img.text, ra, fl, reg_gpr_args)
+                    isel_move_args_vec(mut img.text, ra, fl, vec_args)
+                    isel_emit_epilogue_body(mut img.text, ra, fl)
                     let call_off = img.text.len()
                     a64_emit(mut img.text, a64_b(0))
                     elf_add_reloc(mut img, call_off, ELF_REL_CALL26(), csym, 0)
                 } else {
+                    var out_bytes: i64 = 0
+                    if stk_gpr_args.len() > 0 {
+                        out_bytes = ra_align16(stk_gpr_args.len() * 8)
+                        isel_emit_sub_sp(mut img.text, out_bytes)
+                        var si: i64 = 0
+                        while si < stk_gpr_args.len() {
+                            let sr = isel_read_gpr(mut img.text, ra, fl, stk_gpr_args[si], A64_REG_IP0())
+                            let soff = si * 8
+                            if soff <= 32760 {
+                                a64_emit(mut img.text, a64_str_x_uoff(sr, 31, soff))
+                            } else {
+                                a64_emit(mut img.text, a64_mov_from_sp(A64_REG_IP1()))
+                                a64_emit_mov_imm64(mut img.text, A64_REG_IP2(), soff)
+                                a64_emit(mut img.text, a64_add_reg(A64_REG_IP1(), A64_REG_IP1(), A64_REG_IP2(), 0, 0))
+                                a64_emit(mut img.text, a64_str_x_uoff(sr, A64_REG_IP1(), 0))
+                            }
+                            si += 1
+                        }
+                    }
+                    isel_move_args_gpr(mut img.text, ra, fl, reg_gpr_args)
+                    isel_move_args_vec(mut img.text, ra, fl, vec_args)
                     let call_off = img.text.len()
                     a64_emit(mut img.text, a64_bl(0))
                     elf_add_reloc(mut img, call_off, ELF_REL_CALL26(), csym, 0)
+                    if out_bytes > 0 {
+                        isel_emit_add_sp(mut img.text, out_bytes)
+                    }
                     if op == MIR_OP_TAILCALL() {
                         isel_emit_epilogue(mut img.text, ra, fl)
                     } else if m.inst_ty[id] == MIR_TY_V128() {

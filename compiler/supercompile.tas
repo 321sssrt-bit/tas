@@ -211,6 +211,7 @@ pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
     if prog.pool[poff + 3] != 0 || prog.pool[poff + 7] != 0 { return 0 }
     let p0_name = prog.str_pool[prog.pool[poff]]
     let p1_name = prog.str_pool[prog.pool[poff + 4]]
+    if str.eq(p0_name, p1_name) { return 0 }
     let fname = prog.fn_names[fid]
 
     let bid = prog.fn_body_blk[fid]
@@ -268,6 +269,7 @@ pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
         if prog.stmt_kind[s1] != AST_STMT_LET() || prog.stmt_kind[s2] != AST_STMT_BECOME() { return 0 }
         if !str.eq(prog.str_pool[prog.stmt_a[s2]], fname) { return 0 }
         let nx_name = prog.str_pool[prog.stmt_a[s1]]
+        if str.eq(nx_name, p0_name) { return 0 }
         let aoff = prog.stmt_b[s2]
         if prog.pool[aoff] != 2 { return 0 }
         let a0 = prog.pool[aoff + 1]
@@ -334,6 +336,7 @@ pub struct PeResult {
 pub struct PeEnv {
     var_names: StrVec,
     var_vals: Vec[i64],
+    var_is_bool: Vec[i64],
     stdout_bytes: Bytes,
     steps: i64,
     max_steps: i64,
@@ -354,6 +357,41 @@ pub fn pe_lookup(env: PeEnv, name: str) -> i64 {
     0
 }
 
+pub fn pe_lookup_is_bool(env: PeEnv, name: str) -> bool {
+    var i = env.var_names.len() - 1
+    while i >= 0 {
+        if str.eq(env.var_names[i], name) { return env.var_is_bool[i] != 0 }
+        i -= 1
+    }
+    false
+}
+
+pub fn pe_expr_is_bool(prog: AstProgram, env: PeEnv, eid: i64) -> bool {
+    if eid < 0 { return false }
+    let k = prog.expr_kind[eid]
+    let a = prog.expr_a[eid]
+    if k == AST_EXPR_BOOL() { return true }
+    if k == AST_EXPR_UNOP() && a == AST_UNOP_NOT() { return true }
+    if k == AST_EXPR_BINOP() {
+        return a == AST_OP_AND() || a == AST_OP_OR() ||
+               a == AST_OP_EQ() || a == AST_OP_NE() ||
+               a == AST_OP_LT() || a == AST_OP_LE() ||
+               a == AST_OP_GT() || a == AST_OP_GE()
+    }
+    if k == AST_EXPR_VAR() {
+        return pe_lookup_is_bool(env, prog.str_pool[a])
+    }
+    if k == AST_EXPR_CALL() {
+        let fid = ast_find_fn(prog, prog.str_pool[a])
+        return fid >= 0 && prog.fn_ret_ty_kind[fid] == AST_TY_BOOL()
+    }
+    if k == AST_EXPR_BLOCK() {
+        let tail = prog.blk_tail[a]
+        if tail >= 0 { return pe_expr_is_bool(prog, env, tail) }
+    }
+    false
+}
+
 pub fn pe_set(mut env: PeEnv, name: str, val: i64) {
     var i = env.var_names.len() - 1
     while i >= 0 {
@@ -365,6 +403,7 @@ pub fn pe_set(mut env: PeEnv, name: str, val: i64) {
     }
     env.var_names.push(name)
     env.var_vals.push(val)
+    env.var_is_bool.push(0)
 }
 
 pub fn pe_eval_expr(prog: AstProgram, mut env: PeEnv, eid: i64) -> i64 {
@@ -453,8 +492,14 @@ pub fn pe_eval_expr(prog: AstProgram, mut env: PeEnv, eid: i64) -> i64 {
                 env.stdout_bytes.push(10)
                 return 0
             }
+            let is_b = pe_expr_is_bool(prog, env, ae)
             let v = pe_eval_expr(prog, mut env, ae)
-            env.stdout_bytes.push_str(str.from_i64(v))
+            if is_b {
+                if v != 0 { env.stdout_bytes.push_str("true") }
+                else { env.stdout_bytes.push_str("false") }
+            } else {
+                env.stdout_bytes.push_str(str.from_i64(v))
+            }
             env.stdout_bytes.push(10)
             return 0
         }
@@ -475,6 +520,8 @@ pub fn pe_eval_expr(prog: AstProgram, mut env: PeEnv, eid: i64) -> i64 {
         while i < cnt {
             env.var_names.push(prog.str_pool[prog.pool[poff + i * 4]])
             env.var_vals.push(cargs[i])
+            if prog.pool[poff + i * 4 + 1] == AST_TY_BOOL() { env.var_is_bool.push(1) }
+            else { env.var_is_bool.push(0) }
             i += 1
         }
         let res = pe_eval_block(prog, mut env, prog.fn_body_blk[fid])
@@ -484,6 +531,7 @@ pub fn pe_eval_expr(prog: AstProgram, mut env: PeEnv, eid: i64) -> i64 {
         while env.var_names.len() > saved_n {
             let _pn = env.var_names.pop()
             let _pv = env.var_vals.pop()
+            let _pb = env.var_is_bool.pop()
         }
         if was_ret != 0 { return rv }
         return res
@@ -511,9 +559,11 @@ pub fn pe_eval_block(prog: AstProgram, mut env: PeEnv, bid: i64) -> i64 {
         let e = prog.stmt_e[sid]
 
         if sk == AST_STMT_LET() {
+            let is_b = (b == AST_TY_BOOL()) || pe_expr_is_bool(prog, env, d)
             let v = pe_eval_expr(prog, mut env, d)
             env.var_names.push(prog.str_pool[a])
             env.var_vals.push(v)
+            if is_b { env.var_is_bool.push(1) } else { env.var_is_bool.push(0) }
         } else if sk == AST_STMT_ASSIGN() {
             let nm = prog.str_pool[a]
             let rv = pe_eval_expr(prog, mut env, c)
@@ -544,9 +594,11 @@ pub fn pe_eval_block(prog: AstProgram, mut env: PeEnv, bid: i64) -> i64 {
                 if d != 0 && cur > ev { break }
                 env.var_names.push(vnm)
                 env.var_vals.push(cur)
+                env.var_is_bool.push(0)
                 let _r = pe_eval_block(prog, mut env, e)
                 let _pn = env.var_names.pop()
                 let _pv = env.var_vals.pop()
+                let _pb = env.var_is_bool.pop()
                 if env.breaking != 0 { env.breaking = 0; break }
                 if env.continuing != 0 { env.continuing = 0 }
                 if d != 0 && cur == ev { break }
@@ -587,6 +639,7 @@ pub fn pe_eval_block(prog: AstProgram, mut env: PeEnv, bid: i64) -> i64 {
     while env.var_names.len() > saved_n {
         let _pn = env.var_names.pop()
         let _pv = env.var_vals.pop()
+        let _pb = env.var_is_bool.pop()
     }
     tail_val
 }
@@ -602,6 +655,7 @@ pub fn sc_pe_try_eval(prog: AstProgram) -> PeResult {
     var env = PeEnv {
         var_names: StrVec.new(),
         var_vals: Vec.new(),
+        var_is_bool: Vec.new(),
         stdout_bytes: Bytes.new(),
         steps: 0,
         max_steps: 200000,

@@ -361,6 +361,34 @@ pub fn mir_prepend(mut m: MirModule, bid: i64, op: i64, ty: i64, a: i64, b: i64,
     id
 }
 
+// Insert a new instruction immediately before existing instruction `before_id`.
+pub fn mir_insert_before(mut m: MirModule, before_id: i64, op: i64, ty: i64, a: i64, b: i64, c: i64) -> i64 {
+    let bid = m.inst_blk[before_id]
+    let id = m.inst_op.len()
+    let prev = m.inst_prev[before_id]
+    var fl: i64 = MIR_FL_NONE()
+    if mir_inst_is_pure(op) {
+        fl = MIR_FL_PURE() | MIR_FL_NO_TRAP()
+    }
+    m.inst_op.push(op)
+    m.inst_ty.push(ty)
+    m.inst_a.push(a)
+    m.inst_b.push(b)
+    m.inst_c.push(c)
+    m.inst_blk.push(bid)
+    m.inst_flags.push(fl)
+    m.inst_prev.push(prev)
+    m.inst_next.push(before_id)
+
+    m.inst_prev[before_id] = id
+    if prev != -1 {
+        m.inst_next[prev] = id
+    } else {
+        m.blk_head[bid] = id
+    }
+    id
+}
+
 // Unlink an instruction from its owning block.
 pub fn mir_unlink(mut m: MirModule, id: i64) {
     let blk = m.inst_blk[id]
