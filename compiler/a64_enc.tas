@@ -199,8 +199,12 @@ pub fn a64_and_lowmask(rd: i64, rn: i64, width: i64) -> i64 {
     0x92400000 | (((width - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
+pub fn a64_ands_lowmask(rd: i64, rn: i64, width: i64) -> i64 {
+    0xF2400000 | (((width - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
 pub fn a64_tst_lowmask(rn: i64, width: i64) -> i64 {
-    0xF2400000 | (((width - 1) & 63) << 10) | ((rn & 31) << 5) | 31
+    a64_ands_lowmask(31, rn, width)
 }
 
 // =========================================================================

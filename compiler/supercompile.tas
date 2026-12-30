@@ -282,6 +282,9 @@ pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
         let add_e = prog.expr_b[ie]
         let mask_e = prog.expr_c[ie]
         if prog.expr_kind[mask_e] != AST_EXPR_INT() { return 0 }
+        let mask_v = prog.expr_a[mask_e]
+        // Sound precondition: binary doubling is ONLY valid when mask == 2^k - 1!
+        if mask_v <= 0 || (mask_v & (mask_v + 1)) != 0 { return 0 }
         if prog.expr_kind[add_e] != AST_EXPR_BINOP() || prog.expr_a[add_e] != AST_OP_ADD() { return 0 }
         let mul_e = prog.expr_b[add_e]
         let inc_e = prog.expr_c[add_e]
