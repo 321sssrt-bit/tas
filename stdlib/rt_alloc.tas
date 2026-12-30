@@ -15,13 +15,13 @@
 //              kind 2: aligned mmap ([p - 8] = raw_base, [raw_base] = raw_bytes)
 //   [p - 8]  = aux (next free ptr when freed in slab; raw_bytes for kind 1; raw_base for kind 2)
 
-// ---- Linux AArch64 mmap/munmap/mremap/madvise/exit_group raw helpers ----
+// ---- OS-Backed mmap/munmap/mremap/madvise/exit Helpers ----
 
 fn rt_alloc_trap() {
-    // Write "tas: out of memory\n" to stderr (fd=2) and exit_group(1)
+    // Write "tas: out of memory\n" to stderr (fd=2) and exit(1)
     let msg = "tas: out of memory\n"
-    __tas_syscall3(64, 2, __tas_str_data(msg), msg.len())
-    __tas_syscall1(94, 1)
+    rt_os_write(2, __tas_str_data(msg), msg.len())
+    rt_os_exit(1)
 }
 
 pub fn __tas_trap_oom() {
@@ -29,9 +29,8 @@ pub fn __tas_trap_oom() {
 }
 
 fn rt_sys_mmap(len: i64) -> i64 {
-    // mmap(NULL, len, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=34, -1, 0)
-    let r = __tas_syscall6(222, 0, len, 3, 34, -1, 0)
-    if ugt(r, -4096) {
+    let r = rt_os_mmap(len)
+    if r == 0 {
         rt_alloc_trap()
     }
     r
@@ -39,25 +38,16 @@ fn rt_sys_mmap(len: i64) -> i64 {
 
 fn rt_sys_munmap(addr: i64, len: i64) {
     if addr != 0 && len > 0 {
-        __tas_syscall2(215, addr, len)
+        rt_os_munmap(addr, len)
     }
 }
 
 fn rt_sys_mremap(old_addr: i64, old_len: i64, new_len: i64) -> i64 {
-    // mremap(old_addr, old_len, new_len, MREMAP_MAYMOVE=1, 0)
-    __tas_syscall5(216, old_addr, old_len, new_len, 1, 0)
+    rt_os_mremap(old_addr, old_len, new_len)
 }
 
 fn rt_hint_hugepage(addr: i64, bytes: i64) {
-    // MADV_HUGEPAGE = 14 on 2 MiB-aligned interior spans
-    let two_mb: i64 = 2097152
-    if addr == 0 || bytes < two_mb { return }
-    let mask: i64 = (two_mb - 1) ^ -1
-    let a = (addr + two_mb - 1) & mask
-    let e = (addr + bytes) & mask
-    if ugt(e, a) {
-        __tas_syscall3(233, a, e - a, 14)
-    }
+    rt_os_madvise_huge(addr, bytes)
 }
 
 // ---- Fast NEON Bulk Memory Primitives ----
@@ -285,9 +275,10 @@ pub fn __tas_alloc_aligned(bytes: i64, align: i64) -> i64 {
     if bytes < 0 || bytes > (1 << 58) { rt_alloc_trap() }
     var a = align
     if a < 16 { a = 16 }
-    // Ensure power-of-two alignment >= 16
+    // Ensure power-of-two alignment >= 16; round raw mmap size to OS page size (4 KiB Linux / 16 KiB Darwin)
     let total_need = bytes + a + 32
-    let raw_bytes = (total_need + 4095) & (4095 ^ -1)
+    let pm = rt_os_page_size() - 1
+    let raw_bytes = (total_need + pm) & (pm ^ -1)
     let raw_base = rt_sys_mmap(raw_bytes)
     let p = (raw_base + 24 + a - 1) & ((a - 1) ^ -1)
     let usable = (raw_base + raw_bytes) - p
@@ -317,7 +308,8 @@ pub fn __tas_alloc(bytes: i64) -> i64 {
     if bytes >= two_mb {
         return __tas_alloc_aligned(bytes, two_mb)
     }
-    let raw_bytes = (bytes + 16 + 4095) & (4095 ^ -1)
+    let pm = rt_os_page_size() - 1
+    let raw_bytes = (bytes + 16 + pm) & (pm ^ -1)
     let raw_base = rt_sys_mmap(raw_bytes)
     let p = raw_base + 16
     let usable = raw_bytes - 16
@@ -385,9 +377,10 @@ pub fn __tas_realloc(p: i64, new_bytes: i64) -> i64 {
     if kind == 1 && new_bytes > 32768 {
         let raw_base = p - 16
         let old_raw = __tas_load_i64(p - 8)
-        let new_raw = (new_bytes + 16 + 4095) & (4095 ^ -1)
+        let pm = rt_os_page_size() - 1
+        let new_raw = (new_bytes + 16 + pm) & (pm ^ -1)
         let nr = rt_sys_mremap(raw_base, old_raw, new_raw)
-        if !ugt(nr, -4096) {
+        if nr != 0 {
             let np = nr + 16
             let usable = new_raw - 16
             __tas_store_i64(np - 16, (1 << 60) | usable)

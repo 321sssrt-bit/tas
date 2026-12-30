@@ -1,0 +1,126 @@
+// TAS Route B — Zero-Libc macOS ARM64 (Darwin) OS Primitives
+//
+// Compiler lowers __tas_syscall0..6(nr, a0..a5) under --target macos-arm64 to:
+//   mov x16, nr; svc #0x80; b.cc +8; sub x0, xzr, x0
+// normalizing Darwin Carry-set errors to -errno (< 0, e.g. -4 = EINTR).
+
+// ---- OS Abstraction Primitives (macOS ARM64 / Darwin) ----
+
+pub fn rt_os_target() -> i64 {
+    1
+}
+
+pub fn rt_os_page_size() -> i64 {
+    16384
+}
+
+pub fn rt_os_mmap(size: i64) -> i64 {
+    // SYS_mmap = 197: mmap(NULL, size, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x1002, -1, 0)
+    let r = __tas_syscall6(197, 0, size, 3, 4098, -1, 0)
+    if r == 0 || ugt(r, -4096) {
+        return 0
+    }
+    r
+}
+
+pub fn rt_os_munmap(ptr: i64, size: i64) -> i64 {
+    if ptr == 0 || size <= 0 { return 0 }
+    // SYS_munmap = 73
+    __tas_syscall2(73, ptr, size)
+}
+
+pub fn rt_os_mremap(old_ptr: i64, old_sz: i64, new_sz: i64) -> i64 {
+    // Darwin has no mremap: allocate via mmap, copy min(old_sz, new_sz), munmap old
+    let np = rt_os_mmap(new_sz)
+    if np == 0 {
+        return 0
+    }
+    var copy_sz = old_sz
+    if new_sz < copy_sz { copy_sz = new_sz }
+    if copy_sz > 0 && old_ptr != 0 {
+        __tas_memcpy(np, old_ptr, copy_sz)
+    }
+    if old_ptr != 0 && old_sz > 0 {
+        rt_os_munmap(old_ptr, old_sz)
+    }
+    np
+}
+
+pub fn rt_os_madvise_huge(ptr: i64, size: i64) {
+    // SYS_madvise = 75, MADV_WILLNEED = 3 on 16 KiB page-aligned span
+    let pg: i64 = 16384
+    if ptr == 0 || size < pg { return }
+    let mask: i64 = (pg - 1) ^ -1
+    let a = (ptr + pg - 1) & mask
+    let e = (ptr + size) & mask
+    if ugt(e, a) {
+        __tas_syscall3(75, a, e - a, 3)
+    }
+}
+
+pub fn rt_os_write(fd: i64, buf: i64, len: i64) -> i64 {
+    // SYS_write = 4
+    while true {
+        let r = __tas_syscall3(4, fd, buf, len)
+        if r != -4 { return r }
+    }
+    -1
+}
+
+pub fn rt_os_read(fd: i64, buf: i64, len: i64) -> i64 {
+    // SYS_read = 3
+    while true {
+        let r = __tas_syscall3(3, fd, buf, len)
+        if r != -4 { return r }
+    }
+    -1
+}
+
+pub fn rt_os_open_ro(cstr: i64) -> i64 {
+    // SYS_open = 5, O_RDONLY = 0
+    __tas_syscall3(5, cstr, 0, 0)
+}
+
+pub fn rt_os_open_create(cstr: i64, mode: i64) -> i64 {
+    // SYS_open = 5, O_WRONLY|O_CREAT|O_TRUNC = 0x1 | 0x200 | 0x400 = 0x601 = 1537
+    __tas_syscall3(5, cstr, 1537, mode)
+}
+
+pub fn rt_os_close(fd: i64) -> i64 {
+    // SYS_close = 6
+    __tas_syscall1(6, fd)
+}
+
+pub fn rt_os_fstat_size(fd: i64) -> i64 {
+    // Darwin ARM64 struct stat64: 144 bytes, st_size at offset 96 (SYS_fstat64 = 339)
+    let st = __tas_alloca(160)
+    if __tas_syscall2(339, fd, st) != 0 {
+        return -1
+    }
+    __tas_load_i64(st + 96)
+}
+
+pub fn rt_os_file_exists_cstr(cstr: i64) -> bool {
+    // SYS_access = 33, F_OK = 0
+    __tas_syscall2(33, cstr, 0) == 0
+}
+
+pub fn rt_os_chmod(cstr: i64, mode: i64) -> i64 {
+    // SYS_chmod = 15
+    __tas_syscall2(15, cstr, mode)
+}
+
+pub fn rt_os_fchmod(fd: i64, mode: i64) -> i64 {
+    // SYS_fchmod = 124
+    __tas_syscall2(124, fd, mode)
+}
+
+pub fn rt_os_unlink(cstr: i64) -> i64 {
+    // SYS_unlink = 10 (avoids Apple Silicon AMFI stale vnode cs_blob SIGKILL on executable overwrite)
+    __tas_syscall1(10, cstr)
+}
+
+pub fn rt_os_exit(code: i64) {
+    // SYS_exit = 1
+    __tas_syscall1(1, code)
+}

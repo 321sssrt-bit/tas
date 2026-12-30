@@ -2,10 +2,12 @@
 
 ## 1. Overview & Targets
 
-This document specifies the pure `.tas` zero-libc Linux AArch64 runtime and standard library (`stdlib/*.tas`) for TAS Route B.
+This document specifies the pure `.tas` zero-libc AArch64 runtime and standard library (`stdlib/*.tas`) for TAS Route B across **Linux AArch64 (`ELF-64`)** and **macOS ARM64 / Darwin (`Mach-O 64`)**.
 
-- **Target platform**: Linux AArch64 (`ELF-64`, little-endian, ARMv8.2-A with `crc32`, `pmull`, `sha2`, `asimd`).
-- **Zero external dependencies**: Zero `libc`, zero `crt0.o`, zero dynamic loader, zero external linker (`ld`/`cc`). All OS interactions use raw AArch64 `svc #0` syscalls.
+- **Target platforms**:
+  - **Linux AArch64**: static `ELF-64`, little-endian, ARMv8.2-A (`crc32`, `pmull`, `sha2`, `asimd`), 4 KiB pages, raw `svc #0` syscalls (`stdlib/stdlib.tas` -> `stdlib/rt_linux.tas`).
+  - **macOS ARM64 (Darwin / Apple Silicon)**: `Mach-O 64` with embedded deterministic SHA-256 ad-hoc `LC_CODE_SIGNATURE`, 16 KiB pages, raw `svc #0x80` syscalls (`stdlib/stdlib_darwin.tas` -> `stdlib/rt_darwin.tas`).
+- **Zero external dependencies**: Zero `libc` calls, zero `crt0.o`, zero external assembler/linker/codesign (`PATH=/nonexistent`). All OS interactions go through thin OS-specific `rt_os_*` primitives in `rt_linux.tas` or `rt_darwin.tas`.
 - **Correctness**: 100% RFC/FIPS/edge-case parity with `tests/stdlib_tests.tas` and exact raw-byte stdout parity on all 8 `bench/tas_stdlib/*.tas` workloads.
 - **Glitchless performance targets** (single Cortex-X925 core, `--glitchless`, zero compile-time PE / deforestation):
   - `churn` (500 × 1M `Vec[i64]`): **< 150 ms** (zero-fault THP buffer reuse + inlined `Vec.push` + affine mod strength reduction + NEON fill/sum).
@@ -17,8 +19,12 @@ This document specifies the pure `.tas` zero-libc Linux AArch64 runtime and stan
 
 | File | Responsibility |
 | :--- | :--- |
-| `stdlib/rt_linux.tas` | Raw Linux AArch64 syscall wrappers, `__tas_entry(argc, argv)`, `args.*`, `std.io.*`, runtime traps, deterministic virtual `Clock` / `task.sleep`. |
-| `stdlib/rt_alloc.tas` | Zero-libc 2-tier allocator (slab free-list `<= 32 KiB` + 8-slot THP large-buffer reuse cache `> 32 KiB`), demand-zero large alloc, `mremap` realloc, scoped `Arena`, fast `rt_memcpy`/`rt_memmove`/`rt_memzero`/`rt_memset`. |
+| `stdlib/stdlib.tas` | Linux AArch64 umbrella (`rt_linux.tas` + shared runtime + 7 stdlib modules + `rt_threads.tas`). |
+| `stdlib/stdlib_darwin.tas` | macOS ARM64 umbrella (`rt_darwin.tas` + shared runtime + 7 stdlib modules). |
+| `stdlib/rt_linux.tas` | Linux AArch64 raw `svc #0` syscall wrappers and `rt_os_*` OS abstraction primitives (`rt_os_target() == 0`, 4 KiB page size, `mremap`, `MADV_HUGEPAGE`, `stat.st_size @ +48`). |
+| `stdlib/rt_darwin.tas` | macOS ARM64 (Darwin) raw `svc #0x80` `rt_os_*` OS abstraction primitives (`rt_os_target() == 1`, 16 KiB page size, `mmap+memcpy+munmap` `rt_os_mremap`, `MADV_WILLNEED`, `SYS_fstat64(339)` `stat64.st_size @ +96`, `unlink` before executable overwrite). |
+| `stdlib/rt_runtime.tas` | Shared OS-agnostic `__tas_rt_init`/`__tas_rt_fini`, traps, safe wrapping div/mod, `args.*`, deterministic virtual `Clock` / `task.sleep`, and `std.io.*` built strictly on `rt_os_*`. |
+| `stdlib/rt_alloc.tas` | OS-agnostic 2-tier allocator (slab free-list `<= 32 KiB` + 8-slot large-buffer reuse cache `> 32 KiB` rounded to `rt_os_page_size()`), demand-zero large alloc, `rt_os_mremap` realloc, scoped `Arena`, fast NEON `memcpy`/`memmove`/`memzero`/`memset`. |
 | `stdlib/rt_vec_bytes.tas` | `Vec[i64]`, `Bytes` (`Vec[u8]`), `StrVec` (`Vec[str]`), `StrMap` (`str -> i64`) value-copy containers + Stage-0 compiler-building byte/vec helpers. |
 | `stdlib/rt_str_io.tas` | `str` primitives (`len`, `byte_at`, `slice`, `eq`, `concat`, `from_bytes`, `from_i64`, `starts_with`, `ends_with`), bump string slab, buffered `println` / `std.io.eprintln` and fast `i64 -> decimal` formatter. |
 | `stdlib/std_crc32c.tas` | `std.hash.crc32c(Bytes) -> i64` — RFC 3720 Castagnoli, 8-way 512B-stride `crc32cx` + `pmull64` GF(2) folding. |
@@ -63,15 +69,22 @@ This document specifies the pure `.tas` zero-libc Linux AArch64 runtime and stan
 | `SYS_madvise` | `233` | `(addr, len, advice)` | `MADV_HUGEPAGE` on `>= 2 MiB` buffers |
 
 ### 3.3 Kernel Constants & `struct stat` Layout (AArch64)
-- `AT_FDCWD = -100`
-- `O_RDONLY = 0`, `O_WRONLY = 1`, `O_CREAT = 64`, `O_TRUNC = 512` (`O_WRITE_CREATE = 577`)
-- `PROT_READ = 1`, `PROT_WRITE = 2` (`PROT_RW = 3`)
-- `MAP_PRIVATE = 2`, `MAP_ANONYMOUS = 32` (`MAP_PRIV_ANON = 34`)
-- `MREMAP_MAYMOVE = 1`, `MADV_DONTNEED = 4`, `MADV_HUGEPAGE = 14`
-- `FUTEX_WAIT_PRIVATE = 128`, `FUTEX_WAKE_PRIVATE = 129`
-- `CLONE_THREAD_FLAGS = 0x50F00` (`CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM`)
-- `sizeof(struct stat) = 128`, `offsetof(struct stat, st_mode) = 16` (`u32`), `offsetof(struct stat, st_size) = 48` (`i64`)
-- Standard FDs: `FD_STDIN = 0`, `FD_STDOUT = 1`, `FD_STDERR = 2`
+- **Linux AArch64 (`rt_linux.tas`, `rt_os_target() == 0`)**:
+  - `PAGE_SIZE = 4096` (`0x1000`), `AT_FDCWD = -100`
+  - `O_RDONLY = 0`, `O_WRONLY = 1`, `O_CREAT = 64`, `O_TRUNC = 512` (`O_WRITE_CREATE = 577`)
+  - `PROT_READ = 1`, `PROT_WRITE = 2` (`PROT_RW = 3`), `MAP_PRIVATE|MAP_ANONYMOUS = 0x22` (`34`)
+  - `MREMAP_MAYMOVE = 1`, `MADV_HUGEPAGE = 14`, `SYS_unlinkat = 35`
+  - `sizeof(struct stat) = 128`, `offsetof(struct stat, st_size) = 48` (`i64`)
+- **macOS ARM64 / Darwin (`rt_darwin.tas`, `rt_os_target() == 1`)**:
+  - Syscall ABI: `x16 = nr`, `x0..x5 = args`, `svc #0x80`; compiler normalizes Carry-set error to `-errno` (`b.cc +8; sub x0, xzr, x0`).
+  - Verified Darwin ARM64 syscall numbers: `SYS_exit = 1`, `SYS_read = 3`, `SYS_write = 4`, `SYS_open = 5`, `SYS_close = 6`, `SYS_unlink = 10`, `SYS_chmod = 15`, `SYS_access = 33`, `SYS_munmap = 73`, `SYS_madvise = 75`, `SYS_fchmod = 124`, `SYS_mkdir = 136`, `SYS_mmap = 197`, `SYS_fstat64 = 339`.
+  - `PAGE_SIZE = 16384` (`0x4000`), `EINTR = 4` (returned as `-4`)
+  - `O_RDONLY = 0`, `O_WRONLY|O_CREAT|O_TRUNC = 0x601` (`1537`)
+  - `PROT_RW = 3`, `MAP_PRIVATE|MAP_ANON = 0x1002` (`4098`), `MADV_WILLNEED = 3`
+  - `sizeof(struct stat64) = 144`, `offsetof(struct stat64, st_size) = 96` (`i64`, via `SYS_fstat64 = 339`; legacy `SYS_fstat = 189` does NOT populate offset 96!)
+  - `std.io.write_exec` calls `rt_os_unlink` prior to `rt_os_open_create` so Apple Silicon AMFI assigns a fresh vnode and never kills an overwritten Mach-O binary due to stale `cs_blob` caching.
+- **Shared OS Primitives (`rt_os_*`)**: `rt_os_target`, `rt_os_page_size`, `rt_os_mmap`, `rt_os_munmap`, `rt_os_mremap`, `rt_os_madvise_huge`, `rt_os_write`, `rt_os_read`, `rt_os_open_ro`, `rt_os_open_create`, `rt_os_close`, `rt_os_fstat_size`, `rt_os_file_exists_cstr`, `rt_os_chmod`, `rt_os_fchmod`, `rt_os_unlink`, `rt_os_exit`.
+- Standard FDs: `FD_STDIN = 0`, `FD_STDOUT = 1`, `FD_STDERR = 2`.
 
 ### 3.4 ELF Entry (`_start`) -> Runtime Hooks (`__tas_rt_init` / `__tas_rt_fini`)
 On Linux AArch64 ELF entry, `sp` is 16-byte aligned with `[sp + 0] = argc` and `sp + 8 = argv` (`char**`).
