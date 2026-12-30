@@ -668,7 +668,8 @@ static TasStmt *parse_if_stmt(Parser *p) {
     s->u.if_s.cond = cond;
     s->u.if_s.then_b = then_b;
 
-    /* Check for 'else' possibly on same line */
+    /* Check for 'else' on same or following line */
+    skip_newlines(p);
     if (p->cur.kind == TOK_ELSE) {
         next_tok(p);
         skip_newlines(p);

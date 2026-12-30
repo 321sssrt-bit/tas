@@ -173,16 +173,18 @@ test "break, continue, nested loops, inclusive max, and else if" {
     }
     assert_eq(pairs, 8)
 
-    // else if chain
+    // else if chain (both same-line and next-line else)
     var grade: i64 = 0
     for score in 0..4 {
         if score == 0 {
             grade += 1
-        } else if score == 1 {
+        }
+        else if score == 1 {
             grade += 10
         } else if score == 2 {
             grade += 100
-        } else {
+        }
+        else {
             grade += 1000
         }
     }

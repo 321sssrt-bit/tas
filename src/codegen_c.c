@@ -6645,6 +6645,7 @@ static bool compile_c_source_internal(const char *c_src,
     argv[argc++] = cc;
     argv[argc++] = "-std=gnu11";
     argv[argc++] = opt_flag;
+    if (is_clang) argv[argc++] = "-Wno-parentheses-equality";
     if (o->march_native) {
 #if defined(__aarch64__) && defined(__linux__)
         unsigned long hwcap = getauxval(AT_HWCAP);
