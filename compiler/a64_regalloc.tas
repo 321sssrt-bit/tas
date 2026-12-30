@@ -19,6 +19,7 @@ use "mir.tas"
 //   loc_reg[v] >= 0  : assigned physical register (GPR 0..28 or SIMD 0..29)
 //   loc_reg[v] == -1 : spilled to stack slot at [x29 + loc_spill[v]] (or unallocated)
 pub struct RegAllocResult {
+    lo_id: i64,               // lowest inst_id in this function (arrays indexed by id - lo_id)
     loc_reg: Vec[i64],
     loc_spill: Vec[i64],      // byte offset from spill_base if spilled
     loc_alloca: Vec[i64],     // byte offset from alloca_base for OP_ALLOCA (NEVER overwritten by spill!)
@@ -29,6 +30,46 @@ pub struct RegAllocResult {
     alloca_bytes: i64,        // total bytes reserved for OP_ALLOCA
     has_calls: i64,           // 1 if function contains OP_CALL
     frame_size: i64,          // final 16-byte-aligned stack frame size (0 for pure leaf)
+}
+
+pub fn ra_reg(ra: RegAllocResult, vid: i64) -> i64 {
+    let idx = vid - ra.lo_id
+    if idx < 0 || idx >= ra.loc_reg.len() { return -1 }
+    ra.loc_reg[idx]
+}
+
+pub fn ra_spill(ra: RegAllocResult, vid: i64) -> i64 {
+    let idx = vid - ra.lo_id
+    if idx < 0 || idx >= ra.loc_spill.len() { return -1 }
+    ra.loc_spill[idx]
+}
+
+pub fn ra_alloca(ra: RegAllocResult, vid: i64) -> i64 {
+    let idx = vid - ra.lo_id
+    if idx < 0 || idx >= ra.loc_alloca.len() { return -1 }
+    ra.loc_alloca[idx]
+}
+
+// Single-destination ops that read all source registers before writing rd,
+// so a source dying at this exact instruction (`iv_end == s`) can safely coalesce with rd!
+pub fn ra_can_reuse_dying_src(op: i64) -> bool {
+    op == MIR_OP_ADD() || op == MIR_OP_SUB() || op == MIR_OP_MUL() ||
+    op == MIR_OP_MADD() || op == MIR_OP_MSUB() || op == MIR_OP_UMULH() || op == MIR_OP_SMULH() ||
+    op == MIR_OP_AND() || op == MIR_OP_OR() || op == MIR_OP_XOR() ||
+    op == MIR_OP_SHL() || op == MIR_OP_LSR() || op == MIR_OP_ASR() ||
+    op == MIR_OP_NEG() || op == MIR_OP_NOT() || op == MIR_OP_CMP() || op == MIR_OP_SELECT() ||
+    op == MIR_OP_CLZ() || op == MIR_OP_CTZ() || op == MIR_OP_RBIT() ||
+    op == MIR_OP_BSWAP64() || op == MIR_OP_BSWAP32() || op == MIR_OP_COPY() ||
+    op == MIR_OP_CRC32CB() || op == MIR_OP_CRC32CH() || op == MIR_OP_CRC32CW() || op == MIR_OP_CRC32CX() ||
+    op == MIR_OP_LOAD8_U() || op == MIR_OP_LOAD16_U() || op == MIR_OP_LOAD32_U() || op == MIR_OP_LOAD64() ||
+    op == MIR_OP_LOAD64_IDX() || op == MIR_OP_LOAD8_IDX() || op == MIR_OP_VLOAD128() ||
+    op == MIR_OP_VADD_16B() || op == MIR_OP_VSUB_16B() || op == MIR_OP_VQSUB_16B() ||
+    op == MIR_OP_VADD_4S() || op == MIR_OP_VADD_2D() || op == MIR_OP_VSUB_2D() ||
+    op == MIR_OP_VAND() || op == MIR_OP_VORR() || op == MIR_OP_VEOR() || op == MIR_OP_VBIC() ||
+    op == MIR_OP_VSHL_16B() || op == MIR_OP_VUSHR_16B() ||
+    op == MIR_OP_VCMEQ_16B() || op == MIR_OP_VCMGT_16B() || op == MIR_OP_VCMHI_16B() ||
+    op == MIR_OP_VCMGE_16B() || op == MIR_OP_VCMGE_2D() || op == MIR_OP_VCMLT0_16B() ||
+    op == MIR_OP_VREV32_16B()
 }
 
 pub fn ra_pow10(depth: i64) -> i64 {
@@ -110,14 +151,49 @@ pub fn ra_pick_free_vec(used_mask: i64, crosses_call: i64, hint: i64) -> i64 {
     -1
 }
 
-pub fn ra_record_use(mut iv_end: Vec[i64], mut iv_weight: Vec[i64], vid: i64, pos: i64, w: i64) {
-    if vid < 0 || vid >= iv_end.len() {
+// Exact shared predicate: true iff `a64_isel` folds operand `bb` (a CONST_I64) directly
+// as an AArch64 immediate without ever calling `isel_read_gpr` on `bb`!
+pub fn ra_can_fold_imm_b(m: MirModule, op: i64, c: i64, bb: i64) -> bool {
+    if bb < 0 || m.inst_op[bb] != MIR_OP_CONST_I64() { return false }
+    let v = m.inst_a[bb]
+    if op == MIR_OP_ADD() || op == MIR_OP_SUB() {
+        return v >= -4095 && v <= 4095
+    }
+    if op == MIR_OP_MUL() {
+        return v == 3 || v == 5 || v == 9
+    }
+    if op == MIR_OP_SDIV() {
+        return v == 2
+    }
+    if op == MIR_OP_UDIV() {
+        return v > 0 && (v & (v - 1)) == 0
+    }
+    if op == MIR_OP_AND() {
+        return v > 0 && (v & (v + 1)) == 0
+    }
+    if op == MIR_OP_SHL() || op == MIR_OP_LSR() || op == MIR_OP_ASR() {
+        return true
+    }
+    if op == MIR_OP_CMP() {
+        return (v >= 0 && v <= 4095) || (v >= -4095 && v < 0 && c <= MIR_CMP_SGE())
+    }
+    if op == MIR_OP_BR_CMP() {
+        let pred = m.extra[c]
+        return (v >= 0 && v <= 4095) || (v >= -4095 && v < 0 && pred <= MIR_CMP_SGE())
+    }
+    false
+}
+
+pub fn ra_record_use(mut iv_end: Vec[i64], mut iv_weight: Vec[i64], mut const_needs_reg: Vec[i64], lo_id: i64, vid: i64, pos: i64, w: i64) {
+    let idx = vid - lo_id
+    if idx < 0 || idx >= iv_end.len() {
         return
     }
-    if pos > iv_end[vid] {
-        iv_end[vid] = pos
+    const_needs_reg[idx] = 1
+    if pos > iv_end[idx] {
+        iv_end[idx] = pos
     }
-    iv_weight[vid] = iv_weight[vid] + w
+    iv_weight[idx] = iv_weight[idx] + w
 }
 
 pub fn ra_align16(x: i64) -> i64 {
@@ -126,19 +202,42 @@ pub fn ra_align16(x: i64) -> i64 {
 
 // Perform loop-depth-weighted linear-scan register allocation for function `fid`.
 pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
-    let n_inst = m.inst_op.len()
-    var loc_reg = Vec.zeroed(n_inst)
-    var loc_spill = Vec.zeroed(n_inst)
-    var loc_alloca = Vec.zeroed(n_inst)
-    var inst_pos = Vec.zeroed(n_inst)
-    var iv_start = Vec.zeroed(n_inst)
-    var iv_end = Vec.zeroed(n_inst)
-    var iv_weight = Vec.zeroed(n_inst)
-    var iv_hint = Vec.zeroed(n_inst)
-    var phi_coalesce = Vec.zeroed(n_inst) // if >= 0: prefer same physical reg as this PHI!
+    let b0 = m.fn_blk_start[fid]
+    let bn = m.fn_blk_count[fid]
+
+    // Find tight fn-local inst_id range [lo_id .. hi_id] to avoid O(n_fn * n_module_inst) allocations!
+    var lo_id: i64 = 9223372036854775807
+    var hi_id: i64 = -1
+    var rb = b0
+    while rb < b0 + bn {
+        var rid = m.blk_head[rb]
+        while rid != -1 {
+            if rid < lo_id { lo_id = rid }
+            if rid > hi_id { hi_id = rid }
+            rid = m.inst_next[rid]
+        }
+        rb += 1
+    }
+    var span: i64 = 1
+    if hi_id >= lo_id {
+        span = hi_id - lo_id + 1
+    } else {
+        lo_id = 0
+    }
+
+    var loc_reg = Vec.zeroed(span)
+    var loc_spill = Vec.zeroed(span)
+    var loc_alloca = Vec.zeroed(span)
+    var inst_pos = Vec.zeroed(span)
+    var iv_start = Vec.zeroed(span)
+    var iv_end = Vec.zeroed(span)
+    var iv_weight = Vec.zeroed(span)
+    var iv_hint = Vec.zeroed(span)
+    var phi_coalesce = Vec.zeroed(span) // if >= 0: prefer same physical reg as this PHI!
+    var const_needs_reg = Vec.zeroed(span) // 0 if CONST_I64 is 100% immediate-folded!
 
     var init_i: i64 = 0
-    while init_i < n_inst {
+    while init_i < span {
         loc_reg[init_i] = -1
         loc_spill[init_i] = -1
         loc_alloca[init_i] = -1
@@ -148,9 +247,6 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
         phi_coalesce[init_i] = -1
         init_i += 1
     }
-
-    let b0 = m.fn_blk_start[fid]
-    let bn = m.fn_blk_count[fid]
 
     // Step 1: Linearize instructions, track call positions, block ranges, and alloca sizes
     var blk_start_pos = Vec.zeroed(bn)
@@ -169,7 +265,8 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
 
         var id = m.blk_head[b]
         while id != -1 {
-            inst_pos[id] = pos
+            let li = id - lo_id
+            inst_pos[li] = pos
             let op = m.inst_op[id]
             let ty = m.inst_ty[id]
 
@@ -182,16 +279,16 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
             }
             if op == MIR_OP_ALLOCA() {
                 let sz = ra_align16(m.inst_a[id])
-                loc_alloca[id] = alloca_bytes
+                loc_alloca[li] = alloca_bytes
                 alloca_bytes += sz
             }
 
             if ty == MIR_TY_I64() || ty == MIR_TY_PTR() || ty == MIR_TY_V128() {
-                iv_start[id] = pos
-                iv_end[id] = pos
-                iv_weight[id] = w
+                iv_start[li] = pos
+                iv_end[li] = pos
+                iv_weight[li] = w
                 if op == MIR_OP_PARAM() && m.inst_a[id] < 8 {
-                    iv_hint[id] = m.inst_a[id]
+                    iv_hint[li] = m.inst_a[id]
                 }
                 fn_vals.push(id)
             }
@@ -204,50 +301,51 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
             if op == MIR_OP_PHI() {
                 // PHI incoming uses are recorded at the END of each predecessor block in Step 1b
             } else if op == MIR_OP_CSEL_GT() {
-                ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
-                ra_record_use(mut iv_end, mut iv_weight, bb, pos, w)
-                ra_record_use(mut iv_end, mut iv_weight, m.extra[c], pos, w)
-                ra_record_use(mut iv_end, mut iv_weight, m.extra[c + 1], pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, bb, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, m.extra[c], pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, m.extra[c + 1], pos, w)
             } else if op == MIR_OP_VTBL2() || op == MIR_OP_VTBL4() {
                 var cnt: i64 = 2
                 if op == MIR_OP_VTBL4() { cnt = 4 }
                 var k: i64 = 0
                 while k < cnt {
-                    ra_record_use(mut iv_end, mut iv_weight, m.extra[a + k], pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, m.extra[a + k], pos, w)
                     k += 1
                 }
-                ra_record_use(mut iv_end, mut iv_weight, bb, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, bb, pos, w)
             } else if op == MIR_OP_VLD3_16B() || op == MIR_OP_VST3_16B() ||
                       op == MIR_OP_VLD4_16B() || op == MIR_OP_VST4_16B() {
-                ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
                 var cnt: i64 = 3
                 if op == MIR_OP_VLD4_16B() || op == MIR_OP_VST4_16B() { cnt = 4 }
                 var k: i64 = 0
                 while k < cnt {
-                    ra_record_use(mut iv_end, mut iv_weight, m.extra[bb + k], pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, m.extra[bb + k], pos, w)
                     k += 1
                 }
             } else if op == MIR_OP_CALL() || op == MIR_OP_TAILCALL() || op == MIR_OP_SYSCALL() {
                 if op == MIR_OP_SYSCALL() {
-                    ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
                 }
                 let cnt = m.extra[bb]
                 var k: i64 = 0
                 while k < cnt {
                     let v = m.extra[bb + 1 + k]
-                    ra_record_use(mut iv_end, mut iv_weight, v, pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, v, pos, w)
                     k += 1
                 }
             } else if op == MIR_OP_RET() {
                 if a >= 0 {
-                    ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
-                    if iv_hint[a] == -1 { iv_hint[a] = 0 } // hint x0 / v0
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
+                    let ai = a - lo_id
+                    if ai >= 0 && ai < span && iv_hint[ai] == -1 { iv_hint[ai] = 0 } // hint x0 / v0
                 }
             } else if op != MIR_OP_CONST_I64() && op != MIR_OP_CONST_ADDR() &&
                       op != MIR_OP_PARAM() && op != MIR_OP_ALLOCA() &&
                       op != MIR_OP_RT_BSS() && op != MIR_OP_JMP() && op != MIR_OP_TRAP() &&
                       op != MIR_OP_YIELD() {
-                ra_record_use(mut iv_end, mut iv_weight, a, pos, w)
+                ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, a, pos, w)
                 if op != MIR_OP_BR() && op != MIR_OP_BR_TBZ() && op != MIR_OP_BR_TBNZ() &&
                    op != MIR_OP_LOAD8_U() && op != MIR_OP_LOAD16_U() &&
                    op != MIR_OP_LOAD32_U() && op != MIR_OP_LOAD64() && op != MIR_OP_VLOAD128() &&
@@ -260,20 +358,23 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                    op != MIR_OP_VSHL_16B() && op != MIR_OP_VUSHR_16B() &&
                    op != MIR_OP_VCMLT0_16B() && op != MIR_OP_VSHRN4_U64() && op != MIR_OP_VREV32_16B() &&
                    op != MIR_OP_VADDV_16B() && op != MIR_OP_VUMAXV_16B() && op != MIR_OP_VADDP_2D() {
-                    ra_record_use(mut iv_end, mut iv_weight, bb, pos, w)
+                    if !ra_can_fold_imm_b(m, op, c, bb) {
+                        ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, bb, pos, w)
+                    }
                 }
                 if op == MIR_OP_SELECT() || op == MIR_OP_MADD() || op == MIR_OP_MSUB() ||
                    op == MIR_OP_STORE64_IDX() || op == MIR_OP_STORE8_IDX() ||
                    op == MIR_OP_CAS_I64() || op == MIR_OP_SHA256H() || op == MIR_OP_SHA256H2() ||
                    op == MIR_OP_SHA256SU1() || op == MIR_OP_VBSL() || op == MIR_OP_VINS_I64() {
-                    ra_record_use(mut iv_end, mut iv_weight, c, pos, w)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, c, pos, w)
                 }
             }
 
             pos += 2
             id = m.inst_next[id]
         }
-        blk_end_pos[b - b0] = pos
+        // Even position strictly after last inst of b and strictly before first inst of b+1
+        blk_end_pos[b - b0] = pos - 1
         b += 1
     }
 
@@ -292,10 +393,11 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 if pred_b >= b0 && pred_b < b0 + bn {
                     let pred_end = blk_end_pos[pred_b - b0]
                     let pw = ra_pow10(m.blk_loop_depth[pred_b])
-                    ra_record_use(mut iv_end, mut iv_weight, pv, pred_end, pw)
+                    ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, lo_id, pv, pred_end, pw)
                     // Hint backedge incoming value to coalesce with PHI's register!
-                    if pred_b >= pb_scan && pv >= 0 && pv < n_inst && phi_coalesce[pv] == -1 {
-                        phi_coalesce[pv] = pid
+                    let pvi = pv - lo_id
+                    if pred_b >= pb_scan && pvi >= 0 && pvi < span && phi_coalesce[pvi] == -1 {
+                        phi_coalesce[pvi] = pid
                     }
                 }
                 k += 1
@@ -320,8 +422,9 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 var vi: i64 = 0
                 while vi < fn_vals.len() {
                     let v = fn_vals[vi]
-                    if iv_start[v] < loop_start && iv_end[v] >= loop_start && iv_end[v] < loop_end {
-                        iv_end[v] = loop_end
+                    let vl = v - lo_id
+                    if iv_start[vl] < loop_start && iv_end[vl] >= loop_start && iv_end[vl] < loop_end {
+                        iv_end[vl] = loop_end
                     }
                     vi += 1
                 }
@@ -343,16 +446,25 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
     var vi: i64 = 0
     while vi < fn_vals.len() {
         let v = fn_vals[vi]
-        let s = iv_start[v]
-        let e = iv_end[v]
+        let vl = v - lo_id
+        // Skip allocating any register/spill for constants that are 100% immediate-folded!
+        if m.inst_op[v] == MIR_OP_CONST_I64() && const_needs_reg[vl] == 0 {
+            vi += 1
+            continue
+        }
+        let s = iv_start[vl]
+        let e = iv_end[vl]
         let is_vec = (m.inst_ty[v] == MIR_TY_V128())
+        let reuse_dying = ra_can_reuse_dying_src(m.inst_op[v])
 
-        // Expire old active GPR intervals ending before `s`
+        // Expire old active GPR intervals ending before `s` (or at `s` if safe single-dst op)
         var k: i64 = 0
         while k < active_gpr.len() {
             let av = active_gpr[k]
-            if iv_end[av] < s {
-                let reg = loc_reg[av]
+            let avl = av - lo_id
+            let exp_end = iv_end[avl]
+            if exp_end < s || (reuse_dying && exp_end == s) {
+                let reg = loc_reg[avl]
                 used_gpr_mask = used_gpr_mask & ((1 << reg) ^ -1)
                 let last = active_gpr.pop()
                 if k < active_gpr.len() {
@@ -363,12 +475,14 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
             }
         }
 
-        // Expire old active SIMD intervals ending before `s`
+        // Expire old active SIMD intervals ending before `s` (or at `s` if safe single-dst op)
         k = 0
         while k < active_vec.len() {
             let av = active_vec[k]
-            if iv_end[av] < s {
-                let reg = loc_reg[av]
+            let avl = av - lo_id
+            let exp_end = iv_end[avl]
+            if exp_end < s || (reuse_dying && exp_end == s) {
+                let reg = loc_reg[avl]
                 used_vec_mask = used_vec_mask & ((1 << reg) ^ -1)
                 let last = active_vec.pop()
                 if k < active_vec.len() {
@@ -391,15 +505,18 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
             ci += 1
         }
 
-        var eff_hint = iv_hint[v]
-        if eff_hint == -1 && phi_coalesce[v] >= 0 && loc_reg[phi_coalesce[v]] >= 0 {
-            eff_hint = loc_reg[phi_coalesce[v]]
+        var eff_hint = iv_hint[vl]
+        if eff_hint == -1 && phi_coalesce[vl] >= 0 {
+            let pi = phi_coalesce[vl] - lo_id
+            if pi >= 0 && pi < span && loc_reg[pi] >= 0 {
+                eff_hint = loc_reg[pi]
+            }
         }
 
         if !is_vec {
             let r = ra_pick_free_gpr(used_gpr_mask, crosses_call, eff_hint)
             if r >= 0 {
-                loc_reg[v] = r
+                loc_reg[vl] = r
                 used_gpr_mask = used_gpr_mask | (1 << r)
                 if r >= 19 && r <= 28 {
                     callee_gpr_mask = callee_gpr_mask | (1 << r)
@@ -408,35 +525,37 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
             } else {
                 // Loop-depth-weighted eviction: find lowest-weight active GPR compatible w/ crosses_call
                 var victim_idx: i64 = -1
-                var min_w = iv_weight[v]
+                var min_w = iv_weight[vl]
                 var ai: i64 = 0
                 while ai < active_gpr.len() {
                     let av = active_gpr[ai]
-                    let ar = loc_reg[av]
-                    if (crosses_call == 0 || (ar >= 19 && ar <= 28)) && iv_weight[av] < min_w {
-                        min_w = iv_weight[av]
+                    let avl = av - lo_id
+                    let ar = loc_reg[avl]
+                    if (crosses_call == 0 || (ar >= 19 && ar <= 28)) && iv_weight[avl] < min_w {
+                        min_w = iv_weight[avl]
                         victim_idx = ai
                     }
                     ai += 1
                 }
                 if victim_idx >= 0 {
                     let victim = active_gpr[victim_idx]
-                    let vr = loc_reg[victim]
-                    loc_reg[victim] = -1
-                    loc_spill[victim] = spill_bytes
+                    let victl = victim - lo_id
+                    let vr = loc_reg[victl]
+                    loc_reg[victl] = -1
+                    loc_spill[victl] = spill_bytes
                     spill_bytes += 8
-                    loc_reg[v] = vr
+                    loc_reg[vl] = vr
                     active_gpr[victim_idx] = v
                 } else {
-                    loc_reg[v] = -1
-                    loc_spill[v] = spill_bytes
+                    loc_reg[vl] = -1
+                    loc_spill[vl] = spill_bytes
                     spill_bytes += 8
                 }
             }
         } else {
             let r = ra_pick_free_vec(used_vec_mask, crosses_call, eff_hint)
             if r >= 0 {
-                loc_reg[v] = r
+                loc_reg[vl] = r
                 used_vec_mask = used_vec_mask | (1 << r)
                 if r >= 8 && r <= 15 {
                     callee_vec_mask = callee_vec_mask | (1 << r)
@@ -444,30 +563,32 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                 active_vec.push(v)
             } else {
                 var victim_idx: i64 = -1
-                var min_w = iv_weight[v]
+                var min_w = iv_weight[vl]
                 var ai: i64 = 0
                 while ai < active_vec.len() {
                     let av = active_vec[ai]
-                    let ar = loc_reg[av]
-                    if (crosses_call == 0 || (ar >= 8 && ar <= 15)) && iv_weight[av] < min_w {
-                        min_w = iv_weight[av]
+                    let avl = av - lo_id
+                    let ar = loc_reg[avl]
+                    if (crosses_call == 0 || (ar >= 8 && ar <= 15)) && iv_weight[avl] < min_w {
+                        min_w = iv_weight[avl]
                         victim_idx = ai
                     }
                     ai += 1
                 }
                 if victim_idx >= 0 {
                     let victim = active_vec[victim_idx]
-                    let vr = loc_reg[victim]
-                    loc_reg[victim] = -1
+                    let victl = victim - lo_id
+                    let vr = loc_reg[victl]
+                    loc_reg[victl] = -1
                     spill_bytes = ra_align16(spill_bytes)
-                    loc_spill[victim] = spill_bytes
+                    loc_spill[victl] = spill_bytes
                     spill_bytes += 16
-                    loc_reg[v] = vr
+                    loc_reg[vl] = vr
                     active_vec[victim_idx] = v
                 } else {
-                    loc_reg[v] = -1
+                    loc_reg[vl] = -1
                     spill_bytes = ra_align16(spill_bytes)
-                    loc_spill[v] = spill_bytes
+                    loc_spill[vl] = spill_bytes
                     spill_bytes += 16
                 }
             }
@@ -497,6 +618,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
     }
 
     RegAllocResult {
+        lo_id: lo_id,
         loc_reg: loc_reg,
         loc_spill: loc_spill,
         loc_alloca: loc_alloca,

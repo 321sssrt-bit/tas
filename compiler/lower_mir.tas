@@ -23,7 +23,7 @@ pub fn low_is_agg_type(ty_k: i64) -> bool {
     ty_k == AST_TY_STR() || ty_k == AST_TY_VEC_I64() || ty_k == AST_TY_BYTES() ||
     ty_k == AST_TY_STRVEC() || ty_k == AST_TY_HASHMAP() || ty_k == AST_TY_STRMAP() ||
     ty_k == AST_TY_BINARY_HEAP() || ty_k == AST_TY_JSON_DOC() ||
-    ty_k == AST_TY_STRUCT() || ty_k == AST_TY_ENUM()
+    ty_k == AST_TY_STRUCT()
 }
 
 pub fn low_mir_type_of(ty_k: i64) -> i64 {
@@ -37,11 +37,15 @@ pub fn low_mir_type_of(ty_k: i64) -> i64 {
 pub struct LowerCtx {
     fid: i64,
     mir_fid: i64,
+    fn_name: str,
+    body_start_blk: i64,
     cur_blk: i64,
     ret_ty_k: i64,
     ret_ty_id: i64,
     sret_val: i64,        // MIR val_id of hidden sret ptr (-1 if scalar/void return)
-    arena_depth: i64,     // active `with Arena.new()` nesting depth for early return cleanup
+    arena_ptrs: Vec[i64], // active `with Arena.new()` pointers for early return cleanup
+    clock_saves: Vec[i64],// active `with task.deterministic()` saved clock vals
+    param_ptrs: Vec[i64], // parameter variable slots (for self-`become` loop lowering!)
     ro_counter: i64,
 
     // Lexical variable table (stack-scoped)
@@ -580,9 +584,9 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
     if k == AST_EXPR_UNOP() {
         let sub = low_expr(prog, mut m, mut ctx, b)
         if a == AST_UNOP_NEG() {
-            return LowVal { vid: mir_append(mut m, bid, MIR_OP_NEG(), MIR_TY_I64(), sub.vid, 0, 0), ty_k: AST_TY_I64(), ty_id: -1 }
+            return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_NEG(), MIR_TY_I64(), sub.vid, 0, 0), ty_k: AST_TY_I64(), ty_id: -1 }
         }
-        return LowVal { vid: mir_append(mut m, bid, MIR_OP_NOT(), MIR_TY_I64(), sub.vid, 0, 0), ty_k: AST_TY_BOOL(), ty_id: -1 }
+        return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_NOT(), MIR_TY_I64(), sub.vid, 0, 0), ty_k: AST_TY_BOOL(), ty_id: -1 }
     }
     if k == AST_EXPR_BINOP() {
         // Short-circuit && and ||
@@ -609,6 +613,15 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
         let lv = low_expr(prog, mut m, mut ctx, b)
         let rv = low_expr(prog, mut m, mut ctx, c)
         let nb = ctx.cur_blk
+        // String equality/inequality via == / !=
+        if lv.ty_k == AST_TY_STR() && (a == AST_OP_EQ() || a == AST_OP_NE()) {
+            var sa = Vec.new()
+            sa.push(lv.vid)
+            sa.push(rv.vid)
+            let eqv = low_call_named(prog, mut m, mut ctx, "__tas_str_eq", sa, AST_TY_BOOL(), -1)
+            if a == AST_OP_EQ() { return eqv }
+            return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_NOT(), MIR_TY_I64(), eqv.vid, 0, 0), ty_k: AST_TY_BOOL(), ty_id: -1 }
+        }
         if a == AST_OP_ADD() { return LowVal { vid: mir_binop(mut m, nb, MIR_OP_ADD(), lv.vid, rv.vid), ty_k: AST_TY_I64(), ty_id: -1 } }
         if a == AST_OP_SUB() { return LowVal { vid: mir_binop(mut m, nb, MIR_OP_SUB(), lv.vid, rv.vid), ty_k: AST_TY_I64(), ty_id: -1 } }
         if a == AST_OP_MUL() { return LowVal { vid: mir_binop(mut m, nb, MIR_OP_MUL(), lv.vid, rv.vid), ty_k: AST_TY_I64(), ty_id: -1 } }
@@ -629,6 +642,20 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
         return LowVal { vid: mir_cmp(mut m, nb, pr, lv.vid, rv.vid), ty_k: AST_TY_BOOL(), ty_id: -1 }
     }
     if k == AST_EXPR_FIELD() {
+        // Check unit enum variant constructor: `EnumName.Variant`
+        if prog.expr_kind[a] == AST_EXPR_VAR() {
+            let enm = prog.str_pool[prog.expr_a[a]]
+            let eid_e = ast_find_enum(prog, enm)
+            if eid_e >= 0 {
+                let vnm = prog.str_pool[b]
+                let tag = ast_enum_variant_tag(prog, eid_e, vnm)
+                var aa = Vec.new()
+                aa.push(mir_const_i64(mut m, ctx.cur_blk, 8))
+                let ptr = low_call_named(prog, mut m, mut ctx, "__tas_arena_alloc", aa, AST_TY_I64(), -1).vid
+                let _st = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), ptr, mir_const_i64(mut m, ctx.cur_blk, tag), 0)
+                return LowVal { vid: ptr, ty_k: AST_TY_ENUM(), ty_id: eid_e }
+            }
+        }
         let lv = low_lvalue(prog, mut m, mut ctx, eid)
         if lv.ty_k == AST_TY_V128() {
             return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_VLOAD128(), MIR_TY_V128(), lv.vid, 0, 0), ty_k: lv.ty_k, ty_id: lv.ty_id }
@@ -639,19 +666,99 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
     if k == AST_EXPR_INDEX() {
         let base = low_expr(prog, mut m, mut ctx, a)
         let idx = low_expr(prog, mut m, mut ctx, b)
-        var ca = Vec.new()
-        ca.push(base.vid)
-        ca.push(idx.vid)
         if base.ty_k == AST_TY_BYTES() {
-            return low_call_named(prog, mut m, mut ctx, "__tas_bytes_get", ca, AST_TY_I64(), -1)
+            // Fast inline Bytes load: data = [base+0]; byte = data[idx]
+            let dptr = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_PTR(), base.vid, 0, 0)
+            let bv = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD8_IDX(), MIR_TY_I64(), dptr, idx.vid, 0)
+            return LowVal { vid: bv, ty_k: AST_TY_I64(), ty_id: -1 }
         }
         if base.ty_k == AST_TY_STRVEC() {
+            var ca = Vec.new()
+            ca.push(base.vid)
+            ca.push(idx.vid)
             return low_call_named(prog, mut m, mut ctx, "__tas_strvec_get", ca, AST_TY_STR(), -1)
         }
         // Fast inline Vec[i64] load: data = [base+0]; elem = data[idx]
         let dptr = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_PTR(), base.vid, 0, 0)
         let elem = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64_IDX(), MIR_TY_I64(), dptr, idx.vid, 0)
         return LowVal { vid: elem, ty_k: AST_TY_I64(), ty_id: -1 }
+    }
+    if k == AST_EXPR_MATCH() {
+        let scrut = low_expr(prog, mut m, mut ctx, a)
+        let tag_val = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), scrut.vid, 0, 0)
+        let n_arms = prog.pool[b]
+        let res_slot = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+        let _z0 = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), res_slot, mir_const_i64(mut m, ctx.cur_blk, 0), 0)
+        var eid_e = scrut.ty_id
+        let b_merge = mir_blk_new(mut m, ctx.mir_fid)
+        var ai: i64 = 0
+        while ai < n_arms {
+            let en_id = prog.pool[b + 1 + ai * 5]
+            let vn_id = prog.pool[b + 1 + ai * 5 + 1]
+            let boff = prog.pool[b + 1 + ai * 5 + 2]
+            let bcnt = prog.pool[b + 1 + ai * 5 + 3]
+            let ablk = prog.pool[b + 1 + ai * 5 + 4]
+            let vnm = prog.str_pool[vn_id]
+            var arm_eid = eid_e
+            if en_id >= 0 { arm_eid = ast_find_enum(prog, prog.str_pool[en_id]) }
+            if arm_eid < 0 { arm_eid = ast_find_enum_by_variant(prog, vnm) }
+            let arm_tag = ast_enum_variant_tag(prog, arm_eid, vnm)
+
+            let b_arm = mir_blk_new(mut m, ctx.mir_fid)
+            let b_next = mir_blk_new(mut m, ctx.mir_fid)
+            let _br = mir_br_cmp(mut m, ctx.cur_blk, MIR_CMP_EQ(), tag_val, mir_const_i64(mut m, ctx.cur_blk, arm_tag), b_arm, b_next)
+
+            ctx.cur_blk = b_arm
+            let saved_v = ctx.var_names.len()
+            // Bind variant payload fields
+            var foff_v: i64 = -1
+            if arm_eid >= 0 && arm_tag >= 0 {
+                foff_v = prog.pool[prog.enum_var_off[arm_eid] + arm_tag * 3 + 1]
+            }
+            var bi: i64 = 0
+            while bi < bcnt {
+                let bname = prog.str_pool[prog.pool[boff + bi]]
+                var fty = AST_TY_I64()
+                if foff_v >= 0 { fty = prog.pool[foff_v + bi] }
+                let fv = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), scrut.vid, 8 + bi * 8, 0)
+                let bslot = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+                let _bs = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), bslot, fv, 0)
+                var ftid: i64 = -1
+                if fty == AST_TY_ENUM() { ftid = arm_eid }
+                low_var_push(mut ctx, bname, bslot, fty, ftid, 0)
+                bi += 1
+            }
+            let av = low_block(prog, mut m, mut ctx, ablk)
+            low_var_pop_to(mut ctx, saved_v)
+            if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
+                if av.vid >= 0 {
+                    let _sr = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), res_slot, av.vid, 0)
+                }
+                let _jm = mir_jmp(mut m, ctx.cur_blk, b_merge)
+            }
+            ctx.cur_blk = b_next
+            ai += 1
+        }
+        let _jend = mir_jmp(mut m, ctx.cur_blk, b_merge)
+        ctx.cur_blk = b_merge
+        let out = mir_append(mut m, b_merge, MIR_OP_LOAD64(), MIR_TY_I64(), res_slot, 0, 0)
+        return LowVal { vid: out, ty_k: AST_TY_I64(), ty_id: -1 }
+    }
+    if k == AST_EXPR_RACE() {
+        let empty = Vec.new()
+        let t0 = low_call_named(prog, mut m, mut ctx, "__tas_clock_now", empty, AST_TY_I64(), -1).vid
+        let vl = low_block(prog, mut m, mut ctx, a).vid
+        let tl = low_call_named(prog, mut m, mut ctx, "__tas_clock_now", empty, AST_TY_I64(), -1).vid
+        var s0 = Vec.new(); s0.push(t0)
+        let _r0 = low_call_named(prog, mut m, mut ctx, "__tas_clock_set", s0, AST_TY_VOID(), -1)
+        let vr = low_block(prog, mut m, mut ctx, b).vid
+        let tr = low_call_named(prog, mut m, mut ctx, "__tas_clock_now", empty, AST_TY_I64(), -1).vid
+        let left_wins = mir_cmp(mut m, ctx.cur_blk, MIR_CMP_SLE(), tl, tr)
+        let win_t = mir_select(mut m, ctx.cur_blk, left_wins, tl, tr, MIR_TY_I64())
+        let win_v = mir_select(mut m, ctx.cur_blk, left_wins, vl, vr, MIR_TY_I64())
+        var sw = Vec.new(); sw.push(win_t)
+        let _rw = low_call_named(prog, mut m, mut ctx, "__tas_clock_set", sw, AST_TY_VOID(), -1)
+        return LowVal { vid: win_v, ty_k: AST_TY_I64(), ty_id: -1 }
     }
     if k == AST_EXPR_STRUCT_LIT() {
         let sid = a
@@ -792,7 +899,7 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
         return LowVal { vid: mir_select(mut m, b_done, pos, ans, sv, MIR_TY_I64()), ty_k: AST_TY_I64(), ty_id: -1 }
     }
 
-    LowVal { vid: mir_const_i64(mut m, bid, 0), ty_k: AST_TY_I64(), ty_id: -1 }
+    LowVal { vid: mir_const_i64(mut m, ctx.cur_blk, 0), ty_k: AST_TY_I64(), ty_id: -1 }
 }
 
 // ---- Lower Method Calls (`Vec.*`, `Bytes.*`, `str.*`, `std.*`, `args.*`, `HashMap.*`, ...) ----
@@ -851,6 +958,32 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
             if str.eq(mname, "count") { return low_call_named(prog, mut m, mut ctx, "__tas_args_count", cargs, AST_TY_I64(), -1) }
             if str.eq(mname, "i64") { return low_call_named(prog, mut m, mut ctx, "__tas_args_i64", cargs, AST_TY_I64(), -1) }
             if str.eq(mname, "str") { return low_call_named(prog, mut m, mut ctx, "__tas_args_str", cargs, AST_TY_STR(), -1) }
+        }
+        if str.eq(rnm, "Clock") && str.eq(mname, "now") {
+            let empty = Vec.new()
+            return low_call_named(prog, mut m, mut ctx, "__tas_clock_now", empty, AST_TY_I64(), -1)
+        }
+        if str.eq(rnm, "task") && str.eq(mname, "sleep") && cargs.len() >= 1 {
+            let empty = Vec.new()
+            let cur_t = low_call_named(prog, mut m, mut ctx, "__tas_clock_now", empty, AST_TY_I64(), -1).vid
+            let nt = mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), cur_t, cargs[0])
+            var sa = Vec.new(); sa.push(nt)
+            return low_call_named(prog, mut m, mut ctx, "__tas_clock_set", sa, AST_TY_VOID(), -1)
+        }
+        // Enum variant constructor with payload: `EnumName.Variant(a0, a1, ...)`
+        let eid_e = ast_find_enum(prog, rnm)
+        if eid_e >= 0 {
+            let tag = ast_enum_variant_tag(prog, eid_e, mname)
+            var aa = Vec.new()
+            aa.push(mir_const_i64(mut m, ctx.cur_blk, 8 + cargs.len() * 8))
+            let ptr = low_call_named(prog, mut m, mut ctx, "__tas_arena_alloc", aa, AST_TY_I64(), -1).vid
+            let _st0 = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), ptr, mir_const_i64(mut m, ctx.cur_blk, tag), 0)
+            var fi: i64 = 0
+            while fi < cargs.len() {
+                let _sf = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), ptr, cargs[fi], 8 + fi * 8)
+                fi += 1
+            }
+            return LowVal { vid: ptr, ty_k: AST_TY_ENUM(), ty_id: eid_e }
         }
     }
 
@@ -1026,14 +1159,12 @@ pub fn low_try_neon_vec_sum_for(prog: AstProgram, mut m: MirModule, mut ctx: Low
     let _w3 = mir_append(mut m, pre, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a2, zvec, 0)
     let _w4 = mir_append(mut m, pre, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a3, zvec, 0)
 
-    let b_vhdr = mir_blk_new(mut m, ctx.mir_fid)
     let b_vbody = mir_blk_new(mut m, ctx.mir_fid)
     let b_vdone = mir_blk_new(mut m, ctx.mir_fid)
-    let _j0 = mir_jmp(mut m, pre, b_vhdr)
+    // Bottom-tested loop: single branch per 64B iteration!
+    let _brv0 = mir_br_cmp(mut m, pre, MIR_CMP_ULT(), data, p_end, b_vbody, b_vdone)
 
-    let cp = mir_append(mut m, b_vhdr, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
-    let _brv = mir_br_cmp(mut m, b_vhdr, MIR_CMP_ULT(), cp, p_end, b_vbody, b_vdone)
-
+    let cp = mir_append(mut m, b_vbody, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
     let va0 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a0, 0, 0)
     let va1 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a1, 0, 0)
     let va2 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a2, 0, 0)
@@ -1046,8 +1177,9 @@ pub fn low_try_neon_vec_sum_for(prog: AstProgram, mut m: MirModule, mut ctx: Low
     let _sa1 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a1, mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), va1, l1, 0), 0)
     let _sa2 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a2, mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), va2, l2, 0), 0)
     let _sa3 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_a3, mir_append(mut m, b_vbody, MIR_OP_VADD_2D(), MIR_TY_V128(), va3, l3, 0), 0)
-    let _sp1 = mir_append(mut m, b_vbody, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c64, 0), 0)
-    let _jv = mir_jmp(mut m, b_vbody, b_vhdr)
+    let np = mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c64, 0)
+    let _sp1 = mir_append(mut m, b_vbody, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, np, 0)
+    let _brv = mir_br_cmp(mut m, b_vbody, MIR_CMP_ULT(), np, p_end, b_vbody, b_vdone)
 
     // Reduce 4 accumulators -> scalar + add to acc_ptr + scalar tail for n % 8
     let fa0 = mir_append(mut m, b_vdone, MIR_OP_VLOAD128(), MIR_TY_V128(), s_a0, 0, 0)
@@ -1220,15 +1352,13 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
     let _wv2 = mir_append(mut m, b_fast, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v2, iv2, 0)
     let _wv3 = mir_append(mut m, b_fast, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v3, iv3, 0)
 
-    let b_vhdr = mir_blk_new(mut m, ctx.mir_fid)
     let b_vbody = mir_blk_new(mut m, ctx.mir_fid)
     let b_vtail_init = mir_blk_new(mut m, ctx.mir_fid)
-    let _jf0 = mir_jmp(mut m, b_fast, b_vhdr)
+    // Bottom-tested loop: single branch per 64B store iteration!
+    let _brv0 = mir_br_cmp(mut m, b_fast, MIR_CMP_ULT(), dst0, p_end, b_vbody, b_vtail_init)
 
-    let cp = mir_append(mut m, b_vhdr, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
-    let _brv = mir_br_cmp(mut m, b_vhdr, MIR_CMP_ULT(), cp, p_end, b_vbody, b_vtail_init)
-
-    // Store 64B (4x 16B) + branchless NEON v.2d affine step
+    // Store 64B (4x 16B -> fused to 2x stp q) + branchless NEON v.2d affine step
+    let cp = mir_append(mut m, b_vbody, MIR_OP_LOAD64(), MIR_TY_PTR(), s_p, 0, 0)
     let cv0 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v0, 0, 0)
     let cv1 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v1, 0, 0)
     let cv2 = mir_append(mut m, b_vbody, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v2, 0, 0)
@@ -1255,8 +1385,9 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
     let _uv1 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v1, nv1, 0)
     let _uv2 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v2, nv2, 0)
     let _uv3 = mir_append(mut m, b_vbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), s_v3, nv3, 0)
-    let _up = mir_append(mut m, b_vbody, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c64, 0), 0)
-    let _jbv = mir_jmp(mut m, b_vbody, b_vhdr)
+    let np = mir_append(mut m, b_vbody, MIR_OP_ADD(), MIR_TY_PTR(), cp, c64, 0)
+    let _up = mir_append(mut m, b_vbody, MIR_OP_STORE64(), MIR_TY_VOID(), s_p, np, 0)
+    let _brv = mir_br_cmp(mut m, b_vbody, MIR_CMP_ULT(), np, p_end, b_vbody, b_vtail_init)
 
     // Scalar tail for remaining n % 8 elements starting from lane 0 of s_v0
     let rem_init = mir_append(mut m, b_vtail_init, MIR_OP_VEXT_I64(), MIR_TY_I64(), mir_append(mut m, b_vtail_init, MIR_OP_VLOAD128(), MIR_TY_V128(), s_v0, 0, 0), 0, 0)
@@ -1299,6 +1430,39 @@ pub fn low_try_neon_affine_push_for(prog: AstProgram, mut m: MirModule, mut ctx:
     true
 }
 
+// Deep-clone owned container fields (Vec/Bytes/nested structs) after shallow struct copy.
+pub fn low_clone_struct_fields(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, dst_ptr: i64, sid: i64) {
+    if sid < 0 || sid >= prog.struct_field_cnt.len() { return }
+    let foff = prog.struct_field_off[sid]
+    let fcnt = prog.struct_field_cnt[sid]
+    var byte_off: i64 = 0
+    var i: i64 = 0
+    while i < fcnt {
+        let fty = prog.pool[foff + i * 3 + 1]
+        let ftid = prog.pool[foff + i * 3 + 2]
+        if fty == AST_TY_VEC_I64() || fty == AST_TY_BYTES() || (fty == AST_TY_STRUCT() && ftid >= 0 && ftid != sid) {
+            var fptr = dst_ptr
+            if byte_off > 0 {
+                let coff = mir_const_i64(mut m, ctx.cur_blk, byte_off)
+                fptr = mir_append(mut m, ctx.cur_blk, MIR_OP_ADD(), MIR_TY_PTR(), dst_ptr, coff, 0)
+            }
+            if fty == AST_TY_VEC_I64() {
+                var ca = Vec.new(); ca.push(fptr)
+                let cloned = low_call_named(prog, mut m, mut ctx, "__tas_vec_clone", ca, AST_TY_VEC_I64(), -1)
+                low_emit_value_store(prog, mut m, mut ctx, fptr, cloned, fty, -1)
+            } else if fty == AST_TY_BYTES() {
+                var ca = Vec.new(); ca.push(fptr)
+                let cloned = low_call_named(prog, mut m, mut ctx, "__tas_bytes_clone", ca, AST_TY_BYTES(), -1)
+                low_emit_value_store(prog, mut m, mut ctx, fptr, cloned, fty, -1)
+            } else {
+                low_clone_struct_fields(prog, mut m, mut ctx, fptr, ftid)
+            }
+        }
+        byte_off += ast_type_byte_size(prog, fty, ftid)
+        i += 1
+    }
+}
+
 // ---- Lower Statement & Block ----
 pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64) {
     let sk = prog.stmt_kind[sid]
@@ -1330,6 +1494,9 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
             ca.push(init_v.vid)
             let cloned = low_call_named(prog, mut m, mut ctx, "__tas_bytes_clone", ca, AST_TY_BYTES(), -1)
             low_emit_value_store(prog, mut m, mut ctx, slot, cloned, tk, tid)
+        } else if tk == AST_TY_STRUCT() && tid >= 0 && prog.expr_kind[d] == AST_EXPR_VAR() {
+            low_emit_value_store(prog, mut m, mut ctx, slot, init_v, tk, tid)
+            low_clone_struct_fields(prog, mut m, mut ctx, slot, tid)
         } else {
             low_emit_value_store(prog, mut m, mut ctx, slot, init_v, tk, tid)
         }
@@ -1346,7 +1513,30 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         let tid = ctx.var_ty_id[idx]
         let rv = low_expr(prog, mut m, mut ctx, c)
         if b == AST_ASSIGN_EQ() {
-            low_emit_value_store(prog, mut m, mut ctx, dst, rv, tk, tid)
+            if tk == AST_TY_VEC_I64() {
+                var src_v = rv
+                if prog.expr_kind[c] == AST_EXPR_VAR() {
+                    var ca = Vec.new(); ca.push(rv.vid)
+                    src_v = low_call_named(prog, mut m, mut ctx, "__tas_vec_clone", ca, AST_TY_VEC_I64(), -1)
+                }
+                var fa = Vec.new(); fa.push(dst)
+                let _fr = low_call_named(prog, mut m, mut ctx, "__tas_vec_free", fa, AST_TY_VOID(), -1)
+                low_emit_value_store(prog, mut m, mut ctx, dst, src_v, tk, tid)
+            } else if tk == AST_TY_BYTES() {
+                var src_v = rv
+                if prog.expr_kind[c] == AST_EXPR_VAR() {
+                    var ca = Vec.new(); ca.push(rv.vid)
+                    src_v = low_call_named(prog, mut m, mut ctx, "__tas_bytes_clone", ca, AST_TY_BYTES(), -1)
+                }
+                var fa = Vec.new(); fa.push(dst)
+                let _fr = low_call_named(prog, mut m, mut ctx, "__tas_bytes_free", fa, AST_TY_VOID(), -1)
+                low_emit_value_store(prog, mut m, mut ctx, dst, src_v, tk, tid)
+            } else if tk == AST_TY_STRUCT() && tid >= 0 && prog.expr_kind[c] == AST_EXPR_VAR() {
+                low_emit_value_store(prog, mut m, mut ctx, dst, rv, tk, tid)
+                low_clone_struct_fields(prog, mut m, mut ctx, dst, tid)
+            } else {
+                low_emit_value_store(prog, mut m, mut ctx, dst, rv, tk, tid)
+            }
         } else {
             let cur = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), dst, 0, 0)
             var mop = MIR_OP_ADD()
@@ -1396,9 +1586,9 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         let idx = low_expr(prog, mut m, mut ctx, b)
         let rv = low_expr(prog, mut m, mut ctx, d)
         if base.ty_k == AST_TY_BYTES() {
-            var ca = Vec.new()
-            ca.push(base.vid); ca.push(idx.vid); ca.push(rv.vid)
-            let _r = low_call_named(prog, mut m, mut ctx, "__tas_bytes_set", ca, AST_TY_VOID(), -1)
+            // Fast inline Bytes store: data = [base+0]; data[idx] = val
+            let dptr = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_PTR(), base.vid, 0, 0)
+            let _s = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE8_IDX(), MIR_TY_VOID(), dptr, idx.vid, rv.vid)
         } else if base.ty_k == AST_TY_STRVEC() {
             var ca = Vec.new()
             ca.push(base.vid); ca.push(idx.vid); ca.push(rv.vid)
@@ -1540,6 +1730,19 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
                 rval = rv.vid
             }
         }
+        // Clean up active `with Arena.new()` and `with task.deterministic()` scopes on early return!
+        var ai = ctx.arena_ptrs.len() - 1
+        while ai >= 0 {
+            var pa = Vec.new(); pa.push(ctx.arena_ptrs[ai])
+            let _ap = low_call_named(prog, mut m, mut ctx, "__tas_arena_pop", pa, AST_TY_VOID(), -1)
+            ai -= 1
+        }
+        var ci = ctx.clock_saves.len() - 1
+        while ci >= 0 {
+            var ca = Vec.new(); ca.push(ctx.clock_saves[ci])
+            let _cp = low_call_named(prog, mut m, mut ctx, "__tas_clock_set", ca, AST_TY_VOID(), -1)
+            ci -= 1
+        }
         let _ret = mir_ret(mut m, ctx.cur_blk, rval)
         ctx.cur_blk = mir_blk_new(mut m, ctx.mir_fid)
         return
@@ -1553,6 +1756,17 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
             cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[b + 1 + i * 2]).vid)
             i += 1
         }
+        // Self tail call -> zero-stack loop backedge updating parameter slots!
+        if str.eq(cname, ctx.fn_name) && cnt == ctx.param_ptrs.len() {
+            i = 0
+            while i < cnt {
+                let _sw = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), ctx.param_ptrs[i], cargs[i], 0)
+                i += 1
+            }
+            let _j = mir_jmp(mut m, ctx.cur_blk, ctx.body_start_blk)
+            ctx.cur_blk = mir_blk_new(mut m, ctx.mir_fid)
+            return
+        }
         let cfid = low_intern_fn(mut m, cname, cargs.len(), low_mir_type_of(ctx.ret_ty_k))
         let off = m.extra.len()
         m.extra.push(cargs.len())
@@ -1560,6 +1774,33 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         while i < cargs.len() { m.extra.push(cargs[i]); i += 1 }
         let _tc = mir_append(mut m, ctx.cur_blk, MIR_OP_TAILCALL(), low_mir_type_of(ctx.ret_ty_k), cfid, off, 0)
         ctx.cur_blk = mir_blk_new(mut m, ctx.mir_fid)
+        return
+    }
+    if sk == AST_STMT_WITH_ARENA() {
+        let empty = Vec.new()
+        let ap = low_call_named(prog, mut m, mut ctx, "__tas_arena_push", empty, AST_TY_I64(), -1).vid
+        ctx.arena_ptrs.push(ap)
+        let _rb = low_block(prog, mut m, mut ctx, a)
+        let _pop_ap = ctx.arena_ptrs.pop()
+        if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
+            var pa = Vec.new(); pa.push(ap)
+            let _p = low_call_named(prog, mut m, mut ctx, "__tas_arena_pop", pa, AST_TY_VOID(), -1)
+        }
+        return
+    }
+    if sk == AST_STMT_WITH_DET() {
+        let _seed = low_expr(prog, mut m, mut ctx, a)
+        let empty = Vec.new()
+        let old_c = low_call_named(prog, mut m, mut ctx, "__tas_clock_now", empty, AST_TY_I64(), -1).vid
+        var z = Vec.new(); z.push(mir_const_i64(mut m, ctx.cur_blk, 0))
+        let _sc = low_call_named(prog, mut m, mut ctx, "__tas_clock_set", z, AST_TY_VOID(), -1)
+        ctx.clock_saves.push(old_c)
+        let _rb = low_block(prog, mut m, mut ctx, b)
+        let _pop_c = ctx.clock_saves.pop()
+        if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
+            var rc = Vec.new(); rc.push(old_c)
+            let _r = low_call_named(prog, mut m, mut ctx, "__tas_clock_set", rc, AST_TY_VOID(), -1)
+        }
         return
     }
     if sk == AST_STMT_ASSERT() {
@@ -1576,14 +1817,21 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         return
     }
     if sk == AST_STMT_ASSERT_EQ() {
-        let lv = low_expr(prog, mut m, mut ctx, a).vid
-        let rv = low_expr(prog, mut m, mut ctx, b).vid
+        let lv = low_expr(prog, mut m, mut ctx, a)
+        let rv = low_expr(prog, mut m, mut ctx, b)
         let b_ok = mir_blk_new(mut m, ctx.mir_fid)
         let b_fail = mir_blk_new(mut m, ctx.mir_fid)
-        let _br = mir_br_cmp(mut m, ctx.cur_blk, MIR_CMP_EQ(), lv, rv, b_ok, b_fail)
+        if lv.ty_k == AST_TY_STR() {
+            var sa = Vec.new()
+            sa.push(lv.vid); sa.push(rv.vid)
+            let eqv = low_call_named(prog, mut m, mut ctx, "__tas_str_eq", sa, AST_TY_BOOL(), -1).vid
+            let _br = mir_br(mut m, ctx.cur_blk, eqv, b_ok, b_fail)
+        } else {
+            let _br = mir_br_cmp(mut m, ctx.cur_blk, MIR_CMP_EQ(), lv.vid, rv.vid, b_ok, b_fail)
+        }
         ctx.cur_blk = b_fail
         var fa = Vec.new()
-        fa.push(lv); fa.push(rv); fa.push(mir_const_i64(mut m, b_fail, prog.stmt_line[sid]))
+        fa.push(lv.vid); fa.push(rv.vid); fa.push(mir_const_i64(mut m, b_fail, prog.stmt_line[sid]))
         let _fc = low_call_named(prog, mut m, mut ctx, "__tas_assert_eq_fail", fa, AST_TY_VOID(), -1)
         let _tr = mir_append(mut m, b_fail, MIR_OP_TRAP(), MIR_TY_VOID(), 3, 0, 0)
         ctx.cur_blk = b_ok
@@ -1688,11 +1936,15 @@ pub fn lower_program_to_mir(prog: AstProgram) -> MirModule {
         var ctx = LowerCtx {
             fid: fid,
             mir_fid: mir_fid,
+            fn_name: prog.fn_names[fid],
+            body_start_blk: entry_b,
             cur_blk: entry_b,
             ret_ty_k: rk,
             ret_ty_id: rid,
             sret_val: -1,
-            arena_depth: 0,
+            arena_ptrs: Vec.new(),
+            clock_saves: Vec.new(),
+            param_ptrs: Vec.new(),
             ro_counter: 0,
             var_names: StrVec.new(),
             var_ptr: Vec.new(),
@@ -1724,21 +1976,30 @@ pub fn lower_program_to_mir(prog: AstProgram) -> MirModule {
                 let pv = mir_param(mut m, entry_b, gpr_idx, MIR_TY_PTR())
                 gpr_idx += 1
                 low_var_push(mut ctx, pnm, pv, ptk, ptid, pmut)
+                ctx.param_ptrs.push(pv)
             } else if ptk == AST_TY_V128() {
                 let pv = mir_param(mut m, entry_b, vec_idx, MIR_TY_V128())
                 vec_idx += 1
                 let slot = mir_append(mut m, entry_b, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
                 let _s = mir_append(mut m, entry_b, MIR_OP_VSTORE128(), MIR_TY_VOID(), slot, pv, 0)
                 low_var_push(mut ctx, pnm, slot, ptk, ptid, 0)
+                ctx.param_ptrs.push(slot)
             } else {
                 let pv = mir_param(mut m, entry_b, gpr_idx, MIR_TY_I64())
                 gpr_idx += 1
                 let slot = mir_append(mut m, entry_b, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
                 let _s = mir_append(mut m, entry_b, MIR_OP_STORE64(), MIR_TY_VOID(), slot, pv, 0)
                 low_var_push(mut ctx, pnm, slot, ptk, ptid, 0)
+                ctx.param_ptrs.push(slot)
             }
             pi += 1
         }
+
+        // Dedicated body block so self-`become` jumps back cleanly after parameter prologue!
+        let body_b = mir_blk_new(mut m, mir_fid)
+        let _jstart = mir_jmp(mut m, entry_b, body_b)
+        ctx.body_start_blk = body_b
+        ctx.cur_blk = body_b
 
         // Lower body block
         let res = low_block(prog, mut m, mut ctx, prog.fn_body_blk[fid])

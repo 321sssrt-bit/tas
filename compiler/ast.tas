@@ -344,3 +344,27 @@ pub fn ast_find_enum(p: AstProgram, name: str) -> i64 {
     if p.enum_map.has(name) { return p.enum_map.get(name) }
     -1
 }
+
+// Find variant tag index (0..vcnt-1) in enum `eid` by variant name; returns -1 if not found.
+pub fn ast_enum_variant_tag(p: AstProgram, eid: i64, vname: str) -> i64 {
+    if eid < 0 || eid >= p.enum_var_cnt.len() { return -1 }
+    let voff = p.enum_var_off[eid]
+    let vcnt = p.enum_var_cnt[eid]
+    var i: i64 = 0
+    while i < vcnt {
+        let vid = p.pool[voff + i * 3]
+        if str.eq(p.str_pool[vid], vname) { return i }
+        i += 1
+    }
+    -1
+}
+
+// Find which enum owns `vname` when match arm omits enum qualifier (e.g. `.Unit`).
+pub fn ast_find_enum_by_variant(p: AstProgram, vname: str) -> i64 {
+    var eid: i64 = 0
+    while eid < p.enum_names.len() {
+        if ast_enum_variant_tag(p, eid, vname) >= 0 { return eid }
+        eid += 1
+    }
+    -1
+}

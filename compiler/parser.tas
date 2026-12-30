@@ -194,8 +194,77 @@ pub fn par_parse_type(mut p: Parser, prog: AstProgram) -> ParsedType {
     if eid >= 0 {
         return ParsedType { kind: AST_TY_ENUM(), id: eid }
     }
-    // Forward-referenced struct/enum: record unknown id (-1) for later resolution
-    ParsedType { kind: AST_TY_I64(), id: -1 }
+    // Forward-referenced struct/enum: store negative marker (-2 - name_str_id) resolved post-parse!
+    // (Will be resolved by par_resolve_forward_types after all top-level decls are parsed.)
+    ParsedType { kind: AST_TY_UNKNOWN(), id: -1 }
+}
+
+// Version that records forward type name into `prog.str_pool`
+pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
+    // `[i64]` slice/vec shorthand
+    if par_kind(p) == TOK_LBRACKET() {
+        par_advance(mut p)
+        let inner = par_parse_type_fwd(mut p, mut prog)
+        let _ok = par_expect(mut p, TOK_RBRACKET(), "]")
+        if inner.kind == AST_TY_STR() {
+            return ParsedType { kind: AST_TY_STRVEC(), id: -1 }
+        }
+        return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
+    }
+    if par_kind(p) != TOK_IDENT() {
+        par_fail(mut p, "type name")
+        return ParsedType { kind: AST_TY_UNKNOWN(), id: -1 }
+    }
+    var name = par_text(p)
+    par_advance(mut p)
+    while par_kind(p) == TOK_DOT() {
+        par_advance(mut p)
+        if par_kind(p) == TOK_IDENT() {
+            name = par_text(p)
+            par_advance(mut p)
+        }
+    }
+    var elem_kind: i64 = AST_TY_UNKNOWN()
+    if par_kind(p) == TOK_LBRACKET() {
+        par_advance(mut p)
+        let elem = par_parse_type_fwd(mut p, mut prog)
+        elem_kind = elem.kind
+        while par_kind(p) == TOK_COMMA() {
+            par_advance(mut p)
+            let _e2 = par_parse_type_fwd(mut p, mut prog)
+        }
+        let _ok = par_expect(mut p, TOK_RBRACKET(), "]")
+    } else if par_kind(p) == TOK_LT() {
+        par_advance(mut p)
+        let elem = par_parse_type_fwd(mut p, mut prog)
+        elem_kind = elem.kind
+        while par_kind(p) == TOK_COMMA() {
+            par_advance(mut p)
+            let _e2 = par_parse_type_fwd(mut p, mut prog)
+        }
+        let _ok = par_expect(mut p, TOK_GT(), ">")
+    }
+    if str.eq(name, "i64") { return ParsedType { kind: AST_TY_I64(), id: -1 } }
+    if str.eq(name, "bool") { return ParsedType { kind: AST_TY_BOOL(), id: -1 } }
+    if str.eq(name, "str") { return ParsedType { kind: AST_TY_STR(), id: -1 } }
+    if str.eq(name, "void") { return ParsedType { kind: AST_TY_VOID(), id: -1 } }
+    if str.eq(name, "Bytes") { return ParsedType { kind: AST_TY_BYTES(), id: -1 } }
+    if str.eq(name, "StrVec") { return ParsedType { kind: AST_TY_STRVEC(), id: -1 } }
+    if str.eq(name, "HashMap") { return ParsedType { kind: AST_TY_HASHMAP(), id: -1 } }
+    if str.eq(name, "StrMap") { return ParsedType { kind: AST_TY_STRMAP(), id: -1 } }
+    if str.eq(name, "BinaryHeap") { return ParsedType { kind: AST_TY_BINARY_HEAP(), id: -1 } }
+    if str.eq(name, "JsonDoc") { return ParsedType { kind: AST_TY_JSON_DOC(), id: -1 } }
+    if str.eq(name, "v128") { return ParsedType { kind: AST_TY_V128(), id: -1 } }
+    if str.eq(name, "Vec") {
+        if elem_kind == AST_TY_STR() { return ParsedType { kind: AST_TY_STRVEC(), id: -1 } }
+        return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
+    }
+    let sid = ast_find_struct(prog, name)
+    if sid >= 0 { return ParsedType { kind: AST_TY_STRUCT(), id: sid } }
+    let eid = ast_find_enum(prog, name)
+    if eid >= 0 { return ParsedType { kind: AST_TY_ENUM(), id: eid } }
+    let nid = ast_add_str(mut prog, name)
+    ParsedType { kind: AST_TY_UNKNOWN(), id: nid }
 }
 
 // ---- Call Argument List Parsing ----
@@ -322,8 +391,21 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
         let name_id = ast_add_str(mut prog, name)
         par_advance(mut p)
 
-        // Check struct literal: `StructName { field: expr, ... }`
-        if p.allow_struct_lit != 0 && par_kind(p) == TOK_LBRACE() && ast_find_struct(prog, name) >= 0 {
+        // Check struct literal: `StructName { field: expr, ... }` (including forward-referenced structs!)
+        var looks_like_struct = false
+        if p.allow_struct_lit != 0 && par_kind(p) == TOK_LBRACE() {
+            if ast_find_struct(prog, name) >= 0 {
+                looks_like_struct = true
+            } else {
+                var lk: i64 = 1
+                while par_peek_kind(p, lk) == TOK_NEWLINE() { lk += 1 }
+                if par_peek_kind(p, lk) == TOK_RBRACE() ||
+                   (par_peek_kind(p, lk) == TOK_IDENT() && par_peek_kind(p, lk + 1) == TOK_COLON()) {
+                    looks_like_struct = true
+                }
+            }
+        }
+        if looks_like_struct {
             let sid = ast_find_struct(prog, name)
             par_advance(mut p) // consume '{'
             var fnames = Vec.new()
@@ -362,7 +444,8 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
                 prog.pool.push(fexprs[i])
                 i += 1
             }
-            return ast_new_expr(mut prog, AST_EXPR_STRUCT_LIT(), ln, sid, off, 0, 0)
+            // Store `name_id` in expr_c so forward-ref struct literals resolve cleanly post-parse!
+            return ast_new_expr(mut prog, AST_EXPR_STRUCT_LIT(), ln, sid, off, name_id, 0)
         }
 
         // Direct function call `foo(...)`
@@ -406,6 +489,10 @@ pub fn par_parse_postfix(mut p: Parser, mut prog: AstProgram) -> i64 {
                     par_skip_nl(mut p)
                     let right_b = par_parse_block(mut p, mut prog)
                     par_skip_nl(mut p)
+                    if par_kind(p) == TOK_COMMA() {
+                        par_advance(mut p)
+                        par_skip_nl(mut p)
+                    }
                     let _rp = par_expect(mut p, TOK_RPAREN(), ")")
                     expr = ast_new_expr(mut prog, AST_EXPR_RACE(), ln, left_b, right_b, 0, 0)
                     continue
@@ -611,7 +698,7 @@ pub fn par_parse_stmt(mut p: Parser, mut prog: AstProgram) -> i64 {
         var ty_id: i64 = -1
         if par_kind(p) == TOK_COLON() {
             par_advance(mut p)
-            let pt = par_parse_type(mut p, prog)
+            let pt = par_parse_type_fwd(mut p, mut prog)
             ty_kind = pt.kind
             ty_id = pt.id
         }
@@ -835,7 +922,7 @@ pub fn par_parse_struct_decl(mut p: Parser, mut prog: AstProgram) {
         let fn_id = ast_add_str(mut prog, par_text(p))
         par_advance(mut p)
         let _col = par_expect(mut p, TOK_COLON(), ":")
-        let pt = par_parse_type(mut p, prog)
+        let pt = par_parse_type_fwd(mut p, mut prog)
         fnames.push(fn_id)
         fty_k.push(pt.kind)
         fty_id.push(pt.id)
@@ -960,7 +1047,7 @@ pub fn par_parse_fn_decl(mut p: Parser, mut prog: AstProgram, is_pub: i64) {
         let pn = ast_add_str(mut prog, par_text(p))
         par_advance(mut p)
         let _col = par_expect(mut p, TOK_COLON(), ":")
-        let pt = par_parse_type(mut p, prog)
+        let pt = par_parse_type_fwd(mut p, mut prog)
         pnames.push(pn)
         pty_k.push(pt.kind)
         pty_id.push(pt.id)
@@ -979,7 +1066,7 @@ pub fn par_parse_fn_decl(mut p: Parser, mut prog: AstProgram, is_pub: i64) {
     var ret_id: i64 = -1
     if par_kind(p) == TOK_ARROW() {
         par_advance(mut p)
-        let rt = par_parse_type(mut p, prog)
+        let rt = par_parse_type_fwd(mut p, mut prog)
         ret_k = rt.kind
         ret_id = rt.id
     }
@@ -1094,6 +1181,93 @@ pub fn parse_source_into(src: str, file_path: str, mut prog: AstProgram, mut loa
     ""
 }
 
+// Resolve forward-referenced struct/enum types across all decls, stmts, and struct literals.
+pub fn par_resolve_forward_types(mut prog: AstProgram) {
+    // 1. Resolve struct field types and recompute struct byte sizes (2 passes for nested fwd structs)
+    var pass: i64 = 0
+    while pass < 2 {
+        var sid: i64 = 0
+        while sid < prog.struct_names.len() {
+            let foff = prog.struct_field_off[sid]
+            let fcnt = prog.struct_field_cnt[sid]
+            var bsz: i64 = 0
+            var i: i64 = 0
+            while i < fcnt {
+                var fk = prog.pool[foff + i * 3 + 1]
+                var fid = prog.pool[foff + i * 3 + 2]
+                if fk == AST_TY_UNKNOWN() && fid >= 0 {
+                    let tnm = prog.str_pool[fid]
+                    let s2 = ast_find_struct(prog, tnm)
+                    let e2 = ast_find_enum(prog, tnm)
+                    if s2 >= 0 { fk = AST_TY_STRUCT(); fid = s2 }
+                    else if e2 >= 0 { fk = AST_TY_ENUM(); fid = e2 }
+                    else { fk = AST_TY_I64(); fid = -1 }
+                    prog.pool[foff + i * 3 + 1] = fk
+                    prog.pool[foff + i * 3 + 2] = fid
+                }
+                bsz += ast_type_byte_size(prog, fk, fid)
+                i += 1
+            }
+            if bsz == 0 { bsz = 8 }
+            prog.struct_byte_size[sid] = bsz
+            sid += 1
+        }
+        pass += 1
+    }
+
+    // 2. Resolve function param & return types
+    var fid: i64 = 0
+    while fid < prog.fn_names.len() {
+        if prog.fn_ret_ty_kind[fid] == AST_TY_UNKNOWN() && prog.fn_ret_ty_id[fid] >= 0 {
+            let tnm = prog.str_pool[prog.fn_ret_ty_id[fid]]
+            let s2 = ast_find_struct(prog, tnm)
+            let e2 = ast_find_enum(prog, tnm)
+            if s2 >= 0 { prog.fn_ret_ty_kind[fid] = AST_TY_STRUCT(); prog.fn_ret_ty_id[fid] = s2 }
+            else if e2 >= 0 { prog.fn_ret_ty_kind[fid] = AST_TY_ENUM(); prog.fn_ret_ty_id[fid] = e2 }
+            else { prog.fn_ret_ty_kind[fid] = AST_TY_I64(); prog.fn_ret_ty_id[fid] = -1 }
+        }
+        let poff = prog.fn_param_off[fid]
+        let pcnt = prog.fn_param_cnt[fid]
+        var pi: i64 = 0
+        while pi < pcnt {
+            let pk = prog.pool[poff + pi * 4 + 1]
+            let pid = prog.pool[poff + pi * 4 + 2]
+            if pk == AST_TY_UNKNOWN() && pid >= 0 {
+                let tnm = prog.str_pool[pid]
+                let s2 = ast_find_struct(prog, tnm)
+                let e2 = ast_find_enum(prog, tnm)
+                if s2 >= 0 { prog.pool[poff + pi * 4 + 1] = AST_TY_STRUCT(); prog.pool[poff + pi * 4 + 2] = s2 }
+                else if e2 >= 0 { prog.pool[poff + pi * 4 + 1] = AST_TY_ENUM(); prog.pool[poff + pi * 4 + 2] = e2 }
+                else { prog.pool[poff + pi * 4 + 1] = AST_TY_I64(); prog.pool[poff + pi * 4 + 2] = -1 }
+            }
+            pi += 1
+        }
+        fid += 1
+    }
+
+    // 3. Resolve `let` explicit type annotations & forward struct literals
+    var st_i: i64 = 0
+    while st_i < prog.stmt_kind.len() {
+        if prog.stmt_kind[st_i] == AST_STMT_LET() && prog.stmt_b[st_i] == AST_TY_UNKNOWN() && prog.stmt_c[st_i] >= 0 {
+            let tnm = prog.str_pool[prog.stmt_c[st_i]]
+            let s2 = ast_find_struct(prog, tnm)
+            let e2 = ast_find_enum(prog, tnm)
+            if s2 >= 0 { prog.stmt_b[st_i] = AST_TY_STRUCT(); prog.stmt_c[st_i] = s2 }
+            else if e2 >= 0 { prog.stmt_b[st_i] = AST_TY_ENUM(); prog.stmt_c[st_i] = e2 }
+            else { prog.stmt_b[st_i] = AST_TY_I64(); prog.stmt_c[st_i] = -1 }
+        }
+        st_i += 1
+    }
+    var ex_i: i64 = 0
+    while ex_i < prog.expr_kind.len() {
+        if prog.expr_kind[ex_i] == AST_EXPR_STRUCT_LIT() && prog.expr_a[ex_i] < 0 {
+            let sname = prog.str_pool[prog.expr_c[ex_i]]
+            prog.expr_a[ex_i] = ast_find_struct(prog, sname)
+        }
+        ex_i += 1
+    }
+}
+
 pub fn parse_file(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap) -> str {
     if loaded_files.has(file_path) { return "" }
     loaded_files.insert(file_path, 1)
@@ -1101,5 +1275,9 @@ pub fn parse_file(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap
         return str.concat("cannot open file: ", file_path)
     }
     let src = std.io.read_file_str(file_path)
-    parse_source_into(src, file_path, mut prog, mut loaded_files)
+    let err = parse_source_into(src, file_path, mut prog, mut loaded_files)
+    if err.len() == 0 {
+        par_resolve_forward_types(mut prog)
+    }
+    err
 }
