@@ -1,0 +1,83 @@
+// TAS Route B — Optional Zero-Libc Multi-Core Thread Primitives (Stage-2 Parallel Kernels Only)
+//
+// Never initialized or called under `--glitchless` (zero runtime overhead when unused).
+// Uses raw Linux AArch64 syscalls: sched_getaffinity(123), clone(220), futex(98), exit(93).
+
+use "rt_alloc.tas"
+use "rt_linux.tas"
+
+fn popcount_u64(x0: i64) -> i64 {
+    var x = x0
+    var c: i64 = 0
+    while x != 0 {
+        x = x & (x - 1)
+        c += 1
+    }
+    c
+}
+
+pub fn __tas_threads_cpu_count() -> i64 {
+    let mask = __tas_alloca(128)
+    __tas_memzero(mask, 128)
+    let r = sys_sched_getaffinity(0, 128, mask)
+    if r <= 0 { return 1 }
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < 128 {
+        total += popcount_u64(__tas_load_i64(mask + i))
+        i += 8
+    }
+    if total < 1 { return 1 }
+    total
+}
+
+pub fn __tas_futex_wait(uaddr: i64, expected: i64) {
+    // FUTEX_WAIT_PRIVATE = 128
+    while __tas_ldar_i64(uaddr) == expected {
+        sys_futex(uaddr, 128, expected, 0, 0, 0)
+    }
+}
+
+pub fn __tas_futex_wake_one(uaddr: i64) {
+    // FUTEX_WAKE_PRIVATE = 129
+    sys_futex(uaddr, 129, 1, 0, 0, 0)
+}
+
+pub fn __tas_futex_wake_all(uaddr: i64) {
+    // FUTEX_WAKE_PRIVATE = 129, INT32_MAX = 2147483647
+    sys_futex(uaddr, 129, 2147483647, 0, 0, 0)
+}
+
+pub fn __tas_spin_wait_ne(addr: i64, unwanted: i64) -> i64 {
+    var spins: i64 = 0
+    while true {
+        let v = __tas_ldar_i64(addr)
+        if v != unwanted { return v }
+        if spins < 256 {
+            __tas_yield()
+            spins += 1
+        } else {
+            sys_futex(addr, 128, unwanted, 0, 0, 0)
+        }
+    }
+    0
+}
+
+pub fn __tas_atomic_add_i64(addr: i64, delta: i64) -> i64 {
+    while true {
+        let cur = __tas_ldar_i64(addr)
+        let prev = __tas_cas_i64(addr, cur, cur + delta)
+        if prev == cur { return cur }
+    }
+    0
+}
+
+pub fn __tas_thread_stack_alloc(bytes: i64) -> i64 {
+    var sz = bytes
+    if sz < 65536 { sz = 65536 }
+    let base = __tas_alloc_aligned(sz, 4096)
+    // Return 16-byte aligned top-of-stack pointer; store base at [top - 16] for cleanup
+    let top = (base + sz) & (15 ^ -1)
+    __tas_store_i64(top - 16, base)
+    top - 16
+}

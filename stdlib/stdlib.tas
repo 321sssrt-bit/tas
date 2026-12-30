@@ -1,0 +1,14 @@
+// TAS Route B — Umbrella import for zero-libc Linux AArch64 runtime & stdlib
+
+use "rt_alloc.tas"
+use "rt_str_io.tas"
+use "rt_vec_bytes.tas"
+use "rt_linux.tas"
+use "std_crc32c.tas"
+use "std_sha256.tas"
+use "std_base64.tas"
+use "std_sort.tas"
+use "std_map.tas"
+use "std_heap.tas"
+use "std_json.tas"
+use "rt_threads.tas"

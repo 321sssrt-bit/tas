@@ -1,0 +1,635 @@
+// TAS Route B — std.json (Iterative NEON RFC 8259 + full RFC 3629 UTF-8 & surrogate validator)
+//
+// Exact 24B ABI layout matching docs/NATIVE_BACKEND_SPEC.md:
+//   0: meta    = valid | (kind << 1)
+//                kind: 0=invalid, 1=null, 2=bool, 3=number, 4=string, 5=array, 6=object
+//   8: len     = root element/member count
+//  16: idx_ptr = 0 if no top-level integer scalars, else ptr to 48B JsonIndex:
+//                  +0:  obj_ints (ptr to 24B {key_ptr, key_len, val})
+//                  +8:  obj_count
+//                  +16: obj_cap
+//                  +24: arr_ints (ptr to 16B {idx, val})
+//                  +32: arr_count
+//                  +40: arr_cap
+//
+// BSS offsets used:
+//   [488]        tables_inited bitmask (bit 2 = JSON tables initialized)
+//   [5120..5376) JSON_HEX[256] (255 = invalid, 0..15 = hex value)
+//   [5376..5632) JSON_WS[256]  (1 for ' ', '\t', '\n', '\r')
+
+use "rt_alloc.tas"
+use "rt_str_io.tas"
+use "rt_vec_bytes.tas"
+
+pub struct RtJsonDoc {
+    meta: i64,
+    len: i64,
+    idx_ptr: i64,
+}
+
+fn json_init_tables() {
+    let bss = __tas_rt_bss()
+    let flags = __tas_load_i64(bss + 488)
+    if (flags & 4) != 0 { return }
+
+    let hex = bss + 5120
+    __tas_memset(hex, 255, 256)
+    for i in 0..10 { __tas_store_u8(hex + 48 + i, i) }
+    for i in 0..6  { __tas_store_u8(hex + 65 + i, 10 + i) }
+    for i in 0..6  { __tas_store_u8(hex + 97 + i, 10 + i) }
+
+    let ws = bss + 5376
+    __tas_memzero(ws, 256)
+    __tas_store_u8(ws + 32, 1) // ' '
+    __tas_store_u8(ws + 9,  1) // '\t'
+    __tas_store_u8(ws + 10, 1) // '\n'
+    __tas_store_u8(ws + 13, 1) // '\r'
+
+    __tas_store_i64(bss + 488, flags | 4)
+}
+
+fn json_idx_free(idx_ptr: i64) {
+    if idx_ptr == 0 { return }
+    let obj_ints = __tas_load_i64(idx_ptr)
+    let obj_count = __tas_load_i64(idx_ptr + 8)
+    for i in 0..obj_count {
+        let kp = __tas_load_i64(obj_ints + i * 24)
+        if kp != 0 { __tas_free(kp) }
+    }
+    if obj_ints != 0 { __tas_free(obj_ints) }
+    let arr_ints = __tas_load_i64(idx_ptr + 24)
+    if arr_ints != 0 { __tas_free(arr_ints) }
+    __tas_free(idx_ptr)
+}
+
+pub fn __tas_json_free(mut d: RtJsonDoc) {
+    json_idx_free(d.idx_ptr)
+    d.meta = 0
+    d.len = 0
+    d.idx_ptr = 0
+}
+
+pub fn __tas_json_clone(src: RtJsonDoc) -> RtJsonDoc {
+    if src.idx_ptr == 0 {
+        return RtJsonDoc { meta: src.meta, len: src.len, idx_ptr: 0 }
+    }
+    let si = src.idx_ptr
+    let di = __tas_alloc_zeroed(48)
+    let oc = __tas_load_i64(si + 8)
+    if oc > 0 {
+        let src_obj = __tas_load_i64(si)
+        let dst_obj = __tas_alloc(oc * 24)
+        __tas_store_i64(di, dst_obj)
+        __tas_store_i64(di + 8, oc)
+        __tas_store_i64(di + 16, oc)
+        for i in 0..oc {
+            let s_ent = src_obj + i * 24
+            let d_ent = dst_obj + i * 24
+            let sk = __tas_load_i64(s_ent)
+            let kl = __tas_load_i64(s_ent + 8)
+            let dk = __tas_alloc(kl + 1)
+            __tas_memcpy(dk, sk, kl + 1)
+            __tas_store_i64(d_ent, dk)
+            __tas_store_i64(d_ent + 8, kl)
+            __tas_store_i64(d_ent + 16, __tas_load_i64(s_ent + 16))
+        }
+    }
+    let ac = __tas_load_i64(si + 32)
+    if ac > 0 {
+        let src_arr = __tas_load_i64(si + 24)
+        let dst_arr = __tas_alloc(ac * 16)
+        __tas_memcpy(dst_arr, src_arr, ac * 16)
+        __tas_store_i64(di + 24, dst_arr)
+        __tas_store_i64(di + 32, ac)
+        __tas_store_i64(di + 40, ac)
+    }
+    RtJsonDoc { meta: src.meta, len: src.len, idx_ptr: di }
+}
+
+fn json_skip_ws(p0: i64, end: i64, ws_tbl: i64) -> i64 {
+    var p = p0
+    while p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+        p += 1
+    }
+    p
+}
+
+fn json_hex4(p: i64, end: i64, hex_tbl: i64) -> i64 {
+    if end - p < 4 { return -1 }
+    let h0 = __tas_load_u8(hex_tbl + __tas_load_u8(p))
+    let h1 = __tas_load_u8(hex_tbl + __tas_load_u8(p + 1))
+    let h2 = __tas_load_u8(hex_tbl + __tas_load_u8(p + 2))
+    let h3 = __tas_load_u8(hex_tbl + __tas_load_u8(p + 3))
+    if ((h0 | h1 | h2 | h3) & 0x80) != 0 { return -1 }
+    (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+}
+
+fn json_utf8(c: i64, p: i64, end: i64) -> i64 {
+    if c >= 0xC2 && c <= 0xDF {
+        if end - p < 1 || (__tas_load_u8(p) & 0xC0) != 0x80 { return 0 }
+        return p + 1
+    }
+    if c == 0xE0 {
+        if end - p < 2 { return 0 }
+        let b0 = __tas_load_u8(p)
+        let b1 = __tas_load_u8(p + 1)
+        if b0 < 0xA0 || b0 > 0xBF || (b1 & 0xC0) != 0x80 { return 0 }
+        return p + 2
+    }
+    if (c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF {
+        if end - p < 2 { return 0 }
+        if (__tas_load_u8(p) & 0xC0) != 0x80 || (__tas_load_u8(p + 1) & 0xC0) != 0x80 { return 0 }
+        return p + 2
+    }
+    if c == 0xED {
+        if end - p < 2 { return 0 }
+        let b0 = __tas_load_u8(p)
+        let b1 = __tas_load_u8(p + 1)
+        if b0 < 0x80 || b0 > 0x9F || (b1 & 0xC0) != 0x80 { return 0 }
+        return p + 2
+    }
+    if c == 0xF0 {
+        if end - p < 3 { return 0 }
+        let b0 = __tas_load_u8(p)
+        let b1 = __tas_load_u8(p + 1)
+        let b2 = __tas_load_u8(p + 2)
+        if b0 < 0x90 || b0 > 0xBF || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return 0 }
+        return p + 3
+    }
+    if c >= 0xF1 && c <= 0xF3 {
+        if end - p < 3 { return 0 }
+        if (__tas_load_u8(p) & 0xC0) != 0x80 || (__tas_load_u8(p + 1) & 0xC0) != 0x80 || (__tas_load_u8(p + 2) & 0xC0) != 0x80 { return 0 }
+        return p + 3
+    }
+    if c == 0xF4 {
+        if end - p < 3 { return 0 }
+        let b0 = __tas_load_u8(p)
+        let b1 = __tas_load_u8(p + 1)
+        let b2 = __tas_load_u8(p + 2)
+        if b0 < 0x80 || b0 > 0x8F || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return 0 }
+        return p + 3
+    }
+    0
+}
+
+fn json_scan_escape(p0: i64, end: i64, hex_tbl: i64) -> i64 {
+    if p0 >= end { return 0 }
+    let e = __tas_load_u8(p0)
+    var p = p0 + 1
+    // '"', '\\', '/', 'b', 'f', 'n', 'r', 't'
+    if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+        return p
+    }
+    if e == 117 { // 'u'
+        let u1 = json_hex4(p, end, hex_tbl)
+        if u1 < 0 { return 0 }
+        p += 4
+        if u1 >= 0xDC00 && u1 <= 0xDFFF { return 0 }
+        if u1 >= 0xD800 && u1 <= 0xDBFF {
+            if end - p < 6 || __tas_load_u8(p) != 92 || __tas_load_u8(p + 1) != 117 { return 0 }
+            let u2 = json_hex4(p + 2, end, hex_tbl)
+            if u2 < 0xDC00 || u2 > 0xDFFF { return 0 }
+            p += 6
+        }
+        return p
+    }
+    0
+}
+
+fn json_scan_str(p0: i64, end: i64, hex_tbl: i64) -> i64 {
+    var p = p0 + 1
+    let vq  = __tas_vdup_16b(34)   // '"'
+    let vb  = __tas_vdup_16b(92)   // '\\'
+    let v20 = __tas_vdup_16b(0x20)
+    while end - p >= 16 {
+        let v = __tas_vload(p)
+        let m1 = __tas_vorr(__tas_vcmeq_16b(v, vq), __tas_vcmeq_16b(v, vb))
+        let m2 = __tas_vorr(__tas_vcmhi_16b(v20, v), __tas_vcmlt0_16b(v))
+        let m64 = __tas_vshrn4_u64(__tas_vorr(m1, m2))
+        if m64 != 0 {
+            p += ushr(ctz(m64), 2)
+            let c = __tas_load_u8(p)
+            p += 1
+            if c == 34 { return p }
+            if c < 0x20 { return 0 }
+            if c >= 0x80 {
+                p = json_utf8(c, p, end)
+                if p == 0 { return 0 }
+                continue
+            }
+            p = json_scan_escape(p, end, hex_tbl)
+            if p == 0 { return 0 }
+            continue
+        }
+        p += 16
+    }
+    while p < end {
+        let c = __tas_load_u8(p)
+        p += 1
+        if c == 34 { return p }
+        if c < 0x20 { return 0 }
+        if c >= 0x80 {
+            p = json_utf8(c, p, end)
+            if p == 0 { return 0 }
+            continue
+        }
+        if c == 92 {
+            p = json_scan_escape(p, end, hex_tbl)
+            if p == 0 { return 0 }
+        }
+    }
+    0
+}
+
+fn json_scan_num(p0: i64, end: i64, want_int: bool, mut out_is_int: i64, mut out_ival: i64) -> i64 {
+    var p = p0
+    var neg = false
+    if p < end && __tas_load_u8(p) == 45 {
+        neg = true
+        p += 1
+    }
+    if p >= end { return 0 }
+    var acc: i64 = 0
+    var pure_int = true
+    let c = __tas_load_u8(p)
+    if c == 48 {
+        p += 1
+    } else if c >= 49 && c <= 57 {
+        acc = c - 48
+        p += 1
+        while p < end {
+            let d = __tas_load_u8(p) - 48
+            if ugt(d, 9) { break }
+            if pure_int {
+                if ugt(acc, udiv((-1) - d, 10)) {
+                    pure_int = false
+                } else {
+                    acc = acc * 10 + d
+                }
+            }
+            p += 1
+        }
+    } else {
+        return 0
+    }
+    if p < end && __tas_load_u8(p) == 46 { // '.'
+        pure_int = false
+        p += 1
+        if p >= end || ugt(__tas_load_u8(p) - 48, 9) { return 0 }
+        p += 1
+        while p < end && ule(__tas_load_u8(p) - 48, 9) { p += 1 }
+    }
+    if p < end {
+        let ec = __tas_load_u8(p)
+        if ec == 101 || ec == 69 { // 'e' | 'E'
+            pure_int = false
+            p += 1
+            if p < end {
+                let sc = __tas_load_u8(p)
+                if sc == 43 || sc == 45 { p += 1 }
+            }
+            if p >= end || ugt(__tas_load_u8(p) - 48, 9) { return 0 }
+            p += 1
+            while p < end && ule(__tas_load_u8(p) - 48, 9) { p += 1 }
+        }
+    }
+    if want_int {
+        if pure_int {
+            var lim: i64 = 9223372036854775807
+            if neg { lim = -9223372036854775807 - 1 }
+            if ugt(acc, lim) { pure_int = false }
+        }
+        if pure_int {
+            out_is_int = 1
+            if neg { out_ival = 0 - acc } else { out_ival = acc }
+        } else {
+            out_is_int = 0
+        }
+    }
+    p
+}
+
+fn json_unescape_key(s: i64, e: i64, hex_tbl: i64, mut out_len: i64) -> i64 {
+    let raw_len = e - s - 2
+    let out = __tas_alloc(raw_len + 8)
+    var j: i64 = 0
+    var p = s + 1
+    let end = e - 1
+    while p < end {
+        let c = __tas_load_u8(p)
+        p += 1
+        if c != 92 {
+            __tas_store_u8(out + j, c)
+            j += 1
+            continue
+        }
+        let esc = __tas_load_u8(p)
+        p += 1
+        if esc == 34 || esc == 92 || esc == 47 { __tas_store_u8(out + j, esc); j += 1 }
+        else if esc == 98  { __tas_store_u8(out + j, 8);  j += 1 }
+        else if esc == 102 { __tas_store_u8(out + j, 12); j += 1 }
+        else if esc == 110 { __tas_store_u8(out + j, 10); j += 1 }
+        else if esc == 114 { __tas_store_u8(out + j, 13); j += 1 }
+        else if esc == 116 { __tas_store_u8(out + j, 9);  j += 1 }
+        else if esc == 117 {
+            var cp = json_hex4(p, end, hex_tbl)
+            p += 4
+            if cp >= 0xD800 && cp <= 0xDBFF && end - p >= 6 && __tas_load_u8(p) == 92 && __tas_load_u8(p + 1) == 117 {
+                let u2 = json_hex4(p + 2, end, hex_tbl)
+                p += 6
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (u2 - 0xDC00))
+            }
+            if cp < 0x80 {
+                __tas_store_u8(out + j, cp); j += 1
+            } else if cp < 0x800 {
+                __tas_store_u8(out + j, 0xC0 | ushr(cp, 6))
+                __tas_store_u8(out + j + 1, 0x80 | (cp & 0x3F))
+                j += 2
+            } else if cp < 0x10000 {
+                __tas_store_u8(out + j, 0xE0 | ushr(cp, 12))
+                __tas_store_u8(out + j + 1, 0x80 | (ushr(cp, 6) & 0x3F))
+                __tas_store_u8(out + j + 2, 0x80 | (cp & 0x3F))
+                j += 3
+            } else {
+                __tas_store_u8(out + j, 0xF0 | ushr(cp, 18))
+                __tas_store_u8(out + j + 1, 0x80 | (ushr(cp, 12) & 0x3F))
+                __tas_store_u8(out + j + 2, 0x80 | (ushr(cp, 6) & 0x3F))
+                __tas_store_u8(out + j + 3, 0x80 | (cp & 0x3F))
+                j += 4
+            }
+        } else {
+            __tas_store_u8(out + j, esc); j += 1
+        }
+    }
+    __tas_store_u8(out + j, 0)
+    out_len = j
+    out
+}
+
+fn json_record_obj_int(mut idx_ptr: i64, ks: i64, ke: i64, iv: i64, hex_tbl: i64) {
+    if idx_ptr == 0 { idx_ptr = __tas_alloc_zeroed(48) }
+    var obj_ints = __tas_load_i64(idx_ptr)
+    let oc = __tas_load_i64(idx_ptr + 8)
+    let ocap = __tas_load_i64(idx_ptr + 16)
+    if oc == ocap {
+        var nc: i64 = 16
+        if ocap > 0 { nc = ocap * 2 }
+        obj_ints = __tas_realloc(obj_ints, nc * 24)
+        __tas_store_i64(idx_ptr, obj_ints)
+        __tas_store_i64(idx_ptr + 16, nc)
+    }
+    var klen: i64 = 0
+    let kptr = json_unescape_key(ks, ke, hex_tbl, mut klen)
+    let ent = obj_ints + oc * 24
+    __tas_store_i64(ent, kptr)
+    __tas_store_i64(ent + 8, klen)
+    __tas_store_i64(ent + 16, iv)
+    __tas_store_i64(idx_ptr + 8, oc + 1)
+}
+
+fn json_record_arr_int(mut idx_ptr: i64, arr_idx: i64, iv: i64) {
+    if idx_ptr == 0 { idx_ptr = __tas_alloc_zeroed(48) }
+    var arr_ints = __tas_load_i64(idx_ptr + 24)
+    let ac = __tas_load_i64(idx_ptr + 32)
+    let acap = __tas_load_i64(idx_ptr + 40)
+    if ac == acap {
+        var nc: i64 = 16
+        if acap > 0 { nc = acap * 2 }
+        arr_ints = __tas_realloc(arr_ints, nc * 16)
+        __tas_store_i64(idx_ptr + 24, arr_ints)
+        __tas_store_i64(idx_ptr + 40, nc)
+    }
+    let ent = arr_ints + ac * 16
+    __tas_store_i64(ent, arr_idx)
+    __tas_store_i64(ent + 8, iv)
+    __tas_store_i64(idx_ptr + 32, ac + 1)
+}
+
+fn json_parse_raw(buf: i64, len: i64) -> RtJsonDoc {
+    if buf == 0 || len <= 0 {
+        return RtJsonDoc { meta: 0, len: 0, idx_ptr: 0 }
+    }
+    json_init_tables()
+    let bss = __tas_rt_bss()
+    let hex_tbl = bss + 5120
+    let ws_tbl = bss + 5376
+
+    var p = buf
+    let end = buf + len
+    let stack = __tas_alloca(512)
+    var sp: i64 = 0
+    var root_len: i64 = 0
+    var root_kind: i64 = 0
+    var cur_key_s: i64 = 0
+    var cur_key_e: i64 = 0
+    var idx_ptr: i64 = 0
+
+    if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+        p = json_skip_ws(p, end, ws_tbl)
+    }
+    if p >= end {
+        return RtJsonDoc { meta: 0, len: 0, idx_ptr: 0 }
+    }
+    let c0 = __tas_load_u8(p)
+    if c0 == 91 { root_kind = 5 }
+    else if c0 == 123 { root_kind = 6 }
+    else if c0 == 34 { root_kind = 4 }
+    else if c0 == 116 || c0 == 102 { root_kind = 2 }
+    else if c0 == 110 { root_kind = 1 }
+    else { root_kind = 3 }
+
+    // state: 0 = PARSE_VAL, 1 = PARSE_OBJ_KEY, 2 = AFTER_VAL
+    var state: i64 = 0
+    var failed = false
+    while true {
+        if state == 0 {
+            if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                p = json_skip_ws(p, end, ws_tbl)
+            }
+            if p >= end { failed = true; break }
+            let c = __tas_load_u8(p)
+            if c == 34 {
+                p = json_scan_str(p, end, hex_tbl)
+                if p == 0 { failed = true; break }
+                state = 2
+            } else if ule(c - 48, 9) || c == 45 {
+                var is_i: i64 = 0
+                var iv: i64 = 0
+                p = json_scan_num(p, end, sp == 1, mut is_i, mut iv)
+                if p == 0 { failed = true; break }
+                if sp == 1 && is_i != 0 {
+                    if root_kind == 6 && cur_key_s != 0 {
+                        json_record_obj_int(mut idx_ptr, cur_key_s, cur_key_e, iv, hex_tbl)
+                    } else if root_kind == 5 {
+                        json_record_arr_int(mut idx_ptr, root_len, iv)
+                    }
+                }
+                state = 2
+            } else if c == 123 {
+                if sp >= 512 { failed = true; break }
+                p += 1
+                if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                    p = json_skip_ws(p, end, ws_tbl)
+                }
+                if p < end && __tas_load_u8(p) == 125 {
+                    p += 1
+                    state = 2
+                } else {
+                    __tas_store_u8(stack + sp, 1)
+                    sp += 1
+                    state = 1
+                }
+            } else if c == 91 {
+                if sp >= 512 { failed = true; break }
+                p += 1
+                if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                    p = json_skip_ws(p, end, ws_tbl)
+                }
+                if p < end && __tas_load_u8(p) == 93 {
+                    p += 1
+                    state = 2
+                } else {
+                    __tas_store_u8(stack + sp, 0)
+                    sp += 1
+                    state = 0
+                }
+            } else if c == 116 { // true
+                if end - p >= 4 && __tas_load_u8(p + 1) == 114 && __tas_load_u8(p + 2) == 117 && __tas_load_u8(p + 3) == 101 {
+                    p += 4
+                    state = 2
+                } else { failed = true; break }
+            } else if c == 102 { // false
+                if end - p >= 5 && __tas_load_u8(p + 1) == 97 && __tas_load_u8(p + 2) == 108 && __tas_load_u8(p + 3) == 115 && __tas_load_u8(p + 4) == 101 {
+                    p += 5
+                    state = 2
+                } else { failed = true; break }
+            } else if c == 110 { // null
+                if end - p >= 4 && __tas_load_u8(p + 1) == 117 && __tas_load_u8(p + 2) == 108 && __tas_load_u8(p + 3) == 108 {
+                    p += 4
+                    state = 2
+                } else { failed = true; break }
+            } else {
+                failed = true
+                break
+            }
+        } else if state == 1 {
+            if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                p = json_skip_ws(p, end, ws_tbl)
+            }
+            if p >= end || __tas_load_u8(p) != 34 { failed = true; break }
+            if sp == 1 { cur_key_s = p }
+            p = json_scan_str(p, end, hex_tbl)
+            if p == 0 { failed = true; break }
+            if sp == 1 { cur_key_e = p }
+            if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                p = json_skip_ws(p, end, ws_tbl)
+            }
+            if p >= end || __tas_load_u8(p) != 58 { failed = true; break }
+            p += 1
+            state = 0
+        } else {
+            // AFTER_VAL
+            var resumed = false
+            while sp > 0 {
+                if sp == 1 {
+                    root_len += 1
+                    cur_key_s = 0
+                }
+                if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                    p = json_skip_ws(p, end, ws_tbl)
+                }
+                if p >= end { failed = true; break }
+                let nx = __tas_load_u8(p)
+                if __tas_load_u8(stack + sp - 1) == 1 {
+                    if nx == 44 { p += 1; state = 1; resumed = true; break }
+                    if nx == 125 { p += 1; sp -= 1; continue }
+                    failed = true
+                    break
+                } else {
+                    if nx == 44 { p += 1; state = 0; resumed = true; break }
+                    if nx == 93 { p += 1; sp -= 1; continue }
+                    failed = true
+                    break
+                }
+            }
+            if failed { break }
+            if resumed { continue }
+            if p < end && __tas_load_u8(ws_tbl + __tas_load_u8(p)) != 0 {
+                p = json_skip_ws(p, end, ws_tbl)
+            }
+            if p != end { failed = true }
+            break
+        }
+    }
+
+    if failed {
+        json_idx_free(idx_ptr)
+        return RtJsonDoc { meta: 0, len: 0, idx_ptr: 0 }
+    }
+    RtJsonDoc { meta: 1 | (root_kind << 1), len: root_len, idx_ptr: idx_ptr }
+}
+
+pub fn __tas_json_parse_bytes(b: RtBytes) -> RtJsonDoc {
+    json_parse_raw(b.data, b.len)
+}
+
+pub fn __tas_json_parse_str(s: str) -> RtJsonDoc {
+    json_parse_raw(__tas_str_data(s), s.len())
+}
+
+pub fn __tas_json_is_valid(d: RtJsonDoc) -> bool {
+    (d.meta & 1) != 0
+}
+
+pub fn __tas_json_kind(d: RtJsonDoc) -> i64 {
+    ushr(d.meta, 1)
+}
+
+pub fn __tas_json_len(d: RtJsonDoc) -> i64 {
+    d.len
+}
+
+pub fn __tas_json_get_i64(d: RtJsonDoc, key: str) -> i64 {
+    if (d.meta & 1) == 0 || ushr(d.meta, 1) != 6 || d.idx_ptr == 0 {
+        return 0
+    }
+    let obj_ints = __tas_load_i64(d.idx_ptr)
+    let oc = __tas_load_i64(d.idx_ptr + 8)
+    let kp = __tas_str_data(key)
+    let kl = key.len()
+    var i = oc
+    while i > 0 {
+        i -= 1
+        let ent = obj_ints + i * 24
+        if __tas_load_i64(ent + 8) == kl {
+            let ek = __tas_load_i64(ent)
+            var eq = true
+            for j in 0..kl {
+                if __tas_load_u8(ek + j) != __tas_load_u8(kp + j) {
+                    eq = false
+                    break
+                }
+            }
+            if eq { return __tas_load_i64(ent + 16) }
+        }
+    }
+    0
+}
+
+pub fn __tas_json_at_i64(d: RtJsonDoc, idx: i64) -> i64 {
+    if (d.meta & 1) == 0 || ushr(d.meta, 1) != 5 || idx < 0 || d.idx_ptr == 0 {
+        return 0
+    }
+    let arr_ints = __tas_load_i64(d.idx_ptr + 24)
+    let ac = __tas_load_i64(d.idx_ptr + 32)
+    if ac <= 0 { return 0 }
+    var lo: i64 = 0
+    var hi = ac
+    while lo < hi {
+        let mid = lo + ushr(hi - lo, 1)
+        let mi = __tas_load_i64(arr_ints + mid * 16)
+        if mi == idx { return __tas_load_i64(arr_ints + mid * 16 + 8) }
+        if mi < idx { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
