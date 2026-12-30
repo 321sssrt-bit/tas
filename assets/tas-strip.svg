@@ -1,12 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="680" height="240" viewBox="0 0 680 240" role="img" aria-label="TAS ver0.114.514.3 film strip: Pure .tas, 0% LLVM, 1.31x Linux 17/17, 1.29x M5 Pro 16/17, 125ms Self-Host">
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="240" viewBox="0 0 680 240" role="img" aria-label="TAS ver0.114.514.3 film strip: Pure .tas, 2.60x Blood Linux, 2.19x Blood M5 Pro, 125ms Self-Host, 547 KiB">
   <defs>
     <mask id="smask"><rect width="680" height="240" fill="#ffffff"/><rect x="10" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="10" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="44" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="44" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="78" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="78" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="112" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="112" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="146" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="146" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="180" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="180" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="214" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="214" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="248" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="248" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="282" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="282" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="316" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="316" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="350" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="350" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="384" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="384" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="418" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="418" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="452" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="452" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="486" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="486" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="520" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="520" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="554" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="554" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="588" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="588" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="622" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="622" y="211" width="14" height="20" rx="3.6" fill="#000000"/><rect x="656" y="9" width="14" height="20" rx="3.6" fill="#000000"/><rect x="656" y="211" width="14" height="20" rx="3.6" fill="#000000"/></mask>
     <linearGradient id="fbg" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#111318"/><stop offset="100%" stop-color="#08090c"/></linearGradient>
-    <radialGradient id="sp0" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#d4ff00" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient>
-    <radialGradient id="sp1" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#00e5ff" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient>
-    <radialGradient id="sp2" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#d4ff00" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient>
-    <radialGradient id="sp3" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#00e5ff" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient>
-    <radialGradient id="sp4" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#d4ff00" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient>
+    <radialGradient id="sp0" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#d4ff00" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient><radialGradient id="sp1" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#ff4571" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient><radialGradient id="sp2" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#d4ff00" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient><radialGradient id="sp3" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#00e5ff" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient><radialGradient id="sp4" cx="50%" cy="46%" r="58%"><stop offset="0%" stop-color="#d4ff00" stop-opacity="0.16"/><stop offset="100%" stop-color="#0f1014" stop-opacity="0"/></radialGradient>
   </defs>
   <style>.mono { font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace; }</style>
   <rect width="680" height="240" rx="4" fill="#10100e" mask="url(#smask)"/>
@@ -18,20 +14,20 @@
       <path d="M14 52 V45 H21"/><path d="M115 45 H122 V52"/>
       <path d="M14 188 V195 H21"/><path d="M115 195 H122 V188"/>
     </g>
-    <text x="68" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.5" font-weight="700" letter-spacing="-0.4">PURE .TAS</text>
-    <text x="68" y="140" text-anchor="middle" class="mono" fill="#d4ff00" fill-opacity="0.88" font-size="8.6" font-weight="600" letter-spacing="0.5">100% SELF-HOST</text>
+    <text x="68" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.2" font-weight="700" letter-spacing="-0.4">PURE .TAS</text>
+    <text x="68" y="140" text-anchor="middle" class="mono" fill="#d4ff00" fill-opacity="0.90" font-size="8.4" font-weight="600" letter-spacing="0.4">0% LLVM · SELF-HOST</text>
     <text x="10" y="29" class="mono" fill="#b2b8c4" font-size="7.2" letter-spacing="0.6">01A</text>
     <text x="126" y="236" text-anchor="end" class="mono" fill="#d8b062" font-size="7.0" letter-spacing="0.5">VER0.114.514.3</text>
   </g>
   <g>
     <rect x="140" y="35" width="128" height="170" rx="3" fill="url(#fbg)"/>
     <rect x="140" y="35" width="128" height="170" rx="3" fill="url(#sp1)"/>
-    <g stroke="#00e5ff" stroke-opacity="0.52" stroke-width="1" fill="none">
+    <g stroke="#ff4571" stroke-opacity="0.52" stroke-width="1" fill="none">
       <path d="M150 52 V45 H157"/><path d="M251 45 H258 V52"/>
       <path d="M150 188 V195 H157"/><path d="M251 195 H258 V188"/>
     </g>
-    <text x="204" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.5" font-weight="700" letter-spacing="-0.4">0% LLVM</text>
-    <text x="204" y="140" text-anchor="middle" class="mono" fill="#00e5ff" fill-opacity="0.88" font-size="8.6" font-weight="600" letter-spacing="0.5">ZERO C / LINKER</text>
+    <text x="204" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.2" font-weight="700" letter-spacing="-0.4">2.60× Bld</text>
+    <text x="204" y="140" text-anchor="middle" class="mono" fill="#ff4571" fill-opacity="0.90" font-size="8.4" font-weight="600" letter-spacing="0.4">LINUX 17/17 GEO</text>
     <text x="146" y="29" class="mono" fill="#b2b8c4" font-size="7.2" letter-spacing="0.6">02A</text>
     <text x="262" y="236" text-anchor="end" class="mono" fill="#d8b062" font-size="7.0" letter-spacing="0.5">VER0.114.514.3</text>
   </g>
@@ -42,8 +38,8 @@
       <path d="M286 52 V45 H293"/><path d="M387 45 H394 V52"/>
       <path d="M286 188 V195 H293"/><path d="M387 195 H394 V188"/>
     </g>
-    <text x="340" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.5" font-weight="700" letter-spacing="-0.4">1.31× Gr</text>
-    <text x="340" y="140" text-anchor="middle" class="mono" fill="#d4ff00" fill-opacity="0.88" font-size="8.6" font-weight="600" letter-spacing="0.5">LINUX 17/17 GEO</text>
+    <text x="340" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.2" font-weight="700" letter-spacing="-0.4">2.19× Bld</text>
+    <text x="340" y="140" text-anchor="middle" class="mono" fill="#d4ff00" fill-opacity="0.90" font-size="8.4" font-weight="600" letter-spacing="0.4">M5 PRO 17/17 GEO</text>
     <text x="282" y="29" class="mono" fill="#b2b8c4" font-size="7.2" letter-spacing="0.6">03A</text>
     <text x="398" y="236" text-anchor="end" class="mono" fill="#d8b062" font-size="7.0" letter-spacing="0.5">VER0.114.514.3</text>
   </g>
@@ -54,8 +50,8 @@
       <path d="M422 52 V45 H429"/><path d="M523 45 H530 V52"/>
       <path d="M422 188 V195 H429"/><path d="M523 195 H530 V188"/>
     </g>
-    <text x="476" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.5" font-weight="700" letter-spacing="-0.4">1.29× Gr</text>
-    <text x="476" y="140" text-anchor="middle" class="mono" fill="#00e5ff" fill-opacity="0.88" font-size="8.6" font-weight="600" letter-spacing="0.5">M5 PRO 16/17</text>
+    <text x="476" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.2" font-weight="700" letter-spacing="-0.4">125.2ms</text>
+    <text x="476" y="140" text-anchor="middle" class="mono" fill="#00e5ff" fill-opacity="0.90" font-size="8.4" font-weight="600" letter-spacing="0.4">MAC SELF-HOST</text>
     <text x="418" y="29" class="mono" fill="#b2b8c4" font-size="7.2" letter-spacing="0.6">04A</text>
     <text x="534" y="236" text-anchor="end" class="mono" fill="#d8b062" font-size="7.0" letter-spacing="0.5">VER0.114.514.3</text>
   </g>
@@ -66,8 +62,8 @@
       <path d="M558 52 V45 H565"/><path d="M659 45 H666 V52"/>
       <path d="M558 188 V195 H565"/><path d="M659 195 H666 V188"/>
     </g>
-    <text x="612" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.5" font-weight="700" letter-spacing="-0.4">125.2ms</text>
-    <text x="612" y="140" text-anchor="middle" class="mono" fill="#d4ff00" fill-opacity="0.88" font-size="8.6" font-weight="600" letter-spacing="0.5">MAC SELF-HOST</text>
+    <text x="612" y="118" text-anchor="middle" class="mono" fill="#f4f5f8" font-size="18.2" font-weight="700" letter-spacing="-0.4">547 KiB</text>
+    <text x="612" y="140" text-anchor="middle" class="mono" fill="#d4ff00" fill-opacity="0.90" font-size="8.4" font-weight="600" letter-spacing="0.4">85× &lt; BLOOD</text>
     <text x="554" y="29" class="mono" fill="#b2b8c4" font-size="7.2" letter-spacing="0.6">05A</text>
     <text x="670" y="236" text-anchor="end" class="mono" fill="#d8b062" font-size="7.0" letter-spacing="0.5">VER0.114.514.3</text>
   </g>

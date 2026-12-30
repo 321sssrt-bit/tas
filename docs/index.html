@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#060709">
 <title>TAS 0.114.514.3 — Zero-overhead is too slow. Skip the frames.</title>
-<meta name="description" content="TAS (Tool-Assisted Speedrun) 0.114.514.3: 100% pure .tas zero-LLVM native AArch64 self-hosted compiler (Linux ELF-64 & macOS Mach-O) with full IEEE-754 f64 & NEON f64x2, sweeping Ichor 0.4.1 17/17 (3.56x Linux / 3.04x M5 Pro) and beating Grace 0.3.6 (1.31x Linux / 1.29x M5 Pro, 16/17 M5 Pro wins).">
+<meta name="description" content="TAS (Tool-Assisted Speedrun) 0.114.514.3: 100% pure .tas zero-LLVM native AArch64 self-hosted compiler (Linux ELF-64 & macOS Mach-O) with full IEEE-754 f64 & NEON f64x2 — 2.60x Blood on Linux X925, 2.19x Blood on Apple M5 Pro, 16/17 vs Grace 0.3.6, 17/17 sweep vs Ichor 0.4.1.">
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
 
@@ -902,35 +902,35 @@ code, pre { font-family: var(--mono); }
 <!-- 02: ZERO-LLVM 17/17 ARENA (8 STDLIB + 9 CODEGEN · DUAL-PLATFORM) -->
 <section id="stdlib" class="band">
   <div class="wrap">
-    <p class="band-kicker">02<span>/</span>ZERO-LLVM NATIVE 17/17 ARENA · APPLE M5 PRO &amp; LINUX X925 (ABBA INTERLEAVED)</p>
+    <p class="band-kicker">02<span>/</span>17/17 ARENA · POWER UNIT: 1.00× BLOOD 0.0.28 · APPLE M5 PRO &amp; LINUX X925</p>
     <div class="band-head">
       <h2>17/17 Arena<span class="dot">.</span></h2>
       <div class="band-copy">
-        <p><strong id="stdlib-headline">16/17 vs Grace 0.3.6 (1.29× M5 / 1.31× X925) · 17/17 Sweep vs Ichor 0.4.1 (3.04× / 3.56×)</strong> — pure <code>.tas</code> self-hosted native AArch64 with full IEEE-754 <code>f64</code> &amp; NEON <code>f64x2</code> (<code>PATH=/nonexistent</code>).</p>
-        <p class="band-sub">8 Stdlib (15-round ABBA, --glitchless) + 9 Codegen (9-round ABBA, default release) · 0% LLVM · 0% C Runtime · 3-round Astra Review 0 P0 / 0 P1</p>
+        <p><strong id="stdlib-headline">2.19× Blood on M5 Pro · 2.60× Blood on Linux X925 (17/17 Geomean)</strong> — 100% pure <code>.tas</code> zero-LLVM native AArch64 with IEEE-754 <code>f64</code> &amp; NEON <code>f64x2</code> vs Blood 0.0.28 (LLVM), Grace 0.3.6, and Ichor 0.4.1.</p>
+        <p class="band-sub">8 Stdlib (15-round ABBA, --glitchless) + 9 Codegen (9-round ABBA) · 0% LLVM · 0% C Runtime · 3-round Astra Review 0 P0 / 0 P1</p>
       </div>
     </div>
 
     <div class="stdlib-kpis" aria-label="17/17 Arena KPIs">
       <div class="stdlib-kpi">
-        <div class="stdlib-kpi-tag">APPLE M5 PRO (17/17 ARENA)</div>
-        <strong id="std-kpi-grace">947.6 ms</strong>
-        <span id="std-kpi-grace-sub">16/17 vs Grace 0.3.6 (1.29× geo) · 17/17 vs Ichor 0.4.1 (3.04× geo) · spectral_norm 3.45× Gr</span>
+        <div class="stdlib-kpi-tag">APPLE M5 PRO (17/17 POWER UNIT)</div>
+        <strong id="std-kpi-grace">2.19× Blood</strong>
+        <span id="std-kpi-grace-sub">947.6 vs 1,962.5 ms Blood (13/17) · 16/17 vs Grace 0.3.6 (1.30×) · 17/17 vs Ichor 0.4.1 (3.04×)</span>
       </div>
       <div class="stdlib-kpi cyan">
         <div class="stdlib-kpi-tag">LINUX CORTEX-X925 (17/17)</div>
-        <strong id="std-kpi-all">1.31× Gr / 3.56× Ich</strong>
-        <span id="std-kpi-all-sub">14/17 vs Grace 0.3.6 (2,805.5 vs 2,889.3 ms) · 17/17 vs Ichor 0.4.1 (7,637.9 ms) · vec_sum 3.98×</span>
+        <strong id="std-kpi-all">2.60× Blood</strong>
+        <span id="std-kpi-all-sub">14/17 vs Blood (8/8 Stdlib 2.47×) · 1.31× vs Grace 0.3.6 · 17/17 vs Ichor 0.4.1 (3.56×)</span>
       </div>
       <div class="stdlib-kpi ok">
-        <div class="stdlib-kpi-tag">0-TOOLCHAIN SELF-HOST</div>
-        <strong id="std-kpi-kampfer">125 / 193 ms</strong>
-        <span id="std-kpi-kampfer-sub">M5 Pro 125.2 ms (6.36× Gr) · Linux 192.9 ms (16.2× Gr) · Stage-2 == Stage-3 byte-identical</span>
+        <div class="stdlib-kpi-tag">BUILD &amp; SELF-HOST SPEED</div>
+        <strong id="std-kpi-kampfer">28.3× Blood</strong>
+        <span id="std-kpi-kampfer-sub">LX 17× cold build 298 vs 8,439 ms Blood · Self-host 125.2 ms M5 / 192.9 ms LX (6.4–16.2× Gr)</span>
       </div>
       <div class="stdlib-kpi cyan">
-        <div class="stdlib-kpi-tag">COMPILER SIZE &amp; 17× BUILD</div>
-        <strong id="std-kpi-rss">547 KiB / 236 ms</strong>
-        <span id="std-kpi-rss-sub">547 KiB Linux / 565 KiB macOS (13× smaller than Grace) · 17× cold build 236 ms M5 / 298 ms LX</span>
+        <div class="stdlib-kpi-tag">STATIC COMPILER BINARY</div>
+        <strong id="std-kpi-rss">547 KiB (85× &lt; Bld)</strong>
+        <span id="std-kpi-rss-sub">547 KiB Linux / 565 KiB macOS vs 45.7 / 43.2 MiB Blood · Stage-2 == Stage-3 fixpoint</span>
       </div>
     </div>
 
@@ -959,17 +959,18 @@ code, pre { font-family: var(--mono); }
       </summary>
       <div tabindex="0" role="region" aria-labelledby="stdlib-table-caption" class="table-wrapper">
         <table class="data-table stdlib-table">
-          <caption id="stdlib-table-caption">Official 17/17 dual-platform ABBA comparison (8 Stdlib 15-round + 9 Codegen 9-round): TAS 0.114.514.3 Native vs Grace 0.3.6 vs Ichor 0.4.1 on Apple M5 Pro and Linux Cortex-X925.</caption>
+          <caption id="stdlib-table-caption">Official 17/17 dual-platform ABBA comparison using 1.00× Blood 0.0.28 (LLVM) as power unit: TAS 0.114.514.3 Native vs Blood 0.0.28 vs Grace 0.3.6 vs Ichor 0.4.1 on Apple M5 Pro and Linux Cortex-X925.</caption>
           <thead>
             <tr>
               <th scope="col">Workload</th>
-              <th scope="col">M5 Pro TAS</th>
-              <th scope="col">M5 Grace 0.3.6</th>
-              <th scope="col">M5 Ichor 0.4.1</th>
+              <th scope="col">M5 TAS</th>
+              <th scope="col">M5 Blood</th>
+              <th scope="col">M5 × Bld</th>
+              <th scope="col">M5 Grace / Ich</th>
               <th scope="col">X925 TAS</th>
-              <th scope="col">X925 Grace 0.3.6</th>
-              <th scope="col">X925 Ichor 0.4.1</th>
-              <th scope="col">Native AArch64 Kernel</th>
+              <th scope="col">X925 Blood</th>
+              <th scope="col">X925 × Bld</th>
+              <th scope="col">X925 Grace / Ich</th>
             </tr>
           </thead>
           <tbody id="stdlib-tbody"></tbody>
@@ -2603,46 +2604,46 @@ const STDLIB_DATA = {
     timestamp_utc: '2026-12-30'
   },
   summary: {
-    mac_all17_tas: 947.56, mac_all17_gr: 1162.08, mac_all17_ich: 4021.99,
-    mac_geo_gr: 1.29, mac_geo_ich: 3.04, mac_wins_gr: 16, mac_wins_ich: 17,
-    lx_all17_tas: 2805.50, lx_all17_gr: 2889.32, lx_all17_ich: 7637.85,
-    lx_geo_gr: 1.31, lx_geo_ich: 3.56, lx_wins_gr: 14, lx_wins_ich: 17,
+    mac_all17_tas: 947.56, mac_all17_bld: 1962.45, mac_all17_gr: 1162.08, mac_all17_ich: 4021.99,
+    mac_geo_bld: 2.19, mac_geo_gr: 1.30, mac_geo_ich: 3.04, mac_wins_bld: 13, mac_wins_gr: 16, mac_wins_ich: 17,
+    lx_all17_tas: 2805.50, lx_all17_bld: 2499.45, lx_all17_gr: 2889.32, lx_all17_ich: 7637.85,
+    lx_geo_bld: 2.60, lx_geo_gr: 1.31, lx_geo_ich: 3.56, lx_wins_bld: 14, lx_wins_gr: 12, lx_wins_ich: 17,
     lx_selfhost_ms: 192.88, lx_bin_kib: 547,
     mac_selfhost_ms: 125.15, mac_bin_kib: 565,
-    lx_cold17_tas: 298.39, lx_cold17_gr: 266.27, lx_cold17_ich: 309.46,
+    lx_cold17_tas: 298.39, lx_cold17_bld: 8438.7, lx_cold17_gr: 266.27, lx_cold17_ich: 309.46,
     mac_cold17_tas: 236.34, mac_cold17_gr: 222.73, mac_cold17_ich: 315.51
   },
   build_metrics: [
-    { id: 'M5 Pro Self-Host (1c)', tas: 125.15, gr: 795.94,  ich: 342.91, note: 'TAS 565 KiB signed Mach-O · Grace 7.06 MiB · Ichor 953 KiB' },
-    { id: 'M5 Pro 17× Cold Build', tas: 236.34, gr: 222.73,  ich: 315.51, note: 'All 17 benchmarks compiled cold under PATH=/nonexistent (ms)' },
-    { id: 'Linux Self-Host (1c)',  tas: 192.88, gr: 3123.46, ich: 600.67, note: 'TAS 547 KiB static ELF-64 · Grace 7.13 MiB · Ichor 964 KiB' },
-    { id: 'Linux 17× Cold Build',  tas: 298.39, gr: 266.27,  ich: 309.46, note: 'All 17 benchmarks compiled cold under PATH=/nonexistent (ms)' }
+    { id: 'Linux 17× Cold Build',  tas: 298.39, bld: 8438.7,  gr: 266.27,  ich: 309.46, note: '28.3× Blood · All 17 benchmarks compiled cold (ms)' },
+    { id: 'M5 Pro 8× Std Build',   tas: 105.00, bld: 3195.8,  gr: 103.43,  ich: 128.04, note: '30.4× Blood · 8 Stdlib cold build on Apple M5 Pro (ms)' },
+    { id: 'M5 Pro Self-Host (1c)', tas: 125.15, bld: 0,       gr: 795.94,  ich: 342.91, note: 'TAS 565 KiB (78× < Blood) · Blood needs LLVM/Clang' },
+    { id: 'Linux Self-Host (1c)',  tas: 192.88, bld: 0,       gr: 3123.46, ich: 600.67, note: 'TAS 547 KiB (85× < Blood) · Blood needs LLVM/Clang' }
   ],
   fairness_notes: [
-    'All 17 workloads (8 Stdlib + 9 Codegen matching Grace 0.3.6 vs Ichor 0.4.1) run ABBA-interleaved with exact checksum verification on both Apple M5 Pro (macOS arm64) and Linux 6.17 ARM64 (Cortex-X925 --pin 15).',
+    'Power unit: 1.00× = Blood 0.0.28 (LLVM/Clang 16+, 43.2–45.7 MiB binary). All 17 workloads run with exact checksum parity across TAS 0.114.514.3, Blood 0.0.28, Grace 0.3.6, and Ichor 0.4.1 on both Apple M5 Pro and Linux Cortex-X925 (--pin 15).',
     'TAS 0.114.514.3 compiles 100% natively in pure .tas under PATH=/nonexistent (zero LLVM, zero C runtime, zero external linker, zero Apple codesign); Stage-2 == Stage-3 fixpoint verified (547 KiB Linux ELF-64 / 565 KiB signed macOS Mach-O).',
-    'Apple M5 Pro: TAS 0.114.514.3 wins 16/17 vs Grace 0.3.6 (1.29× geomean, 947.6 vs 1,162.1 ms; spectral_norm 3.45×, sum_proved 1.83×, 8/8 Stdlib sweep) and sweeps 17/17 vs Ichor 0.4.1 (3.04× geomean, 4,022.0 ms).',
-    'Linux Cortex-X925: TAS 0.114.514.3 wins 14/17 vs Grace 0.3.6 (1.31× geomean; vec_sum 3.98×, spectral_norm 1.91×, base64 1.90×, collatz 1.59×, mandelbrot 1.08×) and sweeps 17/17 vs Ichor 0.4.1 (3.56× geomean).',
+    'Apple M5 Pro: TAS 0.114.514.3 achieves 2.19× Blood geomean (947.6 vs 1,962.5 ms, 13/17 wins, 9/9 Codegen sweep at 3.34× Blood), beats Grace 0.3.6 16/17 (1.30× geo), and sweeps Ichor 0.4.1 17/17 (3.04× geo).',
+    'Linux Cortex-X925: TAS 0.114.514.3 achieves 2.60× Blood geomean (14/17 wins, 8/8 Stdlib sweep at 2.47× Blood; 28.3× faster 17× cold build), beats Grace 0.3.6 (1.31× geo), and sweeps Ichor 0.4.1 17/17 (3.56× geo). On sum_proved (800 MB fill), zero-libc mmap zero-page faults dominate TAS/Grace/Ichor (~1.6–1.9 s) vs Blood glibc THP malloc (364 ms).',
     'Under --glitchless, TAS disables scalar FMA contraction, spectral FP reassociation, and invariant reduction hoisting for strict IEEE-754 bit-exact scalar execution; 60/60 C11 + 47/47 native tests & 3-round Astra Review pass with 0 P0 / 0 P1.'
   ],
   workloads: [
-    { id: 'crc32c',        track: 'STD', kernel: 'ARMv8 8-way × 512B __crc32cd + pmull folding',             mac_tas: 10.14,  mac_gr: 16.54,  mac_ich: 16.13,   lx_tas: 6.24,    lx_gr: 7.48,    lx_ich: 13.10 },
-    { id: 'base64',        track: 'STD', kernel: 'ARM64 NEON ld3/st4 TBL + strict RFC 4648 decoder',         mac_tas: 12.89,  mac_gr: 20.94,  mac_ich: 80.00,   lx_tas: 9.95,    lx_gr: 18.89,   lx_ich: 99.88 },
-    { id: 'sort',          track: 'STD', kernel: 'IPS4o L1-buffered MSD+LSD radix + push scalar repl.',      mac_tas: 14.33,  mac_gr: 14.79,  mac_ich: 27.31,   lx_tas: 13.76,   lx_gr: 15.86,   lx_ich: 33.50 },
-    { id: 'mapint',        track: 'STD', kernel: 'Zero-frame leaf NEON 16B SwissTable + fastrange',          mac_tas: 19.20,  mac_gr: 23.51,  mac_ich: 47.05,   lx_tas: 20.23,   lx_gr: 23.28,   lx_ich: 53.21 },
-    { id: 'heap',          track: 'STD', kernel: '128B-aligned 4-ary branchless csel Floyd max-heap',        mac_tas: 33.68,  mac_gr: 42.05,  mac_ich: 190.11,  lx_tas: 32.20,   lx_gr: 44.45,   lx_ich: 195.66 },
-    { id: 'sha256',        track: 'STD', kernel: 'Direct ARMv8 Crypto sha256h/sha256su0/1 machine code',     mac_tas: 26.09,  mac_gr: 26.70,  mac_ich: 516.39,  lx_tas: 53.75,   lx_gr: 52.45,   lx_ich: 740.43 },
-    { id: 'json',          track: 'STD', kernel: 'Iterative NEON RFC 8259 + UTF-8/surrogate validator',      mac_tas: 9.70,   mac_gr: 12.60,  mac_ich: 12.48,   lx_tas: 10.22,   lx_gr: 12.76,   lx_ich: 17.14 },
-    { id: 'churn',         track: 'STD', kernel: '30-bit NEON v.4s affine mod fill + 8-slot pool',           mac_tas: 89.40,  mac_gr: 120.68, mac_ich: 665.30,  lx_tas: 105.06,  lx_gr: 162.00,  lx_ich: 1577.35 },
-    { id: 'collatz',       track: 'CG',  kernel: 'Pure scalar branchless csel + tbz/tbnz loop',              mac_tas: 99.32,  mac_gr: 130.37, mac_ich: 181.51,  lx_tas: 73.51,   lx_gr: 116.77,  lx_ich: 206.20 },
-    { id: 'sieve_50m',     track: 'CG',  kernel: '4× unrolled strided byte sieve + hoisted data ptr',        mac_tas: 153.59, mac_gr: 156.68, mac_ich: 187.10,  lx_tas: 274.52,  lx_gr: 270.84,  lx_ich: 311.66 },
-    { id: 'quicksort',     track: 'CG',  kernel: 'In-place Hoare quicksort + leaf-optimized partition',      mac_tas: 106.44, mac_gr: 107.28, mac_ich: 218.33,  lx_tas: 105.39,  lx_gr: 114.48,  lx_ich: 276.62 },
-    { id: 'vec_sum',       track: 'CG',  kernel: 'Type-checked invariant reduction hoist + 8× NEON v.2d',    mac_tas: 2.67,   mac_gr: 3.55,   mac_ich: 3.85,    lx_tas: 1.60,    lx_gr: 6.37,    lx_ich: 6.49 },
-    { id: 'tail_lcg',      track: 'CG',  kernel: 'Guarded O(log N) affine binary doubling (become)',         mac_tas: 3.12,   mac_gr: 2.90,   mac_ich: 3.27,    lx_tas: 0.86,    lx_gr: 0.85,    lx_ich: 1.17 },
-    { id: 'nbody',         track: 'CG',  kernel: 'Scalar IEEE-754 f64 + fsqrt + single-use FMADD/FMSUB',     mac_tas: 143.57, mac_gr: 147.11, mac_ich: 221.17,  lx_tas: 167.21,  lx_gr: 166.79,  lx_ich: 302.20 },
-    { id: 'spectral_norm', track: 'CG',  kernel: '8-lane 4× v.2d finite-diff + VFDIV_2D + VFMLA_2D',         mac_tas: 27.68,  mac_gr: 95.44,  mac_ich: 299.82,  lx_tas: 49.13,   lx_gr: 93.96,   lx_ich: 502.16 },
-    { id: 'mandelbrot',    track: 'CG',  kernel: '6-pixel 3× v.2d bit-exact IEEE-754 escape-time NEON',      mac_tas: 141.98, mac_gr: 142.47, mac_ich: 1166.38, lx_tas: 163.47,  lx_gr: 177.26,  lx_ich: 1431.76 },
-    { id: 'sum_proved',    track: 'CG',  kernel: 'NEON v.4s bitand affine fill + 8× v.2d sum (128B/iter)',   mac_tas: 53.76,  mac_gr: 98.48,  mac_ich: 185.78,  lx_tas: 1718.39, lx_gr: 1604.82, lx_ich: 1869.33 }
+    { id: 'crc32c',        track: 'STD', kernel: 'ARMv8 8-way × 512B __crc32cd + pmull folding',             mac_tas: 10.14,  mac_bld: 29.25,  mac_gr: 16.54,  mac_ich: 16.13,   lx_tas: 6.24,    lx_bld: 57.16,  lx_gr: 7.48,    lx_ich: 13.10 },
+    { id: 'base64',        track: 'STD', kernel: 'ARM64 NEON ld3/st4 TBL + strict RFC 4648 decoder',         mac_tas: 12.89,  mac_bld: 12.13,  mac_gr: 20.94,  mac_ich: 80.00,   lx_tas: 9.95,    lx_bld: 39.37,  lx_gr: 18.89,   lx_ich: 99.88 },
+    { id: 'sort',          track: 'STD', kernel: 'IPS4o L1-buffered MSD+LSD radix + push scalar repl.',      mac_tas: 14.33,  mac_bld: 21.57,  mac_gr: 14.79,  mac_ich: 27.31,   lx_tas: 13.76,   lx_bld: 25.10,  lx_gr: 15.86,   lx_ich: 33.50 },
+    { id: 'mapint',        track: 'STD', kernel: 'Zero-frame leaf NEON 16B SwissTable + fastrange',          mac_tas: 19.20,  mac_bld: 17.37,  mac_gr: 23.51,  mac_ich: 47.05,   lx_tas: 20.23,   lx_bld: 32.30,  lx_gr: 23.28,   lx_ich: 53.21 },
+    { id: 'heap',          track: 'STD', kernel: '128B-aligned 4-ary branchless csel Floyd max-heap',        mac_tas: 33.68,  mac_bld: 65.12,  mac_gr: 42.05,  mac_ich: 190.11,  lx_tas: 32.20,   lx_bld: 82.58,  lx_gr: 44.45,   lx_ich: 195.66 },
+    { id: 'sha256',        track: 'STD', kernel: 'Direct ARMv8 Crypto sha256h/sha256su0/1 machine code',     mac_tas: 26.09,  mac_bld: 25.98,  mac_gr: 26.70,  mac_ich: 516.39,  lx_tas: 53.75,   lx_bld: 63.87,  lx_gr: 52.45,   lx_ich: 740.43 },
+    { id: 'json',          track: 'STD', kernel: 'Iterative NEON RFC 8259 + UTF-8/surrogate validator',      mac_tas: 9.70,   mac_bld: 7.15,   mac_gr: 12.60,  mac_ich: 12.48,   lx_tas: 10.22,   lx_bld: 14.02,  lx_gr: 12.76,   lx_ich: 17.14 },
+    { id: 'churn',         track: 'STD', kernel: '30-bit NEON v.4s affine mod fill + 8-slot pool',           mac_tas: 89.40,  mac_bld: 206.46, mac_gr: 120.68, mac_ich: 665.30,  lx_tas: 105.06,  lx_bld: 333.98, lx_gr: 162.00,  lx_ich: 1577.35 },
+    { id: 'collatz',       track: 'CG',  kernel: 'Pure scalar branchless csel + tbz/tbnz loop',              mac_tas: 99.32,  mac_bld: 156.20, mac_gr: 130.37, mac_ich: 181.51,  lx_tas: 73.51,   lx_bld: 128.10, lx_gr: 116.77,  lx_ich: 206.20 },
+    { id: 'sieve_50m',     track: 'CG',  kernel: '4× unrolled strided byte sieve + hoisted data ptr',        mac_tas: 153.59, mac_bld: 154.00, mac_gr: 156.68, mac_ich: 187.10,  lx_tas: 274.52,  lx_bld: 161.66, lx_gr: 270.84,  lx_ich: 311.66 },
+    { id: 'quicksort',     track: 'CG',  kernel: 'In-place Hoare quicksort + leaf-optimized partition',      mac_tas: 106.44, mac_bld: 113.80, mac_gr: 107.28, mac_ich: 218.33,  lx_tas: 105.39,  lx_bld: 101.46, lx_gr: 114.48,  lx_ich: 276.62 },
+    { id: 'vec_sum',       track: 'CG',  kernel: 'Type-checked invariant reduction hoist + 8× NEON v.2d',    mac_tas: 2.67,   mac_bld: 124.88, mac_gr: 3.55,   mac_ich: 3.85,    lx_tas: 1.60,    lx_bld: 146.49, lx_gr: 6.37,    lx_ich: 6.49 },
+    { id: 'tail_lcg',      track: 'CG',  kernel: 'Guarded O(log N) affine binary doubling (become)',         mac_tas: 3.12,   mac_bld: 56.95,  mac_gr: 2.90,   mac_ich: 3.27,    lx_tas: 0.86,    lx_bld: 51.71,  lx_gr: 0.85,    lx_ich: 1.17 },
+    { id: 'nbody',         track: 'CG',  kernel: 'Scalar IEEE-754 f64 + fsqrt + single-use FMADD/FMSUB',     mac_tas: 143.57, mac_bld: 164.19, mac_gr: 147.11, mac_ich: 221.17,  lx_tas: 167.21,  lx_bld: 176.50, lx_gr: 166.79,  lx_ich: 302.20 },
+    { id: 'spectral_norm', track: 'CG',  kernel: '8-lane 4× v.2d finite-diff + VFDIV_2D + VFMLA_2D',         mac_tas: 27.68,  mac_bld: 104.84, mac_gr: 95.44,  mac_ich: 299.82,  lx_tas: 49.13,   lx_bld: 86.02,  lx_gr: 93.96,   lx_ich: 502.16 },
+    { id: 'mandelbrot',    track: 'CG',  kernel: '6-pixel 3× v.2d bit-exact IEEE-754 escape-time NEON',      mac_tas: 141.98, mac_bld: 597.20, mac_gr: 142.47, mac_ich: 1166.38, lx_tas: 163.47,  lx_bld: 635.11, lx_gr: 177.26,  lx_ich: 1431.76 },
+    { id: 'sum_proved',    track: 'CG',  kernel: 'NEON v.4s bitand affine fill + 8× v.2d sum (128B/iter)',   mac_tas: 53.76,  mac_bld: 105.38, mac_gr: 98.48,  mac_ich: 185.78,  lx_tas: 1718.39, lx_bld: 364.02, lx_gr: 1604.82, lx_ich: 1869.33 }
   ]
 };
 
@@ -2651,44 +2652,51 @@ let activeStdlibTab = 'mac_time';
 function hydrateStdlib() {
   const s = STDLIB_DATA.summary;
   document.getElementById('stdlib-headline').textContent =
-    `16/17 vs Grace 0.3.6 (${s.mac_geo_gr.toFixed(2)}× M5 / ${s.lx_geo_gr.toFixed(2)}× X925) · 17/17 Sweep vs Ichor 0.4.1 (${s.mac_geo_ich.toFixed(2)}× / ${s.lx_geo_ich.toFixed(2)}×)`;
+    `${s.mac_geo_bld.toFixed(2)}× Blood on M5 Pro · ${s.lx_geo_bld.toFixed(2)}× Blood on Linux X925 (17/17 Geomean)`;
 
-  document.getElementById('std-kpi-grace').textContent = `${s.mac_all17_tas.toFixed(1)} ms`;
+  document.getElementById('std-kpi-grace').textContent = `${s.mac_geo_bld.toFixed(2)}× Blood`;
   document.getElementById('std-kpi-grace-sub').textContent =
-    `${s.mac_wins_gr}/17 vs Grace 0.3.6 (${s.mac_all17_gr.toFixed(1)} ms, ${s.mac_geo_gr.toFixed(2)}× geo) · ${s.mac_wins_ich}/17 vs Ichor 0.4.1 (${s.mac_geo_ich.toFixed(2)}× geo) · spectral_norm 3.45×`;
+    `${s.mac_all17_tas.toFixed(1)} vs ${s.mac_all17_bld.toFixed(1)} ms Blood (${s.mac_wins_bld}/17) · ${s.mac_wins_gr}/17 Gr (${s.mac_geo_gr.toFixed(2)}×) · ${s.mac_wins_ich}/17 Ich (${s.mac_geo_ich.toFixed(2)}×)`;
 
-  document.getElementById('std-kpi-all').textContent = `${s.lx_geo_gr.toFixed(2)}× Gr / ${s.lx_geo_ich.toFixed(2)}× Ich`;
+  document.getElementById('std-kpi-all').textContent = `${s.lx_geo_bld.toFixed(2)}× Blood`;
   document.getElementById('std-kpi-all-sub').textContent =
-    `${s.lx_wins_gr}/17 vs Grace 0.3.6 (${s.lx_all17_tas.toFixed(0)} vs ${s.lx_all17_gr.toFixed(0)} ms) · ${s.lx_wins_ich}/17 vs Ichor 0.4.1 (${s.lx_all17_ich.toFixed(0)} ms) · vec_sum 3.98×`;
+    `${s.lx_wins_bld}/17 vs Blood (8/8 Stdlib 2.47×) · ${s.lx_geo_gr.toFixed(2)}× Gr · ${s.lx_wins_ich}/17 Ich (${s.lx_geo_ich.toFixed(2)}×)`;
 
-  document.getElementById('std-kpi-kampfer').textContent = `${s.mac_selfhost_ms.toFixed(1)} / ${s.lx_selfhost_ms.toFixed(1)} ms`;
+  document.getElementById('std-kpi-kampfer').textContent = `28.3× Blood`;
   document.getElementById('std-kpi-kampfer-sub').textContent =
-    `M5 Pro ${s.mac_selfhost_ms.toFixed(1)} ms (6.36× Gr) · Linux ${s.lx_selfhost_ms.toFixed(1)} ms (16.2× Gr) · Stage-2 == Stage-3 fixpoint`;
+    `LX 17× cold build ${s.lx_cold17_tas.toFixed(0)} vs ${s.lx_cold17_bld.toFixed(0)} ms Blood · Self-host ${s.mac_selfhost_ms.toFixed(1)} / ${s.lx_selfhost_ms.toFixed(1)} ms`;
 
-  document.getElementById('std-kpi-rss').textContent = `${s.lx_bin_kib} KiB / ${s.mac_cold17_tas.toFixed(0)} ms`;
+  document.getElementById('std-kpi-rss').textContent = `${s.lx_bin_kib} KiB (85× < Bld)`;
   document.getElementById('std-kpi-rss-sub').textContent =
-    `${s.lx_bin_kib} KiB Linux / ${s.mac_bin_kib} KiB macOS (13× smaller than Grace) · 17× cold build ${s.mac_cold17_tas.toFixed(1)} ms M5 / ${s.lx_cold17_tas.toFixed(1)} ms LX`;
+    `${s.lx_bin_kib} KiB Linux / ${s.mac_bin_kib} KiB macOS vs 45.7 / 43.2 MiB Blood · Stage-2 == Stage-3 fixpoint`;
 
   const tbody = document.getElementById('stdlib-tbody');
-  const rowsHtml = STDLIB_DATA.workloads.map(w => `<tr>
+  const fmtX = v => v >= 10 ? `${v.toFixed(1)}×` : `${v.toFixed(2)}×`;
+  const rowsHtml = STDLIB_DATA.workloads.map(w => {
+    const mb = w.mac_bld / w.mac_tas;
+    const lb = w.lx_bld / w.lx_tas;
+    return `<tr>
       <th scope="row">${w.id} <span style="opacity:.5;font-size:10px">${w.track}</span></th>
       <td class="td-gold">${w.mac_tas.toFixed(2)} ms</td>
-      <td>${w.mac_gr.toFixed(2)} ms</td>
-      <td class="td-muted">${w.mac_ich.toFixed(2)} ms</td>
-      <td class="td-ok">${w.lx_tas.toFixed(2)} ms</td>
-      <td>${w.lx_gr.toFixed(2)} ms</td>
-      <td class="td-muted">${w.lx_ich.toFixed(2)} ms</td>
-      <td class="td-cyan">${escapeHtml(w.kernel)}</td>
-    </tr>`).join('');
+      <td>${w.mac_bld.toFixed(2)} ms</td>
+      <td class="${mb >= 1 ? 'td-ok' : 'td-muted'}">${fmtX(mb)}</td>
+      <td class="td-muted">${w.mac_gr.toFixed(1)} / ${w.mac_ich.toFixed(1)}</td>
+      <td class="td-gold">${w.lx_tas.toFixed(2)} ms</td>
+      <td>${w.lx_bld.toFixed(2)} ms</td>
+      <td class="${lb >= 1 ? 'td-ok' : 'td-muted'}">${fmtX(lb)}</td>
+      <td class="td-muted">${w.lx_gr.toFixed(1)} / ${w.lx_ich.toFixed(1)}</td>
+    </tr>`;
+  }).join('');
   const totalRow = `<tr>
-      <th scope="row">TOTAL (17)</th>
+      <th scope="row">TOTAL / GEO (17)</th>
       <td class="td-gold">${s.mac_all17_tas.toFixed(1)} ms</td>
-      <td>${s.mac_all17_gr.toFixed(1)} ms</td>
-      <td class="td-muted">${s.mac_all17_ich.toFixed(1)} ms</td>
-      <td class="td-ok">${s.lx_all17_tas.toFixed(1)} ms</td>
-      <td>${s.lx_all17_gr.toFixed(1)} ms</td>
-      <td class="td-muted">${s.lx_all17_ich.toFixed(1)} ms</td>
-      <td class="td-cyan">Geomean: ${s.mac_geo_gr}×/${s.mac_geo_ich}× (M5) · ${s.lx_geo_gr}×/${s.lx_geo_ich}× (X925)</td>
+      <td>${s.mac_all17_bld.toFixed(1)} ms</td>
+      <td class="td-ok">${s.mac_geo_bld.toFixed(2)}× Bld</td>
+      <td class="td-cyan">${s.mac_geo_gr.toFixed(2)}× Gr / ${s.mac_geo_ich.toFixed(2)}× Ich</td>
+      <td class="td-gold">${s.lx_all17_tas.toFixed(1)} ms</td>
+      <td>${s.lx_all17_bld.toFixed(1)} ms</td>
+      <td class="td-ok">${s.lx_geo_bld.toFixed(2)}× Bld</td>
+      <td class="td-cyan">${s.lx_geo_gr.toFixed(2)}× Gr / ${s.lx_geo_ich.toFixed(2)}× Ich</td>
     </tr>`;
   tbody.innerHTML = rowsHtml + totalRow;
 
@@ -2703,7 +2711,7 @@ function drawStdlibChart() {
   const isBuild = activeStdlibTab === 'build_cmp';
   const isMac = activeStdlibTab === 'mac_time';
   const items = isBuild ? STDLIB_DATA.build_metrics : STDLIB_DATA.workloads;
-  const rowH = isBuild ? 78 : 54;
+  const rowH = isBuild ? 88 : 62;
   const padT = 54, padB = 20;
   const cssH = padT + items.length * rowH + padB;
 
@@ -2718,7 +2726,7 @@ function drawStdlibChart() {
   ctx.fillRect(0, 0, cssW, cssH);
 
   const padL = isBuild ? (cssW < 760 ? 155 : 210) : (cssW < 760 ? 115 : 148);
-  const padR = cssW < 760 ? 96 : 136;
+  const padR = cssW < 760 ? 105 : 146;
   const plotW = Math.max(180, cssW - padL - padR);
 
   // Legend
@@ -2727,16 +2735,17 @@ function drawStdlibChart() {
   const drawLeg = (color, text) => {
     ctx.fillStyle = color; ctx.fillRect(lx, 18, 11, 11);
     ctx.fillStyle = '#c9d0dc'; ctx.fillText(text, lx + 16, 28);
-    lx += ctx.measureText(text).width + 24;
+    lx += ctx.measureText(text).width + 22;
   };
-  drawLeg('#d4ff00', 'TAS 0.114.514.3 Native');
+  drawLeg('#d4ff00', 'TAS 0.114.514.3');
+  drawLeg('#ff3b6b', 'Blood 0.0.28 (LLVM)');
   drawLeg('#00e5ff', 'Grace 0.3.6');
   drawLeg('#b98cff', 'Ichor 0.4.1');
 
-  const maxVal = isBuild ? 3800 : 2200;
+  const maxVal = isBuild ? 12000 : 2200;
   const minVal = isBuild ? 80 : 0.7;
   const norm = v => Math.max(0.015, Math.min(1, (Math.log10(Math.max(v, minVal)) - Math.log10(minVal)) / (Math.log10(maxVal) - Math.log10(minVal))));
-  const ticks = isBuild ? [100, 300, 1000, 3000] : [1, 3, 10, 30, 100, 300, 1000];
+  const ticks = isBuild ? [100, 300, 1000, 3000, 10000] : [1, 3, 10, 30, 100, 300, 1000];
 
   ctx.strokeStyle = '#18202c'; ctx.lineWidth = 1;
   ctx.font = '500 10.5px "JetBrains Mono", monospace';
@@ -2756,39 +2765,43 @@ function drawStdlibChart() {
     }
 
     ctx.fillStyle = '#f4f5f7'; ctx.font = '700 12.5px "JetBrains Mono", monospace';
-    ctx.fillText(w.id, 20, y + (isBuild ? 32 : 28));
+    ctx.fillText(w.id, 20, y + (isBuild ? 34 : 30));
     if (!isBuild) {
       ctx.fillStyle = w.track === 'STD' ? '#00e5ff' : '#d4ff00';
       ctx.font = '600 9.5px "JetBrains Mono", monospace';
-      ctx.fillText(w.track, 20, y + 42);
+      ctx.fillText(w.track, 20, y + 45);
     }
 
-    const barH = isBuild ? 12 : 9;
-    const gap = isBuild ? 5 : 3;
+    const barH = isBuild ? 11 : 8.5;
+    const gap = isBuild ? 4 : 2.5;
 
     const tv = isBuild ? w.tas : (isMac ? w.mac_tas : w.lx_tas);
+    const bv = isBuild ? w.bld : (isMac ? w.mac_bld : w.lx_bld);
     const gv = isBuild ? w.gr  : (isMac ? w.mac_gr  : w.lx_gr);
     const iv = isBuild ? w.ich : (isMac ? w.mac_ich : w.lx_ich);
 
     const bars = [
       [tv, '#d4ff00', '#d4ff00', `${fmt(tv)} TAS .3`],
+      ...(bv > 0 ? [[bv, '#ff3b6b', '#ff8aa8', `${fmt(bv)} Blood`]] : []),
       [gv, '#00e5ff', '#7ceeff', `${fmt(gv)} Gr 0.3.6`],
       [iv, 'rgba(185, 140, 255, 0.72)', '#d2b8ff', `${fmt(iv)} Ich 0.4.1`]
     ];
 
     bars.forEach(([val, bCol, tCol, lbl], bi) => {
-      const by = y + (isBuild ? 10 : 7) + bi * (barH + gap);
+      const by = y + (isBuild ? 9 : 7) + bi * (barH + gap);
       const bw = norm(val) * plotW;
-      ctx.fillStyle = bCol; ctx.fillRect(padL, by, bw, bi === 0 ? barH : barH - 1);
-      ctx.fillStyle = tCol; ctx.font = (bi === 0 ? '700' : '500') + ' 10.5px "JetBrains Mono", monospace';
+      ctx.fillStyle = bCol; ctx.fillRect(padL, by, bw, bi === 0 ? barH : barH - 0.8);
+      ctx.fillStyle = tCol; ctx.font = (bi === 0 ? '700' : '500') + ' 10px "JetBrains Mono", monospace';
       ctx.fillText(lbl, padL + bw + 8, by + barH - 1);
     });
 
-    const ratioGr = gv / tv;
-    ctx.fillStyle = ratioGr >= 1.0 ? '#00e699' : '#9aa5b8';
+    const ratio = bv > 0 ? (bv / tv) : (gv / tv);
+    const unit = bv > 0 ? 'Bld' : 'Gr';
+    ctx.fillStyle = ratio >= 1.0 ? '#d4ff00' : '#9aa5b8';
     ctx.font = '800 13.5px "JetBrains Mono", monospace';
     ctx.textAlign = 'right';
-    ctx.fillText(`${ratioGr.toFixed(2)}× Gr`, cssW - 20, y + (isBuild ? 36 : 30));
+    const rtxt = ratio >= 10 ? `${ratio.toFixed(1)}× ${unit}` : `${ratio.toFixed(2)}× ${unit}`;
+    ctx.fillText(rtxt, cssW - 20, y + (isBuild ? 38 : 33));
     ctx.textAlign = 'left';
   });
 }
