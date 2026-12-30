@@ -15,7 +15,7 @@ SRCS := src/ast.c \
 OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
 HDRS := src/tas.h src/backend.h
 
-.PHONY: all test bench bench-stdlib clean
+.PHONY: all test selfhost test-native bench bench-stdlib clean
 
 all: $(BIN)
 
@@ -36,6 +36,12 @@ test: $(BIN)
 	@./$(BIN) test tests/stage0_ext_tests.tas
 	@./$(BIN) diff tests/stage0_ext_tests.tas
 	@bash tests/run_diff_tests.sh ./$(BIN)
+
+selfhost: $(BIN)
+	@bash bootstrap/verify_selfhost.sh selfhost
+
+test-native: $(BIN)
+	@bash bootstrap/verify_selfhost.sh test-native
 
 bench: $(BIN)
 	@bash bench/run_bench.sh
