@@ -1,0 +1,64 @@
+// TAS Standard Library — std.rand (Kernel OS Entropy + SplitMix64 PRNG)
+
+pub struct Rng {
+    state: i64,
+}
+
+pub fn std_rand_entropy_u64() -> i64 {
+    let tmp = __tas_alloca(16)
+    if rt_os_getrandom(tmp, 8) != 8 { __tas_trap_msg("std.rand: OS entropy unavailable") }
+    __tas_load_i64(tmp)
+}
+
+pub fn std_rand_fill_bytes(mut out: Bytes, n: i64) {
+    if n <= 0 { return }
+    let tmp = __tas_alloca(256)
+    var rem = n
+    while rem > 0 {
+        var chunk = rem
+        if chunk > 256 { chunk = 256 }
+        let got = rt_os_getrandom(tmp, chunk)
+        if got != chunk { __tas_trap_msg("std.rand: OS entropy unavailable") }
+        var i: i64 = 0
+        while i < got {
+            out.push(__tas_load_u8(tmp + i))
+            i += 1
+        }
+        rem -= got
+    }
+}
+
+pub fn std_rand_from_seed(seed: i64) -> Rng {
+    Rng { state: seed }
+}
+
+pub fn std_rand_new() -> Rng {
+    Rng { state: std_rand_entropy_u64() }
+}
+
+pub fn std_rand_next_u64(mut rng: Rng) -> i64 {
+    rng.state = rng.state + 0x9e3779b97f4a7c15
+    var z = rng.state
+    z = (z ^ ushr(z, 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ ushr(z, 27)) * 0x94d049bb133111eb
+    z ^ ushr(z, 31)
+}
+
+pub fn std_rand_range(mut rng: Rng, lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo }
+    let span = hi - lo
+    // Unbiased rejection sampling: threshold = (2^64) % span = (-span) % span (unsigned)
+    let thresh = umod(0 - span, span)
+    while true {
+        let r = std_rand_next_u64(mut rng)
+        if uge(r, thresh) {
+            return lo + umod(r, span)
+        }
+    }
+    lo
+}
+
+pub fn std_rand_f64(mut rng: Rng) -> f64 {
+    let bits = ushr(std_rand_next_u64(mut rng), 11)
+    (bits as f64) * 1.1102230246251565e-16
+}

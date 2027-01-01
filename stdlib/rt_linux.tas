@@ -60,6 +60,17 @@ pub fn sys_clone(flags: i64, stack: i64, ptid: i64, tls: i64, ctid: i64) -> i64 
 
 // ---- OS Abstraction Primitives (Linux AArch64) ----
 
+pub fn rt_os_getrandom(buf: i64, len: i64) -> i64 {
+    var off: i64 = 0
+    while off < len {
+        let r = __tas_syscall3(278, buf + off, len - off, 0) // SYS_getrandom
+        if r == -4 { continue } // EINTR
+        if r <= 0 { return off }
+        off += r
+    }
+    off
+}
+
 pub fn rt_os_target() -> i64 {
     0
 }

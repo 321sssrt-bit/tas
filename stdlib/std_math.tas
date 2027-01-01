@@ -1,0 +1,290 @@
+// TAS Standard Library — std.math (Constants, Rounding, Clamping, Powers, & Transcendentals)
+// Complementing builtin hardware `math.sqrt(x)` and `math.abs(x)`.
+
+pub fn std_math_pi() -> f64 { 3.14159265358979323846 }
+pub fn std_math_e() -> f64  { 2.71828182845904523536 }
+
+// ---- Rounding & Truncation ----
+
+pub fn std_math_trunc(x: f64) -> f64 {
+    if x != x || math.abs(x) >= 4503599627370496.0 { return x }
+    (x as i64) as f64
+}
+
+pub fn std_math_floor(x: f64) -> f64 {
+    if x != x || math.abs(x) >= 4503599627370496.0 { return x }
+    let t = (x as i64) as f64
+    if x < t { return t - 1.0 }
+    t
+}
+
+pub fn std_math_ceil(x: f64) -> f64 {
+    if x != x || math.abs(x) >= 4503599627370496.0 { return x }
+    let t = (x as i64) as f64
+    if x > t { return t + 1.0 }
+    t
+}
+
+pub fn std_math_round(x: f64) -> f64 {
+    if x != x || math.abs(x) >= 4503599627370496.0 { return x }
+    if x >= 0.0 { return std_math_floor(x + 0.5) }
+    std_math_ceil(x - 0.5)
+}
+
+// ---- Min / Max / Clamp ----
+
+pub fn std_math_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    b
+}
+
+pub fn std_math_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    b
+}
+
+pub fn std_math_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub fn std_math_min_f64(a: f64, b: f64) -> f64 {
+    if a != a { return a }
+    if b != b { return b }
+    if a < b { return a }
+    b
+}
+
+pub fn std_math_max_f64(a: f64, b: f64) -> f64 {
+    if a != a { return a }
+    if b != b { return b }
+    if a > b { return a }
+    b
+}
+
+pub fn std_math_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x != x { return x }
+    if x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+// ---- Integer & Floating-Point Powers / Transcendentals ----
+
+pub fn std_math_pow_i64(base: i64, exp: i64) -> i64 {
+    if exp < 0 { return 0 }
+    var res: i64 = 1
+    var b = base
+    var e = exp
+    while e > 0 {
+        if (e & 1) != 0 { res *= b }
+        e = ushr(e, 1)
+        if e > 0 { b *= b }
+    }
+    res
+}
+
+fn std_math_scale_pow2(val: f64, k0: i64) -> f64 {
+    var out = val
+    var k = k0
+    if k > 0 {
+        var step: f64 = 2.0
+        while k > 0 {
+            if (k & 1) != 0 { out = out * step }
+            k = k >> 1
+            if k > 0 { step = step * step }
+        }
+        return out
+    }
+    if k < 0 {
+        var neg = 0 - k
+        var step: f64 = 0.5
+        while neg > 0 {
+            if (neg & 1) != 0 { out = out * step }
+            neg = neg >> 1
+            if neg > 0 { step = step * step }
+        }
+    }
+    out
+}
+
+pub fn std_math_exp(x: f64) -> f64 {
+    if x != x { return x }
+    if x > 709.782712893384 { return 1.0 / 0.0 }
+    if x < -745.1332191019412 { return 0.0 }
+    let inv_ln2: f64 = 1.4426950408889634
+    let ln2_hi: f64 = 0.6931471803691238
+    let ln2_lo: f64 = 1.9082149292705877e-10
+    let kf = std_math_round(x * inv_ln2)
+    let k = kf as i64
+    let r = (x - kf * ln2_hi) - kf * ln2_lo
+
+    // Degree-13 Horner Taylor on |r| <= 0.3466 (truncation error < 5e-18)
+    var p: f64 = 1.6059043836821613e-10
+    p = p * r + 2.08767569878681e-9
+    p = p * r + 2.505210838544172e-8
+    p = p * r + 2.7557319223985893e-7
+    p = p * r + 2.755731922398589e-6
+    p = p * r + 2.48015873015873e-5
+    p = p * r + 1.984126984126984e-4
+    p = p * r + 1.388888888888889e-3
+    p = p * r + 8.333333333333333e-3
+    p = p * r + 4.1666666666666664e-2
+    p = p * r + 1.6666666666666666e-1
+    p = p * r + 0.5
+    p = p * r + 1.0
+    p = p * r + 1.0
+
+    // Keep intermediate powers representable near either end of the f64 range.
+    if k < -1022 || k > 1023 {
+        let half = k / 2
+        return std_math_scale_pow2(std_math_scale_pow2(p, half), k - half)
+    }
+    std_math_scale_pow2(p, k)
+}
+
+pub fn std_math_ln(x: f64) -> f64 {
+    if x != x { return x }
+    if x < 0.0 { return 0.0 / 0.0 }
+    if x == 0.0 { return -1.0 / 0.0 }
+    if x == 1.0 / 0.0 { return x }
+
+    // Binary range reduction into [sqrt(0.5), sqrt(2)] using exact powers of 2
+    var m = x
+    var k: i64 = 0
+    let s2: f64   = 4.0
+    let s4: f64   = s2 * s2
+    let s8: f64   = s4 * s4
+    let s16: f64  = s8 * s8
+    let s32: f64  = s16 * s16
+    let s64: f64  = s32 * s32
+    let s128: f64 = s64 * s64
+    let s256: f64 = s128 * s128
+
+    while m >= s256 { m /= s256; k += 256 }
+    if m >= s128 { m /= s128; k += 128 }
+    if m >= s64  { m /= s64;  k += 64 }
+    if m >= s32  { m /= s32;  k += 32 }
+    if m >= s16  { m /= s16;  k += 16 }
+    if m >= s8   { m /= s8;   k += 8 }
+    if m >= s4   { m /= s4;   k += 4 }
+    if m >= s2   { m /= s2;   k += 2 }
+    while m >= 1.4142135623730951 { m *= 0.5; k += 1 }
+
+    while m < 1.0 / s256 { m *= s256; k -= 256 }
+    if m < 1.0 / s128 { m *= s128; k -= 128 }
+    if m < 1.0 / s64  { m *= s64;  k -= 64 }
+    if m < 1.0 / s32  { m *= s32;  k -= 32 }
+    if m < 1.0 / s16  { m *= s16;  k -= 16 }
+    if m < 1.0 / s8   { m *= s8;   k -= 8 }
+    if m < 1.0 / s4   { m *= s4;   k -= 4 }
+    if m < 1.0 / s2   { m *= s2;   k -= 2 }
+    while m < 0.7071067811865476 { m *= 2.0; k -= 1 }
+
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    var poly: f64 = 1.0 / 19.0
+    poly = poly * t2 + 1.0 / 17.0
+    poly = poly * t2 + 1.0 / 15.0
+    poly = poly * t2 + 1.0 / 13.0
+    poly = poly * t2 + 1.0 / 11.0
+    poly = poly * t2 + 1.0 / 9.0
+    poly = poly * t2 + 1.0 / 7.0
+    poly = poly * t2 + 1.0 / 5.0
+    poly = poly * t2 + 1.0 / 3.0
+    poly = poly * t2 + 1.0
+    let ln_m = 2.0 * t * poly
+    ln_m + (k as f64) * 0.6931471805599453
+}
+
+pub fn std_math_pow(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 { return 1.0 }
+    if base == 1.0 { return 1.0 }
+    if base != base || exp != exp { return 0.0 / 0.0 }
+    if base == 0.0 {
+        if exp > 0.0 { return 0.0 }
+        return 1.0 / 0.0
+    }
+    // Exact integer exponent fast path (handles negative bases cleanly)
+    if exp == std_math_trunc(exp) && math.abs(exp) < 9223372036854775808.0 {
+        var e = exp as i64
+        var b = base
+        if e < 0 {
+            b = 1.0 / b
+            e = 0 - e
+        }
+        var res: f64 = 1.0
+        while e > 0 {
+            if (e & 1) != 0 { res = res * b }
+            e = e >> 1
+            if e > 0 { b = b * b }
+        }
+        return res
+    }
+    if base < 0.0 {
+        // Beyond i64 range every finite f64 exponent is an even integer.
+        if math.abs(exp) >= 9223372036854775808.0 {
+            if base == -1.0 { return 1.0 }
+            return std_math_exp(exp * std_math_ln(-base))
+        }
+        return 0.0 / 0.0
+    }
+    std_math_exp(exp * std_math_ln(base))
+}
+
+fn std_math_sin_poly(r: f64) -> f64 {
+    let r2 = r * r
+    var p: f64 = 2.8114572543455206e-15
+    p = p * r2 - 7.647163731819816e-13
+    p = p * r2 + 1.6059043836821613e-10
+    p = p * r2 - 2.505210838544172e-8
+    p = p * r2 + 2.7557319223985893e-6
+    p = p * r2 - 1.984126984126984e-4
+    p = p * r2 + 8.333333333333333e-3
+    p = p * r2 - 1.6666666666666666e-1
+    r + r * r2 * p
+}
+
+fn std_math_cos_poly(r: f64) -> f64 {
+    let r2 = r * r
+    var p: f64 = 4.779477332387385e-14
+    p = p * r2 - 1.1470745597729725e-11
+    p = p * r2 + 2.08767569878681e-9
+    p = p * r2 - 2.755731922398589e-7
+    p = p * r2 + 2.48015873015873e-5
+    p = p * r2 - 1.388888888888889e-3
+    p = p * r2 + 4.1666666666666664e-2
+    p = p * r2 - 0.5
+    1.0 + r2 * p
+}
+
+pub fn std_math_sin(x: f64) -> f64 {
+    if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 { return 0.0 / 0.0 }
+    let inv_pi2: f64 = 0.6366197723675814
+    let pi2_hi: f64  = 1.5707963267341256
+    let pi2_mid: f64 = 6.0771005065061922e-11
+    let pi2_lo: f64  = 2.0222662487959506e-21
+    let kf = std_math_round(x * inv_pi2)
+    let q = (kf as i64) & 3
+    let r = ((x - kf * pi2_hi) - kf * pi2_mid) - kf * pi2_lo
+    if q == 0 { return std_math_sin_poly(r) }
+    if q == 1 { return std_math_cos_poly(r) }
+    if q == 2 { return -std_math_sin_poly(r) }
+    -std_math_cos_poly(r)
+}
+
+pub fn std_math_cos(x: f64) -> f64 {
+    if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 { return 0.0 / 0.0 }
+    let inv_pi2: f64 = 0.6366197723675814
+    let pi2_hi: f64  = 1.5707963267341256
+    let pi2_mid: f64 = 6.0771005065061922e-11
+    let pi2_lo: f64  = 2.0222662487959506e-21
+    let kf = std_math_round(x * inv_pi2)
+    let q = (kf as i64) & 3
+    let r = ((x - kf * pi2_hi) - kf * pi2_mid) - kf * pi2_lo
+    if q == 0 { return std_math_cos_poly(r) }
+    if q == 1 { return -std_math_sin_poly(r) }
+    if q == 2 { return -std_math_cos_poly(r) }
+    std_math_sin_poly(r)
+}

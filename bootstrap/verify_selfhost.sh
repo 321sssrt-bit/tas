@@ -79,6 +79,8 @@ run_native_tests() {
         "tests/native_f64_tests.tas"
         "tests/test_io_fmt_date_csv.tas"
         "tests/test_regex_bigint_json.tas"
+        "tests/test_math_rand_time.tas"
+        "tests/test_str_coll_svg.tas"
     )
 
     echo "=== Running all ${#suites[@]} native test suites + backend smoke test under PATH=/nonexistent ==="

@@ -1,0 +1,148 @@
+// TAS stdlib — std.svg (SVG document & vector-graphics builder over Bytes)
+
+use "std_fmt.tas"
+
+pub fn std_svg_push_xml_escaped(mut out: Bytes, s: str) {
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte_at(i)
+        if c == 38 {
+            out.push_str("&amp;")
+        } else if c == 60 {
+            out.push_str("&lt;")
+        } else if c == 62 {
+            out.push_str("&gt;")
+        } else if c == 34 {
+            out.push_str("&quot;")
+        } else if c == 39 {
+            out.push_str("&#39;")
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+pub fn std_svg_open(mut out: Bytes, width: i64, height: i64) {
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    std.fmt.push_i64(mut out, width)
+    out.push_str("\" height=\"")
+    std.fmt.push_i64(mut out, height)
+    out.push_str("\" viewBox=\"0 0 ")
+    std.fmt.push_i64(mut out, width)
+    out.push(32)
+    std.fmt.push_i64(mut out, height)
+    out.push_str("\">\n")
+}
+
+pub fn std_svg_close(mut out: Bytes) {
+    out.push_str("</svg>\n")
+}
+
+pub fn std_svg_rect(mut out: Bytes, x: i64, y: i64, w: i64, h: i64, fill: str, rx: i64) {
+    out.push_str("<rect x=\"")
+    std.fmt.push_i64(mut out, x)
+    out.push_str("\" y=\"")
+    std.fmt.push_i64(mut out, y)
+    out.push_str("\" width=\"")
+    std.fmt.push_i64(mut out, w)
+    out.push_str("\" height=\"")
+    std.fmt.push_i64(mut out, h)
+    out.push_str("\" fill=\"")
+    std_svg_push_xml_escaped(mut out, fill)
+    out.push(34)
+    if rx > 0 {
+        out.push_str(" rx=\"")
+        std.fmt.push_i64(mut out, rx)
+        out.push(34)
+    }
+    out.push_str("/>\n")
+}
+
+pub fn std_svg_circle(mut out: Bytes, cx: i64, cy: i64, r: i64, fill: str) {
+    out.push_str("<circle cx=\"")
+    std.fmt.push_i64(mut out, cx)
+    out.push_str("\" cy=\"")
+    std.fmt.push_i64(mut out, cy)
+    out.push_str("\" r=\"")
+    std.fmt.push_i64(mut out, r)
+    out.push_str("\" fill=\"")
+    std_svg_push_xml_escaped(mut out, fill)
+    out.push_str("\"/>\n")
+}
+
+pub fn std_svg_line(mut out: Bytes, x1: i64, y1: i64, x2: i64, y2: i64, stroke: str, stroke_width: i64) {
+    out.push_str("<line x1=\"")
+    std.fmt.push_i64(mut out, x1)
+    out.push_str("\" y1=\"")
+    std.fmt.push_i64(mut out, y1)
+    out.push_str("\" x2=\"")
+    std.fmt.push_i64(mut out, x2)
+    out.push_str("\" y2=\"")
+    std.fmt.push_i64(mut out, y2)
+    out.push_str("\" stroke=\"")
+    std_svg_push_xml_escaped(mut out, stroke)
+    out.push_str("\" stroke-width=\"")
+    std.fmt.push_i64(mut out, stroke_width)
+    out.push_str("\"/>\n")
+}
+
+pub fn std_svg_path(mut out: Bytes, d: str, fill: str, stroke: str, stroke_width: i64) {
+    out.push_str("<path d=\"")
+    std_svg_push_xml_escaped(mut out, d)
+    out.push_str("\" fill=\"")
+    if fill.len() > 0 {
+        std_svg_push_xml_escaped(mut out, fill)
+    } else {
+        out.push_str("none")
+    }
+    out.push(34)
+    if stroke.len() > 0 {
+        out.push_str(" stroke=\"")
+        std_svg_push_xml_escaped(mut out, stroke)
+        out.push(34)
+        if stroke_width > 0 {
+            out.push_str(" stroke-width=\"")
+            std.fmt.push_i64(mut out, stroke_width)
+            out.push(34)
+        }
+    }
+    out.push_str("/>\n")
+}
+
+pub fn std_svg_text(mut out: Bytes, x: i64, y: i64, content: str, fill: str, font_size: i64, anchor: str) {
+    out.push_str("<text x=\"")
+    std.fmt.push_i64(mut out, x)
+    out.push_str("\" y=\"")
+    std.fmt.push_i64(mut out, y)
+    out.push_str("\" fill=\"")
+    std_svg_push_xml_escaped(mut out, fill)
+    out.push_str("\" font-size=\"")
+    std.fmt.push_i64(mut out, font_size)
+    out.push(34)
+    if anchor.len() > 0 {
+        out.push_str(" text-anchor=\"")
+        std_svg_push_xml_escaped(mut out, anchor)
+        out.push(34)
+    }
+    out.push(62)
+    std_svg_push_xml_escaped(mut out, content)
+    out.push_str("</text>\n")
+}
+
+pub fn std_svg_group_open(mut out: Bytes, transform: str) {
+    if transform.len() > 0 {
+        out.push_str("<g transform=\"")
+        std_svg_push_xml_escaped(mut out, transform)
+        out.push_str("\">\n")
+    } else {
+        out.push_str("<g>\n")
+    }
+}
+
+pub fn std_svg_group_close(mut out: Bytes) {
+    out.push_str("</g>\n")
+}
+
+pub fn std_svg_to_str(buf: Bytes) -> str {
+    str.from_bytes(buf)
+}

@@ -1,0 +1,183 @@
+test "std.str search, count, replace, join, case, split_lines, repeat" {
+    assert_eq(std.str.index_of("hello world", "world"), 6)
+    assert(str.contains(str.to_lower("TAS"), "tas"))
+    assert_eq(str.index_of("hello", "lo"), 3)
+    assert_eq(std.str.index_of("hello world", "xyz"), -1)
+    assert_eq(std.str.index_of("hello", ""), 0)
+    assert_eq(std.str.index_of("", ""), 0)
+    assert_eq(std.str.index_of("hi", "longer"), -1)
+
+    assert(std.str.contains("compilerbench", "bench"))
+    assert(!std.str.contains("compilerbench", "rust"))
+
+    assert_eq(std.str.count("aaaa", "aa"), 2)
+    assert_eq(std.str.count("banana", "ana"), 1)
+    assert_eq(std.str.count("one,two,three", ","), 2)
+    assert_eq(std.str.count("abc", ""), 0)
+
+    assert(std.str.replace("foo bar foo baz foo", "foo", "quux") == "quux bar quux baz quux")
+    assert(std.str.replace("aaaa", "aa", "b") == "bb")
+    assert(std.str.replace("abc", "x", "y") == "abc")
+    assert(std.str.replace("abc", "", "y") == "abc")
+
+    var parts = StrVec.new()
+    assert(std.str.join(parts, ", ") == "")
+    parts.push("alpha")
+    assert(std.str.join(parts, ", ") == "alpha")
+    parts.push("beta")
+    parts.push("gamma")
+    assert(std.str.join(parts, ", ") == "alpha, beta, gamma")
+
+    assert(std.str.to_upper("Hello, TAS v5! 123") == "HELLO, TAS V5! 123")
+    assert(std.str.to_lower("Hello, TAS v5! 123") == "hello, tas v5! 123")
+
+    let lines = std.str.split_lines("first\r\nsecond\n\nfourth\r\n")
+    assert_eq(lines.len(), 4)
+    assert(lines[0] == "first")
+    assert(lines[1] == "second")
+    assert(lines[2] == "")
+    assert(lines[3] == "fourth")
+    let lines2 = std.str.split_lines("only_one")
+    assert_eq(lines2.len(), 1)
+    assert(lines2[0] == "only_one")
+    assert_eq(std.str.split_lines("").len(), 0)
+
+    assert(std.str.repeat("ab", 4) == "abababab")
+    assert(std.str.repeat("ab", 0) == "")
+    assert(std.str.repeat("ab", -3) == "")
+    assert(std.str.repeat("", 5) == "")
+}
+
+test "std.collections Vec[i64], Vec[f64] sort, StrVec sort" {
+    var v = Vec.new()
+    v.push(5); v.push(2); v.push(8); v.push(2); v.push(-3); v.push(5); v.push(1)
+
+    assert(std.collections.contains_i64(v, -3))
+    assert(!std.collections.contains_i64(v, 99))
+    assert_eq(std.collections.sum_i64(v), 20)
+    assert_eq(std.vec.sum_i64(v), 20)
+    assert_eq(std.collections.min_i64(v), -3)
+    assert_eq(std.collections.max_i64(v), 8)
+
+    let empty = Vec.new()
+    assert_eq(std.collections.sum_i64(empty), 0)
+    assert_eq(std.collections.min_i64(empty), 0)
+    assert_eq(std.collections.max_i64(empty), 0)
+
+    let uniq = std.collections.unique_i64(v)
+    assert_eq(uniq.len(), 5)
+    assert_eq(uniq[0], 5)
+    assert_eq(uniq[1], 2)
+    assert_eq(uniq[2], 8)
+    assert_eq(uniq[3], -3)
+    assert_eq(uniq[4], 1)
+
+    std.collections.reverse_i64(mut v)
+    assert_eq(v[0], 1)
+    assert_eq(v[6], 5)
+
+    std.collections.sort_desc_i64(mut v)
+    assert_eq(v[0], 8)
+    assert_eq(v[1], 5)
+    assert_eq(v[2], 5)
+    assert_eq(v[3], 2)
+    assert_eq(v[4], 2)
+    assert_eq(v[5], 1)
+    assert_eq(v[6], -3)
+
+    // Vec[f64] sort: 64 elements with negatives, duplicates, decimals
+    var fv = Vec[f64].with_capacity(64)
+    var st: i64 = 12345
+    for i in 0..64 {
+        st = (st * 1664525 + 1013904223) & 4294967295
+        let x = ((st % 2001) - 1000) as f64 / 10.0
+        fv.push(x)
+    }
+    fv.push(-999.5)
+    fv.push(0.0)
+    fv.push(999.5)
+    std.collections.sort_f64(mut fv)
+    assert(fv[0] == -999.5)
+    assert(fv[fv.len() - 1] == 999.5)
+    for i in 1..fv.len() {
+        assert(fv[i - 1] <= fv[i])
+    }
+
+    // StrVec sort: >20 elements to exercise quicksort + insertion sort + duplicates + prefixes
+    var sv = StrVec.new()
+    sv.push("zebra"); sv.push("apple"); sv.push("app"); sv.push("banana")
+    sv.push("cherry"); sv.push("date"); sv.push("apple"); sv.push("fig")
+    sv.push("grape"); sv.push("kiwi"); sv.push("lemon"); sv.push("mango")
+    sv.push("nectarine"); sv.push("orange"); sv.push("peach"); sv.push("pear")
+    sv.push("plum"); sv.push("quince"); sv.push("raspberry"); sv.push("apricot")
+    std.collections.sort_str(mut sv)
+    assert(sv[0] == "app")
+    assert(sv[1] == "apple")
+    assert(sv[2] == "apple")
+    assert(sv[3] == "apricot")
+    assert(sv[sv.len() - 1] == "zebra")
+    assert(str.join(sv, ",") == "app,apple,apple,apricot,banana,cherry,date,fig,grape,kiwi,lemon,mango,nectarine,orange,peach,pear,plum,quince,raspberry,zebra")
+}
+
+test "HashMap and StrMap keys and values snapshot live entries in matching order" {
+    var m = HashMap.new()
+    assert_eq(m.keys().len(), 0)
+    assert_eq(m.values().len(), 0)
+    for i in 0..100 { m.insert(i, i * 10) }
+    for i in 0..50 { assert(m.remove(i * 2)) }
+    assert_eq(m.keys().len(), 50)
+    let ks: Vec[i64] = m.keys()
+    let vs: Vec[i64] = m.values()
+    assert_eq(ks.len(), 50)
+    assert_eq(vs.len(), 50)
+    for i in 0..ks.len() {
+        assert_eq(ks[i] % 2, 1)
+        assert_eq(m.get(ks[i]), vs[i])
+    }
+    m.insert(1, -1)
+    assert_eq(std.collections.sum_i64(ks), 2500)
+    assert_eq(std.collections.sum_i64(vs), 25000)
+
+    var sm = StrMap.new()
+    assert_eq(sm.keys().len(), 0)
+    assert_eq(sm.values().len(), 0)
+    sm.insert("cairo", 11)
+    sm.insert("lima", 22)
+    sm.insert("oslo", 30)
+    sm.insert("oslo", 33)
+    assert_eq(sm.values().len(), 3)
+    var sk: StrVec = sm.keys()
+    let sv: Vec[i64] = sm.values()
+    assert_eq(sk.len(), 3)
+    assert_eq(sv.len(), 3)
+    for i in 0..sk.len() { assert_eq(sm.get(sk[i]), sv[i]) }
+    assert_eq(std.collections.sum_i64(sv), 66)
+    std.collections.sort_str(mut sk)
+    assert(std.str.join(sk, ",") == "cairo,lima,oslo")
+}
+
+test "std.svg document builder and XML escaping" {
+    var doc = Bytes.with_capacity(512)
+    std.svg.open(mut doc, 200, 100)
+    std.svg.rect(mut doc, 0, 0, 200, 100, "#112233", 8)
+    std.svg.group_open(mut doc, "translate(10,10)")
+    std.svg.circle(mut doc, 40, 40, 20, "#ff0000")
+    std.svg.line(mut doc, 0, 80, 180, 80, "#ffffff", 2)
+    std.svg.path(mut doc, "M0 0 L10 10 Z", "#00ff00", "#000000", 1)
+    std.svg.path(mut doc, "M1 1 L9 9", "", "", 0)
+    std.svg.text(mut doc, 100, 50, "A < B & \"C\" > 'D'", "#eeeeee", 14, "middle")
+    std.svg.group_close(mut doc)
+    std.svg.close(mut doc)
+
+    let xml = std.svg.to_str(doc)
+    assert(str.starts_with(xml, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\">\n"))
+    assert(str.ends_with(xml, "</svg>\n"))
+    assert(std.str.contains(xml, "<rect x=\"0\" y=\"0\" width=\"200\" height=\"100\" fill=\"#112233\" rx=\"8\"/>\n"))
+    assert(std.str.contains(xml, "<g transform=\"translate(10,10)\">\n"))
+    assert(std.str.contains(xml, "<circle cx=\"40\" cy=\"40\" r=\"20\" fill=\"#ff0000\"/>\n"))
+    assert(std.str.contains(xml, "<line x1=\"0\" y1=\"80\" x2=\"180\" y2=\"80\" stroke=\"#ffffff\" stroke-width=\"2\"/>\n"))
+    assert(std.str.contains(xml, "<path d=\"M0 0 L10 10 Z\" fill=\"#00ff00\" stroke=\"#000000\" stroke-width=\"1\"/>\n"))
+    assert(std.str.contains(xml, "<path d=\"M1 1 L9 9\" fill=\"none\"/>\n"))
+    assert(std.str.contains(xml, "<text x=\"100\" y=\"50\" fill=\"#eeeeee\" font-size=\"14\" text-anchor=\"middle\">A &lt; B &amp; &quot;C&quot; &gt; &#39;D&#39;</text>\n"))
+    assert(std.str.contains(xml, "</g>\n"))
+}

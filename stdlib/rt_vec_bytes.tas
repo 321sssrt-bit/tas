@@ -637,3 +637,33 @@ pub fn __tas_strmap_contains(m: RtStrMap, key: str) -> bool {
 pub fn __tas_strmap_len(m: RtStrMap) -> i64 {
     m.len
 }
+
+// Scan live slots in the same order for both snapshots.
+pub fn __tas_strmap_keys(m: RtStrMap) -> RtStrVec {
+    var out = __tas_strvec_with_capacity(m.len)
+    let cap = m.num_groups << 4
+    var i: i64 = 0
+    while i < cap {
+        if (__tas_load_u8(m.ctrl + i) & 0x80) == 0 {
+            let sp = m.slots + i * 24
+            let kp = __tas_load_i64(sp)
+            let kl = __tas_load_i64(sp + 8)
+            __tas_strvec_push(mut out, __tas_str_make(kp, kl))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn __tas_strmap_values(m: RtStrMap) -> RtVec {
+    var out = __tas_vec_with_capacity(m.len)
+    let cap = m.num_groups << 4
+    var i: i64 = 0
+    while i < cap {
+        if (__tas_load_u8(m.ctrl + i) & 0x80) == 0 {
+            __tas_vec_push(mut out, __tas_load_i64(m.slots + i * 24 + 16))
+        }
+        i += 1
+    }
+    out
+}

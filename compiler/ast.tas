@@ -345,7 +345,9 @@ pub fn ast_find_fn(p: AstProgram, name: str) -> i64 {
 // Pure TAS modules expose their public std_<module>_<name> declarations.
 // Both type checking and MIR use the same signature, including mut and struct IDs.
 pub fn ast_std_fn(p: AstProgram, sub: str, name: str) -> i64 {
-    let symbol = str.concat("std_", str.concat(sub, str.concat("_", name)))
+    var module_name = sub
+    if str.eq(sub, "vec") { module_name = "collections" }
+    let symbol = str.concat("std_", str.concat(module_name, str.concat("_", name)))
     let fid = p.fn_map.get_or(symbol, -1)
     if fid >= 0 && p.fn_is_pub[fid] != 0 { return fid }
     -1

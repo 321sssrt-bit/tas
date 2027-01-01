@@ -1,0 +1,51 @@
+// TAS Standard Library — std.time (Wall Clock, Monotonic Clock, & UTC ISO-8601 Formatting)
+
+pub fn std_time_now_unix() -> i64 {
+    let tp = __tas_alloca(16)
+    if sys_clock_gettime(0, tp) != 0 { __tas_trap_msg("std.time: clock unavailable") }
+    __tas_load_i64(tp)
+}
+
+pub fn std_time_now_ms() -> i64 {
+    let tp = __tas_alloca(16)
+    if sys_clock_gettime(0, tp) != 0 { __tas_trap_msg("std.time: clock unavailable") }
+    let sec = __tas_load_i64(tp)
+    let nsec = __tas_load_i64(tp + 8)
+    sec * 1000 + nsec / 1000000
+}
+
+pub fn std_time_monotonic_ns() -> i64 {
+    let tp = __tas_alloca(16)
+    if sys_clock_gettime(1, tp) != 0 { __tas_trap_msg("std.time: clock unavailable") }
+    let sec = __tas_load_i64(tp)
+    let nsec = __tas_load_i64(tp + 8)
+    sec * 1000000000 + nsec
+}
+
+fn std_time_push_2d(mut out: Bytes, v: i64) {
+    out.push(48 + (v / 10) % 10)
+    out.push(48 + v % 10)
+}
+
+pub fn std_time_format_utc(unix_sec: i64) -> str {
+    var days = unix_sec / 86400
+    var rem = unix_sec - days * 86400
+    if rem < 0 {
+        days -= 1
+        rem += 86400
+    }
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+
+    var out = Bytes.with_capacity(24)
+    std.date.push_iso(mut out, days)
+    out.push(84) // 'T'
+    std_time_push_2d(mut out, hh)
+    out.push(58) // ':'
+    std_time_push_2d(mut out, mm)
+    out.push(58) // ':'
+    std_time_push_2d(mut out, ss)
+    out.push(90) // 'Z'
+    str.from_bytes(out)
+}

@@ -345,3 +345,30 @@ pub fn __tas_map_remove(mut m: RtHashMap, k: i64) -> bool {
 pub fn __tas_map_len(m: RtHashMap) -> i64 {
     m.len
 }
+
+// Scan live slots in the same order for both snapshots.
+pub fn __tas_map_keys(m: RtHashMap) -> RtVec {
+    var out = __tas_vec_with_capacity(m.len)
+    let cap = m.num_groups << 4
+    var i: i64 = 0
+    while i < cap {
+        if (__tas_load_u8(m.ctrl + i) & 0x80) == 0 {
+            __tas_vec_push(mut out, __tas_load_i64(m.slots + (i << 4)))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn __tas_map_values(m: RtHashMap) -> RtVec {
+    var out = __tas_vec_with_capacity(m.len)
+    let cap = m.num_groups << 4
+    var i: i64 = 0
+    while i < cap {
+        if (__tas_load_u8(m.ctrl + i) & 0x80) == 0 {
+            __tas_vec_push(mut out, __tas_load_i64(m.slots + (i << 4) + 8))
+        }
+        i += 1
+    }
+    out
+}

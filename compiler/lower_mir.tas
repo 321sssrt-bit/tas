@@ -50,6 +50,7 @@ pub fn low_free_name_of(ty_k: i64) -> str {
     if ty_k == AST_TY_BYTES() { return "__tas_bytes_free" }
     if ty_k == AST_TY_STRVEC() { return "__tas_strvec_free" }
     if ty_k == AST_TY_HASHMAP() { return "__tas_map_free" }
+    if ty_k == AST_TY_STRMAP() { return "__tas_strmap_free" }
     if ty_k == AST_TY_BINARY_HEAP() { return "__tas_heap_free" }
     if ty_k == AST_TY_JSON_DOC() { return "__tas_json_free" }
     ""
@@ -1220,10 +1221,18 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
 
     // Inline `.len()` for Vec/Bytes/StrVec/str/BinaryHeap (offset +8) and HashMap/StrMap (offset +24)
     if str.eq(mname, "len") {
+        var len_id: i64 = -1
         if rv.ty_k == AST_TY_HASHMAP() || rv.ty_k == AST_TY_STRMAP() {
-            return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 24, 0), ty_k: AST_TY_I64(), ty_id: -1 }
+            len_id = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 24, 0)
+        } else {
+            len_id = mir_container_len(mut m, ctx.cur_blk, rv.vid)
         }
-        return LowVal { vid: mir_container_len(mut m, ctx.cur_blk, rv.vid), ty_k: AST_TY_I64(), ty_id: -1 }
+        // A temporary snapshot such as m.keys().len() has no local to own it.
+        let kind = prog.expr_kind[recv_e]
+        if (kind == AST_EXPR_CALL() || kind == AST_EXPR_METHOD()) && low_is_owned_container(rv.ty_k) {
+            let _free = low_call_named(prog, mut m, mut ctx, low_free_name_of(rv.ty_k), margs, AST_TY_VOID(), -1)
+        }
+        return LowVal { vid: len_id, ty_k: AST_TY_I64(), ty_id: -1 }
     }
 
     if rv.ty_k == AST_TY_STR() && str.eq(mname, "byte_at") {
@@ -1311,12 +1320,16 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
         if str.eq(mname, "get_or") { return low_call_named(prog, mut m, mut ctx, "__tas_map_get_or", margs, AST_TY_I64(), -1) }
         if str.eq(mname, "has") || str.eq(mname, "contains") { return low_call_named(prog, mut m, mut ctx, "__tas_map_has", margs, AST_TY_BOOL(), -1) }
         if str.eq(mname, "remove") { return low_call_named(prog, mut m, mut ctx, "__tas_map_remove", margs, AST_TY_BOOL(), -1) }
+        if str.eq(mname, "keys") { return low_call_named(prog, mut m, mut ctx, "__tas_map_keys", margs, AST_TY_VEC_I64(), -1) }
+        if str.eq(mname, "values") { return low_call_named(prog, mut m, mut ctx, "__tas_map_values", margs, AST_TY_VEC_I64(), -1) }
     }
     if rv.ty_k == AST_TY_STRMAP() {
         if str.eq(mname, "insert") { return low_call_named(prog, mut m, mut ctx, "__tas_strmap_insert", margs, AST_TY_VOID(), -1) }
         if str.eq(mname, "get") { return low_call_named(prog, mut m, mut ctx, "__tas_strmap_get", margs, AST_TY_I64(), -1) }
         if str.eq(mname, "get_or") { return low_call_named(prog, mut m, mut ctx, "__tas_strmap_get_or", margs, AST_TY_I64(), -1) }
         if str.eq(mname, "has") || str.eq(mname, "contains") { return low_call_named(prog, mut m, mut ctx, "__tas_strmap_has", margs, AST_TY_BOOL(), -1) }
+        if str.eq(mname, "keys") { return low_call_named(prog, mut m, mut ctx, "__tas_strmap_keys", margs, AST_TY_STRVEC(), -1) }
+        if str.eq(mname, "values") { return low_call_named(prog, mut m, mut ctx, "__tas_strmap_values", margs, AST_TY_VEC_I64(), -1) }
     }
     if rv.ty_k == AST_TY_BINARY_HEAP() {
         if str.eq(mname, "push") { return low_call_named(prog, mut m, mut ctx, "__tas_heap_push", margs, AST_TY_VOID(), -1) }

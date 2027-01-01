@@ -381,6 +381,34 @@ Phase 2 adds a general-purpose, **Glitchless (pure 1-core runtime, zero compile-
 - `doc.at_i64(idx: i64) -> i64` — For a root JSON array, returns integer value at element `idx` (`0` if out of bounds or non-integer).
 - ARM64 implementation: NEON `vceqq_u8` structural scanner + zero-copy flat-tape / streaming validator (Peak RSS `~9–12 MiB` on 7.8 MB payload).
 
+#### Native math, randomness, time, strings, collections and SVG
+
+The native compiler loads each module and its dependencies on demand. Both
+`math.*` and `str.*` also accept the corresponding functions below without
+the `std.` prefix.
+
+- **`std.math`** supplies `pi()`, `e()`, `floor(x)`, `ceil(x)`, `round(x)` (ties away from zero), `trunc(x)`, `exp(x)`, `ln(x)`, `pow(base, exp)`, `sin(x)` and `cos(x)` for `f64`. Angles are in radians. Use `min_i64(a, b)`, `max_i64(a, b)`, `clamp_i64(x, lo, hi)` or their `_f64` counterparts. `pow_i64(base, exp)` returns zero for negative exponents. The existing `sqrt` and `abs` remain builtins.
+- **`std.rand`** reads OS entropy via `entropy_u64() -> i64` and `fill_bytes(mut out, n)`, which appends `n` bytes. Both trap if the OS cannot supply the requested bytes. `new()` seeds a SplitMix64 `Rng` from the OS. `from_seed(seed)` gives reproducible output. Use `next_u64(mut rng)` for 64 bits in an `i64`, `range(mut rng, lo, hi)` for integers in `[lo, hi)` (returns `lo` if `hi <= lo`), and `f64(mut rng)` for `[0, 1)`. SplitMix64 is for non-cryptographic use.
+- **`std.time`** returns Unix seconds with `now_unix()`, Unix milliseconds with `now_ms()` and a monotonic counter with `monotonic_ns()`, all as `i64`. `format_utc(unix_sec)` formats seconds as `YYYY-MM-DDTHH:MM:SSZ` using `std.date`. These OS clocks are independent of the virtual `Clock`.
+- **`std.str`** searches by byte with `index_of(s, sub)` (−1 on miss) and `contains(s, sub)`. `count(s, sub)` and `replace(s, old, rep)` use non-overlapping matches and ignore empty patterns. `to_upper(s)` and `to_lower(s)` change ASCII letters. `split_lines(s) -> StrVec` handles LF and CRLF without an extra line after a final newline. Use `join(parts, sep)` and `repeat(s, n)` to build strings.
+- **`std.collections`** (also `std.vec`) offers `contains_i64(v, x)`, `unique_i64(v)` (first occurrence order), `sum_i64(v)`, `min_i64(v)` and `max_i64(v)`. The three reductions return zero for empty vectors. `reverse_i64(mut v)`, `sort_desc_i64(mut v)`, `sort_f64(mut v)` (ascending) and `sort_str(mut sv)` (byte order) operate in place.
+  On both `HashMap` and `StrMap`, `m.values()` returns a `Vec[i64]` snapshot. `m.keys()` returns `Vec[i64]` for `HashMap` and `StrVec` for `StrMap`. Order is unspecified but keys and values correspond by index if the map is unchanged between calls.
+- **`std.svg`** appends XML to a `Bytes` buffer passed as the first argument, e.g. `std.svg.open(mut out, 200, 100)`. Geometry uses `i64` and strings are XML-escaped. The builder uses `std.fmt` for numbers.
+
+```tas
+std.svg.open(mut out, width, height)
+std.svg.group_open(mut out, transform)
+std.svg.rect(mut out, x, y, w, h, fill, rx)
+std.svg.circle(mut out, cx, cy, r, fill)
+std.svg.line(mut out, x1, y1, x2, y2, stroke, stroke_width)
+std.svg.path(mut out, d, fill, stroke, stroke_width)
+std.svg.text(mut out, x, y, content, fill, font_size, anchor)
+std.svg.push_xml_escaped(mut out, s)
+std.svg.group_close(mut out)
+std.svg.close(mut out)
+std.svg.to_str(out) -> str
+```
+
 #### Native standard library additions in v5.114.514
 
 Call these functions directly with dot notation. The native compiler loads the corresponding TAS source on demand. Pass `mut` at the call site for output buffers and cursors. Writers append to their buffers. Byte ranges are half-open.

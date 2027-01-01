@@ -1,0 +1,204 @@
+// TAS stdlib — std.collections (Vec[i64], Vec[f64], StrVec, HashMap, StrMap utilities)
+
+use "std_map.tas"
+use "std_sort.tas"
+
+pub fn std_collections_reverse_i64(mut v: Vec[i64]) {
+    var lo: i64 = 0
+    var hi = v.len() - 1
+    while lo < hi {
+        let tmp = v[lo]
+        v[lo] = v[hi]
+        v[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+}
+
+pub fn std_collections_contains_i64(v: Vec[i64], x: i64) -> bool {
+    let n = v.len()
+    for i in 0..n {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+pub fn std_collections_unique_i64(v: Vec[i64]) -> Vec[i64] {
+    let n = v.len()
+    var out = Vec.with_capacity(n)
+    var seen = HashMap.with_capacity(n)
+    for i in 0..n {
+        let x = v[i]
+        if !seen.has(x) {
+            seen.insert(x, 1)
+            out.push(x)
+        }
+    }
+    out
+}
+
+pub fn std_collections_sum_i64(v: Vec[i64]) -> i64 {
+    var s: i64 = 0
+    let n = v.len()
+    for i in 0..n { s += v[i] }
+    s
+}
+
+pub fn std_collections_min_i64(v: Vec[i64]) -> i64 {
+    let n = v.len()
+    if n == 0 { return 0 }
+    var best = v[0]
+    for i in 1..n {
+        if v[i] < best { best = v[i] }
+    }
+    best
+}
+
+pub fn std_collections_max_i64(v: Vec[i64]) -> i64 {
+    let n = v.len()
+    if n == 0 { return 0 }
+    var best = v[0]
+    for i in 1..n {
+        if v[i] > best { best = v[i] }
+    }
+    best
+}
+
+pub fn std_collections_sort_desc_i64(mut v: Vec[i64]) {
+    std.sort.i64(mut v)
+    std_collections_reverse_i64(mut v)
+}
+
+// ---- Ascending IEEE-754 Vec[f64] Sort (in-place iterative median-of-3 quicksort + insertion sort) ----
+
+fn std_coll_isort_f64(mut v: Vec[f64], lo: i64, hi: i64) {
+    var i = lo + 1
+    while i <= hi {
+        let key = v[i]
+        var j = i - 1
+        while j >= lo && v[j] > key {
+            v[j + 1] = v[j]
+            j -= 1
+        }
+        v[j + 1] = key
+        i += 1
+    }
+}
+
+pub fn std_collections_sort_f64(mut v: Vec[f64]) {
+    let n = v.len()
+    if n <= 1 { return }
+    var stack = Vec.with_capacity(64)
+    stack.push(0)
+    stack.push(n - 1)
+    while stack.len() > 0 {
+        let hi = stack.pop()
+        let lo = stack.pop()
+        if hi - lo <= 16 {
+            std_coll_isort_f64(mut v, lo, hi)
+            continue
+        }
+        let mid = lo + ushr(hi - lo, 1)
+        if v[mid] < v[lo] {
+            let t = v[lo]; v[lo] = v[mid]; v[mid] = t
+        }
+        if v[hi] < v[lo] {
+            let t = v[lo]; v[lo] = v[hi]; v[hi] = t
+        }
+        if v[hi] < v[mid] {
+            let t = v[mid]; v[mid] = v[hi]; v[hi] = t
+        }
+        let pivot = v[mid]
+        var i = lo - 1
+        var j = hi + 1
+        while true {
+            i += 1
+            while v[i] < pivot { i += 1 }
+            j -= 1
+            while v[j] > pivot { j -= 1 }
+            if i >= j { break }
+            let t = v[i]; v[i] = v[j]; v[j] = t
+        }
+        // Push larger partition first so stack depth stays O(log n)
+        if j - lo > hi - (j + 1) {
+            if lo < j { stack.push(lo); stack.push(j) }
+            if j + 1 < hi { stack.push(j + 1); stack.push(hi) }
+        } else {
+            if j + 1 < hi { stack.push(j + 1); stack.push(hi) }
+            if lo < j { stack.push(lo); stack.push(j) }
+        }
+    }
+}
+
+// ---- Ascending Lexicographical StrVec Sort (in-place iterative median-of-3 quicksort + insertion sort) ----
+
+fn std_coll_str_lt(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    var n = la
+    if lb < n { n = lb }
+    for i in 0..n {
+        let ca = a.byte_at(i)
+        let cb = b.byte_at(i)
+        if ca != cb { return ca < cb }
+    }
+    la < lb
+}
+
+fn std_coll_isort_str(mut sv: StrVec, lo: i64, hi: i64) {
+    var i = lo + 1
+    while i <= hi {
+        let key = sv[i]
+        var j = i - 1
+        while j >= lo && std_coll_str_lt(key, sv[j]) {
+            sv[j + 1] = sv[j]
+            j -= 1
+        }
+        sv[j + 1] = key
+        i += 1
+    }
+}
+
+pub fn std_collections_sort_str(mut sv: StrVec) {
+    let n = sv.len()
+    if n <= 1 { return }
+    var stack = Vec.with_capacity(64)
+    stack.push(0)
+    stack.push(n - 1)
+    while stack.len() > 0 {
+        let hi = stack.pop()
+        let lo = stack.pop()
+        if hi - lo <= 16 {
+            std_coll_isort_str(mut sv, lo, hi)
+            continue
+        }
+        let mid = lo + ushr(hi - lo, 1)
+        if std_coll_str_lt(sv[mid], sv[lo]) {
+            let t = sv[lo]; sv[lo] = sv[mid]; sv[mid] = t
+        }
+        if std_coll_str_lt(sv[hi], sv[lo]) {
+            let t = sv[lo]; sv[lo] = sv[hi]; sv[hi] = t
+        }
+        if std_coll_str_lt(sv[hi], sv[mid]) {
+            let t = sv[mid]; sv[mid] = sv[hi]; sv[hi] = t
+        }
+        let pivot = sv[mid]
+        var i = lo - 1
+        var j = hi + 1
+        while true {
+            i += 1
+            while std_coll_str_lt(sv[i], pivot) { i += 1 }
+            j -= 1
+            while std_coll_str_lt(pivot, sv[j]) { j -= 1 }
+            if i >= j { break }
+            let t = sv[i]; sv[i] = sv[j]; sv[j] = t
+        }
+        if j - lo > hi - (j + 1) {
+            if lo < j { stack.push(lo); stack.push(j) }
+            if j + 1 < hi { stack.push(j + 1); stack.push(hi) }
+        } else {
+            if j + 1 < hi { stack.push(j + 1); stack.push(hi) }
+            if lo < j { stack.push(lo); stack.push(j) }
+        }
+    }
+}

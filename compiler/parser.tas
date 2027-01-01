@@ -185,6 +185,7 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
     if str.eq(name, "RtHashMap") { prog.std_modules.insert("map", 1) }
     if str.eq(name, "RtBinaryHeap") { prog.std_modules.insert("heap", 1) }
     if str.eq(name, "Date") { prog.std_modules.insert("date_type", 1) }
+    if str.eq(name, "Rng") { prog.std_modules.insert("rng_type", 1) }
     let sid = ast_find_struct(prog, name)
     if sid >= 0 { return ParsedType { kind: AST_TY_STRUCT(), id: sid } }
     let eid = ast_find_enum(prog, name)
@@ -352,6 +353,7 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
         }
         if looks_like_struct {
             if str.eq(name, "Date") { prog.std_modules.insert("date_type", 1) }
+            if str.eq(name, "Rng") { prog.std_modules.insert("rng_type", 1) }
             let sid = ast_find_struct(prog, name)
             par_advance(mut p) // consume '{'
             var fnames = Vec.new()
@@ -427,6 +429,7 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
 // Existing file I/O is in the runtime. Keep the JSON document parser
 // independent of its cursor helpers, including for direct std_* calls.
 fn par_note_std_call(mut prog: AstProgram, sub: str, name: str) {
+    if str.eq(sub, "math") && !par_std_alias(sub, name) { return }
     if str.eq(sub, "io") {
         if str.eq(name, "read_line") || str.eq(name, "read_line_bytes") ||
            str.eq(name, "read_stdin") || str.eq(name, "remove_file") {
@@ -437,6 +440,16 @@ fn par_note_std_call(mut prog: AstProgram, sub: str, name: str) {
     } else {
         prog.std_modules.insert(sub, 1)
     }
+}
+
+// Desugar library aliases before type checking. Builtins stay independent
+// of the optional modules, even when parsing the runtime itself.
+fn par_std_alias(sub: str, name: str) -> bool {
+    if str.eq(sub, "math") { return !str.eq(name, "sqrt") && !str.eq(name, "abs") }
+    if !str.eq(sub, "str") { return false }
+    str.eq(name, "index_of") || str.eq(name, "contains") || str.eq(name, "count") ||
+    str.eq(name, "replace") || str.eq(name, "join") || str.eq(name, "to_upper") ||
+    str.eq(name, "to_lower") || str.eq(name, "split_lines") || str.eq(name, "repeat")
 }
 
 pub fn par_parse_postfix(mut p: Parser, mut prog: AstProgram) -> i64 {
@@ -475,6 +488,14 @@ pub fn par_parse_postfix(mut p: Parser, mut prog: AstProgram) -> i64 {
                     continue
                 }
                 let aoff = par_parse_arg_list(mut p, mut prog)
+                if prog.expr_kind[expr] == AST_EXPR_VAR() {
+                    let sub_id = prog.expr_a[expr]
+                    if par_std_alias(prog.str_pool[sub_id], mname) {
+                        let std_id = ast_add_str(mut prog, "std")
+                        let root = ast_new_expr(mut prog, AST_EXPR_VAR(), ln, std_id, 0, 0, 0)
+                        expr = ast_new_expr(mut prog, AST_EXPR_FIELD(), ln, root, sub_id, 0, 0)
+                    }
+                }
                 if prog.expr_kind[expr] == AST_EXPR_FIELD() {
                     let base = prog.expr_a[expr]
                     if prog.expr_kind[base] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[base]], "std") {
@@ -1134,8 +1155,17 @@ fn par_stdlib_required(prog: AstProgram, rel: str) -> bool {
     if str.eq(rel, "std_bigint.tas") { return prog.std_modules.has("bigint") }
     if str.eq(rel, "std_csv.tas") { return prog.std_modules.has("csv") }
     if str.eq(rel, "std_fmt.tas") { return prog.std_modules.has("fmt") }
+    if str.eq(rel, "std_math.tas") { return prog.std_modules.has("math") }
+    if str.eq(rel, "std_rand.tas") {
+        return prog.std_modules.has("rand") || (prog.std_modules.has("rng_type") &&
+               !prog.struct_map.has("Rng") && !prog.enum_map.has("Rng"))
+    }
+    if str.eq(rel, "std_time.tas") { return prog.std_modules.has("time") }
+    if str.eq(rel, "std_str.tas") { return prog.std_modules.has("str") }
+    if str.eq(rel, "std_collections.tas") { return prog.std_modules.has("collections") || prog.std_modules.has("vec") }
+    if str.eq(rel, "std_svg.tas") { return prog.std_modules.has("svg") }
     if str.eq(rel, "std_date.tas") {
-        return prog.std_modules.has("date") || (prog.std_modules.has("date_type") &&
+        return prog.std_modules.has("time") || prog.std_modules.has("date") || (prog.std_modules.has("date_type") &&
                !prog.struct_map.has("Date") && !prog.enum_map.has("Date"))
     }
     true
@@ -1176,6 +1206,10 @@ fn par_parse_source(src: str, file_path: str, mut prog: AstProgram, mut loaded_f
                 par_advance(mut p)
                 let full = par_join_path(p.cur_dir, rel)
                 if (!umbrella || par_stdlib_required(prog, rel)) && !loaded_files.has(full) {
+                    if umbrella && str.eq(rel, "std_rand.tas") &&
+                       (prog.struct_map.has("Rng") || prog.enum_map.has("Rng")) {
+                        return "std.rand conflicts with an existing Rng type"
+                    }
                     if umbrella && str.eq(rel, "std_date.tas") &&
                        (prog.struct_map.has("Date") || prog.enum_map.has("Date")) {
                         return "std.date conflicts with an existing Date type"

@@ -6,6 +6,42 @@
 
 // ---- OS Abstraction Primitives (macOS ARM64 / Darwin) ----
 
+pub fn rt_os_getrandom(buf: i64, len: i64) -> i64 {
+    var off: i64 = 0
+    while off < len {
+        var chunk = len - off
+        if chunk > 256 { chunk = 256 }
+        let rc = __tas_syscall2(500, buf + off, chunk) // SYS_getentropy
+        if rc == -4 { continue }
+        if rc != 0 { return off }
+        off += chunk
+    }
+    off
+}
+
+// Match the Linux runtime's clock IDs and timespec layout.
+pub fn sys_clock_gettime(clk_id: i64, tp: i64) -> i64 {
+    if clk_id == 0 {
+        let rc = __tas_syscall3(116, tp, 0, 0) // gettimeofday
+        if rc != 0 { return rc }
+        __tas_store_i64(tp + 8, __tas_load_u32(tp + 8) * 1000)
+        return 0
+    }
+    if clk_id != 1 { return -22 }
+    // XNU gettimeofday's third argument receives mach_absolute_time ticks.
+    let tmp = __tas_alloca(16)
+    let rc = __tas_syscall3(116, 0, 0, tmp)
+    if rc != 0 { return rc }
+    if __tas_syscall1(-89, tmp + 8) != 0 { return -1 } // mach_timebase_info_trap
+    let ticks = __tas_load_i64(tmp)
+    let numer = __tas_load_u32(tmp + 8)
+    let denom = __tas_load_u32(tmp + 12)
+    let ns = (ticks / denom) * numer + (ticks % denom) * numer / denom
+    __tas_store_i64(tp, ns / 1000000000)
+    __tas_store_i64(tp + 8, ns % 1000000000)
+    0
+}
+
 pub fn rt_os_target() -> i64 {
     1
 }

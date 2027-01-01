@@ -1,0 +1,152 @@
+// TAS stdlib — std.str (general-purpose string searching, transforming, joining, splitting)
+// Zero intermediate string-slab churn (uses Bytes buffers).
+
+pub fn std_str_index_of(s: str, sub: str) -> i64 {
+    let n = s.len()
+    let m = sub.len()
+    if m == 0 { return 0 }
+    if m > n { return -1 }
+    let first = sub.byte_at(0)
+    let limit = n - m
+    var i: i64 = 0
+    while i <= limit {
+        if s.byte_at(i) == first {
+            var j: i64 = 1
+            while j < m && s.byte_at(i + j) == sub.byte_at(j) {
+                j += 1
+            }
+            if j == m { return i }
+        }
+        i += 1
+    }
+    -1
+}
+
+pub fn std_str_contains(s: str, sub: str) -> bool {
+    std_str_index_of(s, sub) >= 0
+}
+
+pub fn std_str_count(s: str, sub: str) -> i64 {
+    let n = s.len()
+    let m = sub.len()
+    if m == 0 || m > n { return 0 }
+    let first = sub.byte_at(0)
+    let limit = n - m
+    var count: i64 = 0
+    var i: i64 = 0
+    while i <= limit {
+        if s.byte_at(i) == first {
+            var j: i64 = 1
+            while j < m && s.byte_at(i + j) == sub.byte_at(j) {
+                j += 1
+            }
+            if j == m {
+                count += 1
+                i += m
+                continue
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+pub fn std_str_replace(s: str, old: str, rep: str) -> str {
+    let n = s.len()
+    let m = old.len()
+    if m == 0 || m > n { return s }
+    let first = old.byte_at(0)
+    let limit = n - m
+    var out = Bytes.with_capacity(n)
+    var i: i64 = 0
+    while i < n {
+        if i <= limit && s.byte_at(i) == first {
+            var j: i64 = 1
+            while j < m && s.byte_at(i + j) == old.byte_at(j) {
+                j += 1
+            }
+            if j == m {
+                out.push_str(rep)
+                i += m
+                continue
+            }
+        }
+        out.push(s.byte_at(i))
+        i += 1
+    }
+    str.from_bytes(out)
+}
+
+pub fn std_str_join(parts: StrVec, sep: str) -> str {
+    let k = parts.len()
+    if k == 0 { return "" }
+    var total: i64 = sep.len() * (k - 1)
+    for i in 0..k { total += parts[i].len() }
+    var out = Bytes.with_capacity(total)
+    for i in 0..k {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(parts[i])
+    }
+    str.from_bytes(out)
+}
+
+pub fn std_str_to_upper(s: str) -> str {
+    let n = s.len()
+    var out = Bytes.with_capacity(n)
+    for i in 0..n {
+        let c = s.byte_at(i)
+        if c >= 97 && c <= 122 {
+            out.push(c - 32)
+        } else {
+            out.push(c)
+        }
+    }
+    str.from_bytes(out)
+}
+
+pub fn std_str_to_lower(s: str) -> str {
+    let n = s.len()
+    var out = Bytes.with_capacity(n)
+    for i in 0..n {
+        let c = s.byte_at(i)
+        if c >= 65 && c <= 90 {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+    }
+    str.from_bytes(out)
+}
+
+pub fn std_str_split_lines(s: str) -> StrVec {
+    var out = StrVec.new()
+    let n = s.len()
+    if n == 0 { return out }
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        if s.byte_at(i) == 10 {
+            var end = i
+            if end > start && s.byte_at(end - 1) == 13 { end -= 1 }
+            out.push(str.slice(s, start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        var end = n
+        if end > start && s.byte_at(end - 1) == 13 { end -= 1 }
+        out.push(str.slice(s, start, end))
+    }
+    out
+}
+
+pub fn std_str_repeat(s: str, n: i64) -> str {
+    let slen = s.len()
+    if n <= 0 || slen == 0 { return "" }
+    var out = Bytes.with_capacity(slen * n)
+    for i in 0..n {
+        out.push_str(s)
+    }
+    str.from_bytes(out)
+}

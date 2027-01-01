@@ -1,0 +1,164 @@
+test "std.math constants, rounding, min/max/clamp, pow_i64" {
+    assert(math.abs(std.math.pi() - 3.141592653589793) < 1e-15)
+    assert(math.abs(std.math.e() - 2.718281828459045) < 1e-15)
+
+    assert_eq(std.math.floor(3.7), 3.0)
+    assert_eq(std.math.floor(3.0), 3.0)
+    assert_eq(std.math.floor(-3.2), -4.0)
+    assert_eq(std.math.floor(-3.0), -3.0)
+
+    assert_eq(std.math.ceil(3.2), 4.0)
+    assert_eq(std.math.ceil(3.0), 3.0)
+    assert_eq(std.math.ceil(-3.7), -3.0)
+    assert_eq(std.math.ceil(-3.0), -3.0)
+
+    assert_eq(std.math.trunc(3.9), 3.0)
+    assert_eq(std.math.trunc(-3.9), -3.0)
+
+    assert_eq(std.math.round(3.4), 3.0)
+    assert_eq(std.math.round(3.5), 4.0)
+    assert_eq(std.math.round(-3.4), -3.0)
+    assert_eq(std.math.round(-3.5), -4.0)
+
+    assert_eq(std.math.min_i64(3, 7), 3)
+    assert_eq(std.math.max_i64(3, 7), 7)
+    assert_eq(std.math.clamp_i64(-5, 0, 10), 0)
+    assert_eq(std.math.clamp_i64(5, 0, 10), 5)
+    assert_eq(std.math.clamp_i64(25, 0, 10), 10)
+
+    assert_eq(std.math.min_f64(1.5, -2.5), -2.5)
+    assert_eq(std.math.max_f64(1.5, -2.5), 1.5)
+    assert_eq(std.math.clamp_f64(12.5, 0.0, 10.0), 10.0)
+    assert_eq(std.math.clamp_f64(-1.5, 0.0, 10.0), 0.0)
+
+    assert_eq(std.math.pow_i64(2, 0), 1)
+    assert_eq(std.math.pow_i64(2, 10), 1024)
+    assert_eq(std.math.pow_i64(3, 13), 1594323)
+    assert_eq(std.math.pow_i64(-2, 5), -32)
+    assert_eq(std.math.pow_i64(5, -1), 0)
+}
+
+test "std.math exp, ln, pow, sin, cos accuracy and range" {
+    let pi = std.math.pi()
+    let e = std.math.e()
+
+    assert_eq(math.pi(), pi)
+    assert_eq(math.floor(3.5), 3.0)
+    assert_eq(math.pow_i64(2, 4), 16)
+
+    // exp
+    assert(math.abs(std.math.exp(0.0) - 1.0) < 1e-15)
+    assert(math.abs(std.math.exp(1.0) - e) < 1e-14)
+    assert(math.abs(std.math.exp(-1.0) - (1.0 / e)) < 1e-14)
+    assert(math.abs(std.math.exp(10.0) - 22026.465794806718) < 1e-9)
+    assert(math.abs(std.math.exp(-10.0) - 4.5399929762484854e-5) < 1e-15)
+
+    let large = std.math.exp(709.5)
+    assert(large > 1e308 && large < 1.0 / 0.0)
+
+    // ln
+    assert(math.abs(std.math.ln(1.0)) < 1e-15)
+    assert(math.abs(std.math.ln(e) - 1.0) < 1e-14)
+    assert(math.abs(std.math.ln(2.0) - 0.6931471805599453) < 1e-14)
+    assert(math.abs(std.math.ln(1000.0) - 6.907755278982137) < 1e-13)
+    assert(math.abs(std.math.ln(1e-100) - (-230.25850929940458)) < 1e-11)
+    assert(math.abs(std.math.ln(1e100) - 230.25850929940458) < 1e-11)
+    // Round-trip exp(ln(x)) == x
+    assert(math.abs(std.math.exp(std.math.ln(123.456)) - 123.456) < 1e-12)
+
+    // pow
+    assert_eq(std.math.pow(-1.0, 1000001.0), -1.0)
+    assert(math.abs(std.math.pow(2.0, 0.5) - math.sqrt(2.0)) < 1e-14)
+    assert(math.abs(std.math.pow(9.0, 1.5) - 27.0) < 1e-12)
+    assert(math.abs(std.math.pow(-2.0, 3.0) - (-8.0)) < 1e-14)
+    assert(math.abs(std.math.pow(2.0, -4.0) - 0.0625) < 1e-15)
+
+    // sin & cos across quadrants and large angles
+    assert(math.abs(std.math.sin(0.0)) < 1e-15)
+    assert(math.abs(std.math.cos(0.0) - 1.0) < 1e-15)
+    assert(math.abs(std.math.sin(pi * 0.5) - 1.0) < 1e-14)
+    assert(math.abs(std.math.cos(pi * 0.5)) < 1e-14)
+    assert(math.abs(std.math.sin(pi)) < 1e-14)
+    assert(math.abs(std.math.cos(pi) - (-1.0)) < 1e-14)
+    assert(math.abs(std.math.sin(-pi * 0.25) - (-0.7071067811865476)) < 1e-14)
+    assert(math.abs(std.math.cos(pi / 3.0) - 0.5) < 1e-14)
+    // Pythagorean identity sin^2 + cos^2 == 1 over wide range
+    var k: i64 = -50
+    while k <= 50 {
+        let a = (k as f64) * 1.37
+        let s = std.math.sin(a)
+        let c = std.math.cos(a)
+        assert(math.abs(s * s + c * c - 1.0) < 1e-13)
+        k += 1
+    }
+}
+
+test "std.rand OS entropy, fill_bytes, SplitMix64 determinism, range & f64" {
+    let e1 = std.rand.entropy_u64()
+    let e2 = std.rand.entropy_u64()
+    assert(e1 != 0 || e2 != 0)
+    assert(e1 != e2)
+
+    var rb = Bytes.new()
+    std.rand.fill_bytes(mut rb, 300)
+    std.rand.fill_bytes(mut rb, 0)
+    assert_eq(rb.len(), 300)
+    var nz: i64 = 0
+    for i in 0..rb.len() {
+        if rb[i] != 0 { nz += 1 }
+    }
+    assert(nz > 200)
+
+    // Determinism
+    var r1: Rng = std.rand.from_seed(123456789)
+    var r2 = std.rand.from_seed(123456789)
+    for i in 0..20 {
+        assert_eq(std.rand.next_u64(mut r1), std.rand.next_u64(mut r2))
+    }
+
+    // Range [lo, hi) & rough uniformity
+    var seeded = std.rand.new()
+    assert(std.rand.f64(mut seeded) < 1.0)
+    var r3 = std.rand.from_seed(42)
+    assert_eq(std.rand.range(mut r3, 3, 3), 3)
+    var buckets = Vec.zeroed(10)
+    for i in 0..5000 {
+        let v = std.rand.range(mut r3, -5, 5)
+        assert(v >= -5 && v < 5)
+        buckets[v + 5] = buckets[v + 5] + 1
+    }
+    for b in 0..10 {
+        assert(buckets[b] > 300 && buckets[b] < 700)
+    }
+
+    // f64 in [0.0, 1.0)
+    var fsum: f64 = 0.0
+    for i in 0..2000 {
+        let u = std.rand.f64(mut r3)
+        assert(u >= 0.0 && u < 1.0)
+        fsum += u
+    }
+    let mean = fsum / 2000.0
+    assert(mean > 0.42 && mean < 0.58)
+}
+
+test "std.time wall clock, monotonic_ns, and format_utc" {
+    let sec = std.time.now_unix()
+    let ms = std.time.now_ms()
+    assert(sec > 1700000000)
+    assert(ms >= sec * 1000 && ms < (sec + 5) * 1000)
+
+    let t0 = std.time.monotonic_ns()
+    var spin: i64 = 0
+    for i in 0..10000 { spin += i }
+    let t1 = std.time.monotonic_ns()
+    assert(t0 > 0)
+    assert(t1 >= t0)
+    assert(spin > 0)
+
+    assert(std.time.format_utc(0) == "1970-01-01T00:00:00Z")
+    assert(std.time.format_utc(-1) == "1969-12-31T23:59:59Z")
+    assert(std.time.format_utc(951782400) == "2000-02-29T00:00:00Z")
+    assert(std.time.format_utc(1767225599) == "2025-12-31T23:59:59Z")
+    assert(std.time.format_utc(1767225600) == "2026-01-01T00:00:00Z")
+}
