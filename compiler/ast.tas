@@ -157,6 +157,17 @@ pub struct AstProgram {
     enum_var_off: Vec[i64],
     enum_var_cnt: Vec[i64],
 
+    // Top-level const declarations (indexed by const_id):
+    const_names: StrVec,
+    const_map: StrMap,
+    const_ty_kind: Vec[i64],
+    const_decl_ty: Vec[i64],
+    const_val_i64: Vec[i64],
+    const_expr: Vec[i64],
+    const_is_pub: Vec[i64],
+    const_line: Vec[i64],
+    const_state: Vec[i64],
+
     // Function declarations (indexed by fn_id):
     //   param slice in `pool`: [name_str_id, ty_kind, ty_id, is_mut] (4 words per param)
     fn_names: StrVec,
@@ -169,6 +180,13 @@ pub struct AstProgram {
     fn_body_blk: Vec[i64],
     fn_is_pub: Vec[i64],
     fn_line: Vec[i64],
+    fn_self_mode: Vec[i64],
+    fn_impl_struct: Vec[i64],
+    fn_impl_type_str: Vec[i64],
+
+    // Impl block headers (including empty impl blocks, for target validation):
+    impl_type_strs: Vec[i64],
+    impl_lines: Vec[i64],
 
     // Test declarations (indexed by test_id):
     test_names: StrVec,
@@ -219,6 +237,16 @@ pub fn ast_program_new() -> AstProgram {
         enum_var_off: Vec.new(),
         enum_var_cnt: Vec.new(),
 
+        const_names: StrVec.new(),
+        const_map: StrMap.new(),
+        const_ty_kind: Vec.new(),
+        const_decl_ty: Vec.new(),
+        const_val_i64: Vec.new(),
+        const_expr: Vec.new(),
+        const_is_pub: Vec.new(),
+        const_line: Vec.new(),
+        const_state: Vec.new(),
+
         fn_names: StrVec.new(),
         std_modules: StrMap.new(),
         fn_map: StrMap.new(),
@@ -229,6 +257,12 @@ pub fn ast_program_new() -> AstProgram {
         fn_body_blk: Vec.new(),
         fn_is_pub: Vec.new(),
         fn_line: Vec.new(),
+        fn_self_mode: Vec.new(),
+        fn_impl_struct: Vec.new(),
+        fn_impl_type_str: Vec.new(),
+
+        impl_type_strs: Vec.new(),
+        impl_lines: Vec.new(),
 
         test_names: StrVec.new(),
         test_body_blk: Vec.new(),
@@ -354,6 +388,22 @@ pub fn ast_struct_field_type_id(p: AstProgram, sid: i64, fname: str) -> i64 {
 pub fn ast_find_fn(p: AstProgram, name: str) -> i64 {
     if p.fn_map.has(name) { return p.fn_map.get(name) }
     -1
+}
+
+pub fn ast_find_const(p: AstProgram, name: str) -> i64 {
+    p.const_map.get_or(name, -1)
+}
+
+pub fn ast_const_str(p: AstProgram, cid: i64) -> str {
+    p.str_pool[p.const_val_i64[cid]]
+}
+
+pub fn ast_impl_fn_name(tname: str, mname: str) -> str {
+    str.concat("$impl::", str.concat(tname, str.concat("::", mname)))
+}
+
+pub fn ast_find_impl_fn(p: AstProgram, tname: str, mname: str) -> i64 {
+    ast_find_fn(p, ast_impl_fn_name(tname, mname))
 }
 
 // Pure TAS modules expose their public std_<module>_<name> declarations.

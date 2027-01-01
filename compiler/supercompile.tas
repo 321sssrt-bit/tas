@@ -75,6 +75,8 @@ pub fn sc_scan_expr(mut prog: AstProgram, eid: i64) {
         sc_scan_expr(mut prog, a)
         sc_scan_block(mut prog, b)
         sc_scan_block(mut prog, c)
+    } else if k == AST_EXPR_CAST() {
+        sc_scan_expr(mut prog, a)
     } else if k == AST_EXPR_FORMAT() {
         for i in 0..b { sc_scan_expr(mut prog, prog.pool[a + i]) }
     } else if k == AST_EXPR_MATCH() {
@@ -425,21 +427,24 @@ pub struct PeEnv {
     continuing: i64,
 }
 
-pub fn pe_lookup(env: PeEnv, name: str) -> i64 {
+pub fn pe_find_local(env: PeEnv, name: str) -> i64 {
     var i = env.var_names.len() - 1
     while i >= 0 {
-        if str.eq(env.var_names[i], name) { return env.var_vals[i] }
+        if str.eq(env.var_names[i], name) { return i }
         i -= 1
     }
+    -1
+}
+
+pub fn pe_lookup(env: PeEnv, name: str) -> i64 {
+    let idx = pe_find_local(env, name)
+    if idx >= 0 { return env.var_vals[idx] }
     0
 }
 
 pub fn pe_lookup_is_bool(env: PeEnv, name: str) -> bool {
-    var i = env.var_names.len() - 1
-    while i >= 0 {
-        if str.eq(env.var_names[i], name) { return env.var_is_bool[i] != 0 }
-        i -= 1
-    }
+    let idx = pe_find_local(env, name)
+    if idx >= 0 { return env.var_is_bool[idx] != 0 }
     false
 }
 
@@ -456,7 +461,11 @@ pub fn pe_expr_is_bool(prog: AstProgram, env: PeEnv, eid: i64) -> bool {
                a == AST_OP_GT() || a == AST_OP_GE()
     }
     if k == AST_EXPR_VAR() {
-        return pe_lookup_is_bool(env, prog.str_pool[a])
+        let nm = prog.str_pool[a]
+        let idx = pe_find_local(env, nm)
+        if idx >= 0 { return env.var_is_bool[idx] != 0 }
+        let cid = ast_find_const(prog, nm)
+        return cid >= 0 && prog.const_ty_kind[cid] == AST_TY_BOOL()
     }
     if k == AST_EXPR_CALL() {
         let fid = ast_find_fn(prog, prog.str_pool[a])
@@ -494,7 +503,17 @@ pub fn pe_eval_expr(prog: AstProgram, mut env: PeEnv, eid: i64) -> i64 {
     let c = prog.expr_c[eid]
 
     if k == AST_EXPR_INT() || k == AST_EXPR_BOOL() { return a }
-    if k == AST_EXPR_VAR() { return pe_lookup(env, prog.str_pool[a]) }
+    if k == AST_EXPR_VAR() {
+        let nm = prog.str_pool[a]
+        let idx = pe_find_local(env, nm)
+        if idx >= 0 { return env.var_vals[idx] }
+        let cid = ast_find_const(prog, nm)
+        if cid >= 0 && (prog.const_ty_kind[cid] == AST_TY_I64() || prog.const_ty_kind[cid] == AST_TY_BOOL()) {
+            return prog.const_val_i64[cid]
+        }
+        env.aborted = 1
+        return 0
+    }
     if k == AST_EXPR_UNOP() {
         let v = pe_eval_expr(prog, mut env, b)
         if a == AST_UNOP_NEG() { return 0 - v }
@@ -570,8 +589,20 @@ pub fn pe_eval_expr(prog: AstProgram, mut env: PeEnv, eid: i64) -> i64 {
                 env.stdout_bytes.push(10)
                 return 0
             }
+            if prog.expr_kind[ae] == AST_EXPR_VAR() {
+                let vnm = prog.str_pool[prog.expr_a[ae]]
+                if pe_find_local(env, vnm) < 0 {
+                    let cid = ast_find_const(prog, vnm)
+                    if cid >= 0 && prog.const_ty_kind[cid] == AST_TY_STR() {
+                        env.stdout_bytes.push_str(ast_const_str(prog, cid))
+                        env.stdout_bytes.push(10)
+                        return 0
+                    }
+                }
+            }
             let is_b = pe_expr_is_bool(prog, env, ae)
             let v = pe_eval_expr(prog, mut env, ae)
+            if env.aborted != 0 { return 0 }
             if is_b {
                 if v != 0 { env.stdout_bytes.push_str("true") }
                 else { env.stdout_bytes.push_str("false") }
@@ -644,6 +675,7 @@ pub fn pe_eval_block(prog: AstProgram, mut env: PeEnv, bid: i64) -> i64 {
             if is_b { env.var_is_bool.push(1) } else { env.var_is_bool.push(0) }
         } else if sk == AST_STMT_ASSIGN() {
             let nm = prog.str_pool[a]
+            if pe_find_local(env, nm) < 0 { env.aborted = 1; return 0 }
             let rv = pe_eval_expr(prog, mut env, c)
             var nv = rv
             if b == AST_ASSIGN_ADD() { nv = pe_lookup(env, nm) + rv }

@@ -11,10 +11,12 @@ fn tc_type(k: i64, id: i64) -> i64 {
 struct TypeChecker {
     names: StrVec,
     types: Vec[i64],
+    muts: Vec[i64],
     branches: Vec[i64], // (expr, result type) pairs for typed MIR joins
     builtins: StrMap,
     signatures: StrVec,
     owner: str,
+    cur_fid: i64,
     result: i64,
     loop_depth: i64,
     failed: bool,
@@ -60,25 +62,112 @@ fn tc_expect(p: AstProgram, mut t: TypeChecker, ln: i64, want: i64, got: i64, wh
         str.concat(tc_name(p, want), str.concat(", got ", tc_name(p, got))))))
 }
 
-fn tc_bind(mut t: TypeChecker, name: str, ty: i64) {
+fn tc_bind(mut t: TypeChecker, name: str, ty: i64, is_mut: i64) {
     t.names.push(name)
     t.types.push(ty)
+    t.muts.push(is_mut)
 }
 
 fn tc_restore(mut t: TypeChecker, n: i64) {
     while t.names.len() > n {
         let _name = t.names.pop()
         let _type = t.types.pop()
+        let _mut = t.muts.pop()
     }
 }
 
-fn tc_lookup(mut t: TypeChecker, name: str, ln: i64) -> i64 {
+fn tc_find_local(mut t: TypeChecker, name: str) -> i64 {
     var i = t.names.len()
     while i > 0 {
         i -= 1
-        if str.eq(t.names[i], name) { return t.types[i] }
+        if str.eq(t.names[i], name) { return i }
     }
+    -1
+}
+
+fn tc_lookup(p: AstProgram, mut t: TypeChecker, name: str, ln: i64) -> i64 {
+    let idx = tc_find_local(mut t, name)
+    if idx >= 0 { return t.types[idx] }
+    let cid = ast_find_const(p, name)
+    if cid >= 0 { return p.const_ty_kind[cid] }
     tc_error(mut t, ln, str.concat("undefined variable ", name))
+}
+
+fn tc_is_readonly_self(p: AstProgram, mut t: TypeChecker, idx: i64) -> bool {
+    idx == 0 && t.cur_fid >= 0 && p.fn_self_mode[t.cur_fid] == 1
+}
+
+fn tc_place_is_readonly_self(p: AstProgram, mut t: TypeChecker, eid: i64) -> bool {
+    if eid < 0 { return false }
+    let k = p.expr_kind[eid]
+    if k == AST_EXPR_VAR() {
+        let idx = tc_find_local(mut t, p.str_pool[p.expr_a[eid]])
+        return tc_is_readonly_self(p, mut t, idx)
+    }
+    if k == AST_EXPR_FIELD() || k == AST_EXPR_INDEX() {
+        return tc_place_is_readonly_self(p, mut t, p.expr_a[eid])
+    }
+    false
+}
+
+fn tc_place_type(p: AstProgram, mut t: TypeChecker, eid: i64) -> i64 {
+    if eid < 0 { return AST_TY_UNKNOWN() }
+    let k = p.expr_kind[eid]
+    if k == AST_EXPR_VAR() {
+        let idx = tc_find_local(mut t, p.str_pool[p.expr_a[eid]])
+        if idx >= 0 { return t.types[idx] }
+        return AST_TY_UNKNOWN()
+    }
+    if k == AST_EXPR_FIELD() {
+        let bty = tc_place_type(p, mut t, p.expr_a[eid])
+        if (bty & 255) != AST_TY_STRUCT() { return AST_TY_UNKNOWN() }
+        let sid = bty >> 8
+        let fname = p.str_pool[p.expr_b[eid]]
+        let fk = ast_struct_field_type_kind(p, sid, fname)
+        if fk == AST_TY_UNKNOWN() { return AST_TY_UNKNOWN() }
+        return tc_type(fk, ast_struct_field_type_id(p, sid, fname))
+    }
+    if k == AST_EXPR_INDEX() {
+        let bty = tc_place_type(p, mut t, p.expr_a[eid])
+        if (bty & 255) == AST_TY_VEC_STRUCT() { return tc_type(AST_TY_STRUCT(), bty >> 8) }
+        if bty == AST_TY_VEC_I64() || bty == AST_TY_BYTES() { return AST_TY_I64() }
+        if bty == AST_TY_VEC_F64() { return AST_TY_F64() }
+        if bty == AST_TY_STRVEC() { return AST_TY_STR() }
+        return AST_TY_UNKNOWN()
+    }
+    AST_TY_UNKNOWN()
+}
+
+fn tc_is_mutable_place(p: AstProgram, mut t: TypeChecker, eid: i64) -> bool {
+    if eid < 0 { return false }
+    let k = p.expr_kind[eid]
+    if k == AST_EXPR_VAR() {
+        let idx = tc_find_local(mut t, p.str_pool[p.expr_a[eid]])
+        return idx >= 0 && t.muts[idx] != 0
+    }
+    if k == AST_EXPR_FIELD() {
+        let base = p.expr_a[eid]
+        let bty = tc_place_type(p, mut t, base)
+        if (bty & 255) != AST_TY_STRUCT() { return false }
+        let fname = p.str_pool[p.expr_b[eid]]
+        if ast_struct_field_type_kind(p, bty >> 8, fname) == AST_TY_UNKNOWN() { return false }
+        return tc_is_mutable_place(p, mut t, base)
+    }
+    if k == AST_EXPR_INDEX() {
+        let base = p.expr_a[eid]
+        let bty = tc_place_type(p, mut t, base)
+        if (bty & 255) != AST_TY_VEC_STRUCT() { return false }
+        return tc_is_mutable_place(p, mut t, base)
+    }
+    false
+}
+
+fn tc_is_mut_container_method(name: str) -> bool {
+    str.eq(name, "push") || str.eq(name, "pop") || str.eq(name, "clear") ||
+    str.eq(name, "insert") || str.eq(name, "remove") ||
+    str.eq(name, "push_u32_le") || str.eq(name, "push_u64_le") ||
+    str.eq(name, "set_u32_le") || str.eq(name, "set_u64_le") ||
+    str.eq(name, "push_bytes") || str.eq(name, "push_str")
 }
 
 // Intrinsics and source-level methods have no matching TAS declaration.
@@ -284,27 +373,35 @@ fn tc_arity(mut t: TypeChecker, ln: i64, name: str, want: i64, got: i64) -> i64 
         str.concat(" arguments, got ", str.from_i64(got))))))
 }
 
+fn tc_call_fn(p: AstProgram, mut t: TypeChecker, fid: i64, name: str, param_start: i64, off: i64, ln: i64) -> i64 {
+    let n = p.pool[off]
+    let want_cnt = p.fn_param_cnt[fid] - param_start
+    if n != want_cnt { return tc_arity(mut t, ln, name, want_cnt, n) }
+    for i in 0..n {
+        let param = p.fn_param_off[fid] + (param_start + i) * 4
+        let want = tc_type(p.pool[param + 1], p.pool[param + 2])
+        let arg = p.pool[off + 1 + i * 2]
+        let by_ref = p.pool[off + 2 + i * 2]
+        let got = tc_expr(p, mut t, arg)
+        if by_ref != p.pool[param + 3] {
+            return tc_error(mut t, ln, str.concat("mut argument mismatch in ", name))
+        }
+        if by_ref != 0 && (got != want || !tc_is_mutable_place(p, mut t, arg)) {
+            return tc_error(mut t, ln, str.concat("incompatible mutable reference in ", name))
+        }
+        tc_expect(p, mut t, ln, want, got, name)
+    }
+    tc_type(p.fn_ret_ty_kind[fid], p.fn_ret_ty_id[fid])
+}
+
 fn tc_call(p: AstProgram, mut t: TypeChecker, name: str, off: i64, ln: i64) -> i64 {
+    if str.starts_with(name, "$impl::") {
+        return tc_error(mut t, ln, str.concat("undefined function or method ", name))
+    }
     let n = p.pool[off]
     let fid = p.fn_map.get_or(name, -1)
     if fid >= 0 {
-        if n != p.fn_param_cnt[fid] { return tc_arity(mut t, ln, name, p.fn_param_cnt[fid], n) }
-        for i in 0..n {
-            let param = p.fn_param_off[fid] + i * 4
-            let want = tc_type(p.pool[param + 1], p.pool[param + 2])
-            let arg = p.pool[off + 1 + i * 2]
-            let by_ref = p.pool[off + 2 + i * 2]
-            let got = tc_expr(p, mut t, arg)
-            if by_ref != p.pool[param + 3] {
-                return tc_error(mut t, ln, str.concat("mut argument mismatch in ", name))
-            }
-            if by_ref != 0 && (got != want ||
-               (p.expr_kind[arg] != AST_EXPR_VAR() && p.expr_kind[arg] != AST_EXPR_FIELD())) {
-                return tc_error(mut t, ln, str.concat("incompatible mutable reference in ", name))
-            }
-            tc_expect(p, mut t, ln, want, got, name)
-        }
-        return tc_type(p.fn_ret_ty_kind[fid], p.fn_ret_ty_id[fid])
+        return tc_call_fn(p, mut t, fid, name, 0, off, ln)
     }
 
     // Overloads whose signatures depend on argument count or type.
@@ -337,9 +434,11 @@ fn tc_call(p: AstProgram, mut t: TypeChecker, name: str, off: i64, ln: i64) -> i
         let need_ref = str.eq(name, "std.sort.i64") || (i > 0 && str.starts_with(name, "__tas_vld")) ||
                        (i == 1 && str.eq(name, "std.crypto.sha256_into"))
         if by_ref != need_ref { return tc_error(mut t, ln, str.concat("mut argument mismatch in ", name)) }
-        if by_ref && str.eq(name, "std.crypto.sha256_into") &&
-           p.expr_kind[arg] != AST_EXPR_VAR() && p.expr_kind[arg] != AST_EXPR_FIELD() {
-            return tc_error(mut t, ln, "sha256_into requires a mutable destination")
+        if by_ref && !tc_is_mutable_place(p, mut t, arg) {
+            if str.eq(name, "std.crypto.sha256_into") {
+                return tc_error(mut t, ln, "sha256_into requires a mutable destination")
+            }
+            return tc_error(mut t, ln, str.concat("incompatible mutable reference in ", name))
         }
         let got = tc_expr(p, mut t, arg)
         tc_expect(p, mut t, ln, tc_code(sig.byte_at(i + 1)), got, name)
@@ -414,12 +513,24 @@ fn tc_method(p: AstProgram, mut t: TypeChecker, recv: i64, name: str, off: i64, 
     }
     if p.expr_kind[recv] == AST_EXPR_VAR() {
         let r = p.str_pool[p.expr_a[recv]]
-        let en = p.enum_map.get_or(r, -1)
-        if en >= 0 { return tc_variant(p, mut t, en, name, off, ln) }
-        if str.eq(r, "Vec") || str.eq(r, "Vec[f64]") || str.eq(r, "StrVec") || str.eq(r, "Bytes") ||
-           str.eq(r, "HashMap") || str.eq(r, "StrMap") || str.eq(r, "BinaryHeap") || str.eq(r, "str") ||
-           str.eq(r, "math") || str.eq(r, "args") || str.eq(r, "Clock") || str.eq(r, "task") {
-            return tc_call(p, mut t, str.concat(r, str.concat(".", name)), off, ln)
+        if tc_find_local(mut t, r) < 0 {
+            let en = p.enum_map.get_or(r, -1)
+            if en >= 0 { return tc_variant(p, mut t, en, name, off, ln) }
+            if p.struct_map.has(r) {
+                let fid = ast_find_impl_fn(p, r, name)
+                if fid < 0 {
+                    return tc_error(mut t, ln, str.concat("unknown associated function ", str.concat(r, str.concat(".", name))))
+                }
+                if p.fn_self_mode[fid] != 0 {
+                    return tc_error(mut t, ln, str.concat("instance method cannot be called on type ", str.concat(r, str.concat(".", name))))
+                }
+                return tc_call_fn(p, mut t, fid, str.concat(r, str.concat(".", name)), 0, off, ln)
+            }
+            if str.eq(r, "Vec") || str.eq(r, "Vec[f64]") || str.eq(r, "StrVec") || str.eq(r, "Bytes") ||
+               str.eq(r, "HashMap") || str.eq(r, "StrMap") || str.eq(r, "BinaryHeap") || str.eq(r, "str") ||
+               str.eq(r, "math") || str.eq(r, "args") || str.eq(r, "Clock") || str.eq(r, "task") {
+                return tc_call(p, mut t, str.concat(r, str.concat(".", name)), off, ln)
+            }
         }
     }
     if p.expr_kind[recv] == AST_EXPR_FIELD() {
@@ -432,12 +543,32 @@ fn tc_method(p: AstProgram, mut t: TypeChecker, recv: i64, name: str, off: i64, 
         }
     }
     let ty = tc_expr(p, mut t, recv)
+    if (ty & 255) == AST_TY_STRUCT() {
+        let tname = p.struct_names[ty >> 8]
+        let fid = ast_find_impl_fn(p, tname, name)
+        if fid < 0 {
+            return tc_error(mut t, ln, str.concat("unknown method on struct ", str.concat(tname, str.concat(".", name))))
+        }
+        if p.fn_self_mode[fid] == 0 {
+            return tc_error(mut t, ln, str.concat("associated function cannot be called on instance ", str.concat(tname, str.concat(".", name))))
+        }
+        if p.fn_self_mode[fid] == 2 && !tc_is_mutable_place(p, mut t, recv) {
+            return tc_error(mut t, ln, "cannot call mut self method on immutable or temporary value")
+        }
+        return tc_call_fn(p, mut t, fid, str.concat(tname, str.concat(".", name)), 1, off, ln)
+    }
     if (ty & 255) == AST_TY_VEC_STRUCT() {
+        if tc_is_mut_container_method(name) && tc_place_is_readonly_self(p, mut t, recv) {
+            return tc_error(mut t, ln, "cannot mutate container field of immutable self")
+        }
         return tc_vec_method(p, mut t, ty >> 8, false, name, off, ln)
     }
     if str.eq(name, "len") && ((ty >= AST_TY_STR() && ty <= AST_TY_JSON_DOC()) || ty == AST_TY_VEC_F64()) {
         if p.pool[off] != 0 { return tc_arity(mut t, ln, name, 0, p.pool[off]) }
         return AST_TY_I64()
+    }
+    if tc_is_mut_container_method(name) && tc_place_is_readonly_self(p, mut t, recv) {
+        return tc_error(mut t, ln, "cannot mutate container field of immutable self")
     }
     let key = str.concat(".", str.concat(tc_name(p, ty), str.concat(".", name)))
     tc_call(p, mut t, key, off, ln)
@@ -507,10 +638,63 @@ fn tc_match(p: AstProgram, mut t: TypeChecker, scrut: i64, off: i64, ln: i64) ->
                 fallback = true
             } else if en == AST_ARM_LITERAL() {
                 for j in 0..p.pool[arm + 3] {
-                    let pat = tc_expr(p, mut t, p.pool[p.pool[arm + 2] + j])
-                    tc_expect(p, mut t, ln, ty, pat, "match pattern")
+                    let pe = p.pool[p.pool[arm + 2] + j]
+                    let pk = p.expr_kind[pe]
+                    if pk == AST_EXPR_INT() {
+                        tc_expect(p, mut t, ln, ty, AST_TY_I64(), "match pattern")
+                    } else if pk == AST_EXPR_STR() {
+                        tc_expect(p, mut t, ln, ty, AST_TY_STR(), "match pattern")
+                    } else if pk == AST_EXPR_VAR() {
+                        let nm = p.str_pool[p.expr_a[pe]]
+                        if tc_find_local(mut t, nm) >= 0 {
+                            let _err = tc_error(mut t, ln, str.concat("match pattern cannot use local variable ", nm))
+                        } else {
+                            let cid = ast_find_const(p, nm)
+                            if cid < 0 {
+                                let _err = tc_error(mut t, ln, str.concat("match pattern must be literal or const, got ", nm))
+                            } else {
+                                tc_expect(p, mut t, ln, ty, p.const_ty_kind[cid], "match pattern")
+                            }
+                        }
+                    } else if pk == AST_EXPR_UNOP() && p.expr_a[pe] == AST_UNOP_NEG() {
+                        let sub = p.expr_b[pe]
+                        if p.expr_kind[sub] == AST_EXPR_INT() {
+                            tc_expect(p, mut t, ln, ty, AST_TY_I64(), "match pattern")
+                        } else if p.expr_kind[sub] == AST_EXPR_VAR() {
+                            let nm = p.str_pool[p.expr_a[sub]]
+                            if tc_find_local(mut t, nm) >= 0 {
+                                let _err = tc_error(mut t, ln, str.concat("match pattern cannot use local variable ", nm))
+                            } else {
+                                let cid = ast_find_const(p, nm)
+                                if cid < 0 {
+                                    let _err = tc_error(mut t, ln, str.concat("match pattern must be literal or const, got ", nm))
+                                } else if p.const_ty_kind[cid] != AST_TY_I64() {
+                                    let _err = tc_error(mut t, ln, "negated match pattern requires i64 const")
+                                } else {
+                                    tc_expect(p, mut t, ln, ty, AST_TY_I64(), "match pattern")
+                                }
+                            }
+                        } else {
+                            let _err = tc_error(mut t, ln, "invalid match pattern")
+                        }
+                    } else {
+                        let _err = tc_error(mut t, ln, "match pattern must be integer, string, or const")
+                    }
                 }
             } else { return tc_error(mut t, ln, "expected literal pattern or _") }
+            let got = tc_block(p, mut t, p.pool[arm + 4])
+            result = tc_join(p, mut t, ln, result, got)
+            continue
+        }
+        if en == AST_ARM_LITERAL() {
+            if p.pool[arm + 3] != 1 { return tc_error(mut t, ln, "expected enum variant") }
+            let pe = p.pool[p.pool[arm + 2]]
+            if p.expr_kind[pe] != AST_EXPR_VAR() { return tc_error(mut t, ln, "expected enum variant") }
+            let vname = p.str_pool[p.expr_a[pe]]
+            let tag = ast_enum_variant_tag(p, id, vname)
+            if tag < 0 { return tc_error(mut t, ln, str.concat("unknown variant ", vname)) }
+            let v = p.enum_var_off[id] + tag * 3
+            if p.pool[v + 2] != 0 { return tc_error(mut t, ln, str.concat("wrong binding count for ", vname)) }
             let got = tc_block(p, mut t, p.pool[arm + 4])
             result = tc_join(p, mut t, ln, result, got)
             continue
@@ -527,7 +711,7 @@ fn tc_match(p: AstProgram, mut t: TypeChecker, scrut: i64, off: i64, ln: i64) ->
         let saved = t.names.len()
         for j in 0..count {
             let binding = p.str_pool[p.pool[p.pool[arm + 2] + j]]
-            tc_bind(mut t, binding, tc_type(p.pool[fields + j], p.pool[fields + count + j]))
+            tc_bind(mut t, binding, tc_type(p.pool[fields + j], p.pool[fields + count + j]), 0)
         }
         let got = tc_block(p, mut t, p.pool[arm + 4])
         tc_restore(mut t, saved)
@@ -549,7 +733,7 @@ fn tc_expr(p: AstProgram, mut t: TypeChecker, e: i64) -> i64 {
     if k == AST_EXPR_BOOL() { return AST_TY_BOOL() }
     if k == AST_EXPR_FLOAT() { return AST_TY_F64() }
     if k == AST_EXPR_STR() { return AST_TY_STR() }
-    if k == AST_EXPR_VAR() { return tc_lookup(mut t, p.str_pool[a], ln) }
+    if k == AST_EXPR_VAR() { return tc_lookup(p, mut t, p.str_pool[a], ln) }
     if k == AST_EXPR_CALL() { return tc_call(p, mut t, p.str_pool[a], b, ln) }
     if k == AST_EXPR_METHOD() { return tc_method(p, mut t, a, p.str_pool[b], c, ln) }
     if k == AST_EXPR_INDEX() { return tc_index(p, mut t, a, b, ln) }
@@ -639,20 +823,42 @@ fn tc_stmt(p: AstProgram, mut t: TypeChecker, s: i64) -> bool {
             let _err = tc_error(mut t, ln, str.concat("invalid type for ", p.str_pool[a]))
         }
         tc_expect(p, mut t, ln, ty, got, p.str_pool[a])
-        tc_bind(mut t, p.str_pool[a], ty)
+        tc_bind(mut t, p.str_pool[a], ty, p.stmt_e[s])
     } else if k == AST_STMT_ASSIGN() || k == AST_STMT_FIELD_ASSIGN() || k == AST_STMT_INDEX_ASSIGN() {
         var ty = AST_TY_UNKNOWN()
         var op = c
         var rhs = d
         if k == AST_STMT_ASSIGN() {
-            ty = tc_lookup(mut t, p.str_pool[a], ln)
+            let nm = p.str_pool[a]
+            let idx = tc_find_local(mut t, nm)
+            if idx < 0 {
+                if ast_find_const(p, nm) >= 0 {
+                    let _err = tc_error(mut t, ln, str.concat("cannot assign to const ", nm))
+                } else {
+                    let _err = tc_error(mut t, ln, str.concat("undefined variable ", nm))
+                }
+                return false
+            }
+            if tc_is_readonly_self(p, mut t, idx) {
+                let _err = tc_error(mut t, ln, "cannot mutate immutable self")
+                return false
+            }
+            ty = t.types[idx]
             op = b
             rhs = c
         } else if k == AST_STMT_FIELD_ASSIGN() {
             let base = tc_expr(p, mut t, a)
             ty = tc_field(p, mut t, base, p.str_pool[b], ln)
+            if tc_place_is_readonly_self(p, mut t, a) {
+                let _err = tc_error(mut t, ln, "cannot mutate field of immutable self")
+                return false
+            }
         } else {
             ty = tc_index(p, mut t, a, b, ln)
+            if tc_place_is_readonly_self(p, mut t, a) {
+                let _err = tc_error(mut t, ln, "cannot mutate element of immutable self")
+                return false
+            }
         }
         let got = tc_expr(p, mut t, rhs)
         if op > AST_ASSIGN_DIV() && (ty != AST_TY_I64() || got != AST_TY_I64()) {
@@ -677,7 +883,7 @@ fn tc_stmt(p: AstProgram, mut t: TypeChecker, s: i64) -> bool {
         var elem = AST_TY_I64()
         if container != AST_TY_STR() { elem = tc_element(p, mut t, container, ln) }
         let saved = t.names.len()
-        tc_bind(mut t, p.str_pool[a], elem)
+        tc_bind(mut t, p.str_pool[a], elem, 0)
         t.loop_depth += 1
         let _body = tc_block(p, mut t, p.stmt_e[s])
         t.loop_depth -= 1
@@ -688,7 +894,7 @@ fn tc_stmt(p: AstProgram, mut t: TypeChecker, s: i64) -> bool {
         tc_expect(p, mut t, ln, AST_TY_I64(), lo, "range start")
         tc_expect(p, mut t, ln, AST_TY_I64(), hi, "range end")
         let saved = t.names.len()
-        tc_bind(mut t, p.str_pool[a], AST_TY_I64())
+        tc_bind(mut t, p.str_pool[a], AST_TY_I64(), 0)
         t.loop_depth += 1
         let _body = tc_block(p, mut t, p.stmt_e[s])
         t.loop_depth -= 1
@@ -736,10 +942,26 @@ fn tc_block(p: AstProgram, mut t: TypeChecker, blk: i64) -> i64 {
 
 pub fn type_check(mut p: AstProgram) -> bool {
     var t = TypeChecker {
-        names: StrVec.new(), types: Vec.new(), branches: Vec.new(), builtins: StrMap.new(), signatures: StrVec.new(),
-        owner: "", result: AST_TY_VOID(), loop_depth: 0, failed: false,
+        names: StrVec.new(), types: Vec.new(), muts: Vec.new(), branches: Vec.new(),
+        builtins: StrMap.new(), signatures: StrVec.new(),
+        owner: "", cur_fid: -1, result: AST_TY_VOID(), loop_depth: 0, failed: false,
     }
     tc_register(mut t)
+    for i in 0..p.impl_type_strs.len() {
+        let tname = p.str_pool[p.impl_type_strs[i]]
+        if ast_find_struct(p, tname) < 0 {
+            t.owner = str.concat("impl ", tname)
+            let _err = tc_error(mut t, p.impl_lines[i], str.concat("impl target must be a struct, got ", tname))
+            return false
+        }
+    }
+    for fid in 0..p.fn_names.len() {
+        if p.fn_impl_type_str[fid] >= 0 && p.fn_impl_struct[fid] < 0 {
+            t.owner = p.fn_names[fid]
+            let _err = tc_error(mut t, p.fn_line[fid], str.concat("impl target must be a struct, got ", p.str_pool[p.fn_impl_type_str[fid]]))
+            return false
+        }
+    }
     for sid in 0..p.struct_names.len() {
         for j in 0..p.struct_field_cnt[sid] {
             let off = p.struct_field_off[sid] + j * 3
@@ -763,6 +985,7 @@ pub fn type_check(mut p: AstProgram) -> bool {
     }
     for fid in 0..p.fn_names.len() {
         t.owner = p.fn_names[fid]
+        t.cur_fid = fid
         t.result = tc_type(p.fn_ret_ty_kind[fid], p.fn_ret_ty_id[fid])
         if t.result != AST_TY_VOID() && !tc_valid_type(p, p.fn_ret_ty_kind[fid], p.fn_ret_ty_id[fid]) {
             let _err = tc_error(mut t, p.fn_line[fid], "unknown return type")
@@ -774,7 +997,12 @@ pub fn type_check(mut p: AstProgram) -> bool {
                 let _err = tc_error(mut t, p.fn_line[fid], "invalid parameter type")
                 return false
             }
-            tc_bind(mut t, p.str_pool[p.pool[off]], tc_type(p.pool[off + 1], p.pool[off + 2]))
+            let pname = p.str_pool[p.pool[off]]
+            if tc_find_local(mut t, pname) >= 0 {
+                let _err = tc_error(mut t, p.fn_line[fid], str.concat("duplicate parameter ", pname))
+                return false
+            }
+            tc_bind(mut t, pname, tc_type(p.pool[off + 1], p.pool[off + 2]), p.pool[off + 3])
         }
         let body = p.fn_body_blk[fid]
         let got = tc_block(p, mut t, body)
@@ -790,6 +1018,7 @@ pub fn type_check(mut p: AstProgram) -> bool {
         if t.failed { return false }
         tc_restore(mut t, 0)
     }
+    t.cur_fid = -1
     t.result = AST_TY_VOID()
     for i in 0..p.test_names.len() {
         t.owner = p.test_names[i]

@@ -146,6 +146,9 @@ pub fn cli_synth_test_main(mut prog: AstProgram) {
     prog.fn_body_blk.push(body)
     prog.fn_is_pub.push(1)
     prog.fn_line.push(0)
+    prog.fn_self_mode.push(0)
+    prog.fn_impl_struct.push(-1)
+    prog.fn_impl_type_str.push(-1)
 }
 
 pub fn cli_dump_mir_summary(m: MirModule) {
@@ -183,6 +186,12 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
             return 1
         }
         has_rt = true
+    }
+
+    let cerr = par_eval_consts(mut prog)
+    if cerr.len() > 0 {
+        std.io.eprintln(str.concat("tas: const error: ", cerr))
+        return 1
     }
 
     if !type_check(mut prog) { return 1 }
@@ -267,6 +276,12 @@ pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64, t
     let perr = parse_file(in_path, mut prog, mut loaded)
     if perr.len() > 0 {
         std.io.eprintln(str.concat("tas: parse error: ", perr))
+        return 1
+    }
+
+    let cerr = par_eval_consts(mut prog)
+    if cerr.len() > 0 {
+        std.io.eprintln(str.concat("tas: const error: ", cerr))
         return 1
     }
 

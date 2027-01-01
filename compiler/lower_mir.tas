@@ -57,6 +57,42 @@ pub fn low_free_name_of(ty_k: i64) -> str {
     ""
 }
 
+pub fn low_struct_has_owned(prog: AstProgram, sid: i64, depth: i64) -> bool {
+    if sid < 0 || sid >= prog.struct_field_cnt.len() || depth >= 16 { return false }
+    let foff = prog.struct_field_off[sid]
+    let fcnt = prog.struct_field_cnt[sid]
+    var i: i64 = 0
+    while i < fcnt {
+        let fty = prog.pool[foff + i * 3 + 1]
+        let ftid = prog.pool[foff + i * 3 + 2]
+        if low_is_owned_container(fty) { return true }
+        if fty == AST_TY_STRUCT() && ftid >= 0 && ftid != sid {
+            if low_struct_has_owned(prog, ftid, depth + 1) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn low_is_owned_type(prog: AstProgram, ty_k: i64, ty_id: i64) -> bool {
+    if low_is_owned_container(ty_k) { return true }
+    if ty_k == AST_TY_STRUCT() { return low_struct_has_owned(prog, ty_id, 0) }
+    false
+}
+
+fn low_emit_str_const(mut m: MirModule, bid: i64, s: str) -> LowVal {
+    let ro_id = m.ro_names.len()
+    let rname = str.concat(".Lstr_", str.from_i64(ro_id))
+    m.ro_names.push(rname)
+    m.ro_strings.push(s)
+    let addr = mir_append(mut m, bid, MIR_OP_CONST_ADDR(), MIR_TY_PTR(), ro_id, 0, 0)
+    let slen = mir_const_i64(mut m, bid, s.len())
+    let slot = mir_append(mut m, bid, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 8, 0)
+    let _s0 = mir_append(mut m, bid, MIR_OP_STORE64(), MIR_TY_VOID(), slot, addr, 0)
+    let _s1 = mir_append(mut m, bid, MIR_OP_STORE64(), MIR_TY_VOID(), slot, slen, 8)
+    LowVal { vid: slot, ty_k: AST_TY_STR(), ty_id: -1 }
+}
+
 pub fn low_mir_type_of(ty_k: i64) -> i64 {
     if ty_k == AST_TY_VOID() { return MIR_TY_VOID() }
     if ty_k == AST_TY_V128() { return MIR_TY_V128() }
@@ -224,10 +260,15 @@ pub fn low_lvalue(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i6
         if idx >= 0 {
             return LowVal { vid: ctx.var_ptr[idx], ty_k: ctx.var_ty_k[idx], ty_id: ctx.var_ty_id[idx] }
         }
-        return LowVal { vid: mir_const_i64(mut m, ctx.cur_blk, 0), ty_k: AST_TY_I64(), ty_id: -1 }
+        if ast_find_const(prog, nm) < 0 {
+            return LowVal { vid: mir_const_i64(mut m, ctx.cur_blk, 0), ty_k: AST_TY_I64(), ty_id: -1 }
+        }
     }
     if k == AST_EXPR_FIELD() {
         let base = low_lvalue(prog, mut m, mut ctx, prog.expr_a[eid])
+        if low_owns_temp(prog, prog.expr_a[eid], base) {
+            low_var_push(mut ctx, "", base.vid, base.ty_k, base.ty_id, 0)
+        }
         return low_field_addr(prog, mut m, ctx.cur_blk, base, eid)
     }
     // Fallback: evaluate rvalue into temp alloca
@@ -308,7 +349,17 @@ pub fn low_try_intrinsic_call(prog: AstProgram, mut m: MirModule, mut ctx: Lower
     if str.eq(cname, "__tas_alloca") {
         let ae = prog.pool[aoff + 1]
         var sz: i64 = 16
-        if prog.expr_kind[ae] == AST_EXPR_INT() { sz = prog.expr_a[ae] }
+        if prog.expr_kind[ae] == AST_EXPR_INT() {
+            sz = prog.expr_a[ae]
+        } else if prog.expr_kind[ae] == AST_EXPR_VAR() {
+            let anm = prog.str_pool[prog.expr_a[ae]]
+            if low_var_find(ctx, anm) < 0 {
+                let cid = ast_find_const(prog, anm)
+                if cid >= 0 && prog.const_ty_kind[cid] == AST_TY_I64() {
+                    sz = prog.const_val_i64[cid]
+                }
+            }
+        }
         let p = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), sz, 16, 0)
         return LowVal { vid: p, ty_k: AST_TY_I64(), ty_id: -1 }
     }
@@ -659,7 +710,7 @@ fn low_format(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, off: i64, n
         let _pop = args_v.pop()
     }
     let result = low_call_named(prog, mut m, mut ctx, "__tas_str_from_bytes", args_v, AST_TY_STR(), -1)
-    low_emit_scope_frees(prog, mut m, mut ctx, saved, "")
+    low_emit_scope_frees(prog, mut m, mut ctx, saved, -1)
     low_var_pop_to(mut ctx, saved)
     result
 }
@@ -704,6 +755,7 @@ fn low_element(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, base: LowV
 // A value must survive a subsequent push/reallocation. Field access instead
 // borrows the checked address and performs a direct load/store at its offset.
 fn low_index(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64, copy: bool) -> LowVal {
+    let saved_idx = ctx.var_names.len()
     let base = low_expr(prog, mut m, mut ctx, prog.expr_a[eid])
     let idx = low_expr(prog, mut m, mut ctx, prog.expr_b[eid])
     var elem = low_element(prog, mut m, mut ctx, base, idx.vid)
@@ -712,18 +764,31 @@ fn low_index(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64, co
         elem = low_snapshot(prog, mut m, ctx.cur_blk, elem)
     }
     if temp { low_drop(prog, mut m, mut ctx, base) }
+    if copy && ctx.var_names.len() > saved_idx {
+        low_emit_scope_frees(prog, mut m, mut ctx, saved_idx, -1)
+        low_var_pop_to(mut ctx, saved_idx)
+    }
     elem
 }
 
 fn low_owns_temp(prog: AstProgram, eid: i64, v: LowVal) -> bool {
     let k = prog.expr_kind[eid]
-    k != AST_EXPR_VAR() && k != AST_EXPR_FIELD() && low_is_owned_container(v.ty_k)
+    if k == AST_EXPR_VAR() || k == AST_EXPR_FIELD() || k == AST_EXPR_INDEX() { return false }
+    low_is_owned_type(prog, v.ty_k, v.ty_id)
 }
 
 fn low_drop(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, v: LowVal) {
-    var ca = Vec.new()
-    ca.push(v.vid)
-    let _free = low_call_named(prog, mut m, mut ctx, low_free_name_of(v.ty_k), ca, AST_TY_VOID(), -1)
+    if v.ty_k == AST_TY_STRUCT() {
+        low_free_struct_fields(prog, mut m, mut ctx, v.vid, v.ty_id)
+        return
+    }
+    let free_fn = low_free_name_of(v.ty_k)
+    if free_fn.len() > 0 {
+        var ca = Vec.new()
+        ca.push(v.vid)
+        let _free = low_call_named(prog, mut m, mut ctx, free_fn, ca, AST_TY_VOID(), -1)
+        m.inst_flags[_free.vid] = m.inst_flags[_free.vid] | MIR_FL_INIT_OR_DROP()
+    }
 }
 
 fn low_snapshot(prog: AstProgram, mut m: MirModule, bid: i64, val: LowVal) -> LowVal {
@@ -734,12 +799,46 @@ fn low_snapshot(prog: AstProgram, mut m: MirModule, bid: i64, val: LowVal) -> Lo
 }
 
 fn low_arm(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, block: i64, result: LowVal, merge: i64) {
-    let val = low_block(prog, mut m, mut ctx, block)
+    let val = low_block_opts(prog, mut m, mut ctx, block, result.vid >= 0)
     if m.blk_tail[ctx.cur_blk] >= 0 && mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) { return }
     if val.vid >= 0 && result.vid >= 0 {
         low_emit_value_store(prog, mut m, mut ctx, result.vid, val, result.ty_k, result.ty_id)
     }
     let _j = mir_jmp(mut m, ctx.cur_blk, merge)
+}
+
+fn low_match_pattern(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, scrut: LowVal, pat_e: i64) -> LowVal {
+    let pk = prog.expr_kind[pat_e]
+    if pk == AST_EXPR_VAR() {
+        let pnm = prog.str_pool[prog.expr_a[pat_e]]
+        if scrut.ty_k == AST_TY_ENUM() {
+            let vtag = ast_enum_variant_tag(prog, scrut.ty_id, pnm)
+            if vtag >= 0 {
+                return LowVal { vid: mir_const_i64(mut m, ctx.cur_blk, vtag), ty_k: AST_TY_I64(), ty_id: -1 }
+            }
+        }
+        let cid = ast_find_const(prog, pnm)
+        if cid >= 0 {
+            if prog.const_ty_kind[cid] == AST_TY_STR() {
+                return low_emit_str_const(mut m, ctx.cur_blk, ast_const_str(prog, cid))
+            }
+            return LowVal { vid: mir_const_i64(mut m, ctx.cur_blk, prog.const_val_i64[cid]), ty_k: AST_TY_I64(), ty_id: -1 }
+        }
+    }
+    if pk == AST_EXPR_UNOP() && prog.expr_a[pat_e] == AST_UNOP_NEG() {
+        let inner = prog.expr_b[pat_e]
+        let ik = prog.expr_kind[inner]
+        if ik == AST_EXPR_INT() {
+            return LowVal { vid: mir_const_i64(mut m, ctx.cur_blk, 0 - prog.expr_a[inner]), ty_k: AST_TY_I64(), ty_id: -1 }
+        }
+        if ik == AST_EXPR_VAR() {
+            let cid = ast_find_const(prog, prog.str_pool[prog.expr_a[inner]])
+            if cid >= 0 {
+                return LowVal { vid: mir_const_i64(mut m, ctx.cur_blk, 0 - prog.const_val_i64[cid]), ty_k: AST_TY_I64(), ty_id: -1 }
+            }
+        }
+    }
+    low_expr(prog, mut m, mut ctx, pat_e)
 }
 
 fn low_match_arms(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, scrut: LowVal, off: i64, result: LowVal, merge: i64) {
@@ -762,7 +861,7 @@ fn low_match_arms(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, scrut: 
         let saved = ctx.var_names.len()
         if kind == AST_ARM_LITERAL() {
             for j in 0..count {
-                let pat = low_expr(prog, mut m, mut ctx, prog.pool[items + j])
+                let pat = low_match_pattern(prog, mut m, mut ctx, scrut, prog.pool[items + j])
                 var next = miss
                 if j + 1 < count { next = mir_blk_new(mut m, ctx.mir_fid) }
                 if scrut.ty_k == AST_TY_STR() {
@@ -865,17 +964,7 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
         return LowVal { vid: mir_const_i64(mut m, bid, a), ty_k: AST_TY_BOOL(), ty_id: -1 }
     }
     if k == AST_EXPR_STR() {
-        let s = prog.str_pool[a]
-        let ro_id = m.ro_names.len()
-        let rname = str.concat(".Lstr_", str.from_i64(ro_id))
-        m.ro_names.push(rname)
-        m.ro_strings.push(s)
-        let addr = mir_append(mut m, bid, MIR_OP_CONST_ADDR(), MIR_TY_PTR(), ro_id, 0, 0)
-        let slen = mir_const_i64(mut m, bid, s.len())
-        let slot = mir_append(mut m, bid, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 8, 0)
-        let _s0 = mir_append(mut m, bid, MIR_OP_STORE64(), MIR_TY_VOID(), slot, addr, 0)
-        let _s1 = mir_append(mut m, bid, MIR_OP_STORE64(), MIR_TY_VOID(), slot, slen, 8)
-        return LowVal { vid: slot, ty_k: AST_TY_STR(), ty_id: -1 }
+        return low_emit_str_const(mut m, bid, prog.str_pool[a])
     }
     if k == AST_EXPR_VAR() {
         let nm = prog.str_pool[a]
@@ -894,6 +983,21 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
                 return LowVal { vid: p, ty_k: tk, ty_id: tid }
             }
             return LowVal { vid: mir_append(mut m, bid, MIR_OP_LOAD64(), MIR_TY_I64(), p, 0, 0), ty_k: tk, ty_id: tid }
+        }
+        let cid = ast_find_const(prog, nm)
+        if cid >= 0 {
+            let ck = prog.const_ty_kind[cid]
+            let cv = prog.const_val_i64[cid]
+            if ck == AST_TY_BOOL() {
+                return LowVal { vid: mir_const_i64(mut m, bid, cv), ty_k: AST_TY_BOOL(), ty_id: -1 }
+            }
+            if ck == AST_TY_F64() {
+                return LowVal { vid: mir_const_f64(mut m, bid, cv), ty_k: AST_TY_F64(), ty_id: -1 }
+            }
+            if ck == AST_TY_STR() {
+                return low_emit_str_const(mut m, bid, ast_const_str(prog, cid))
+            }
+            return LowVal { vid: mir_const_i64(mut m, bid, cv), ty_k: AST_TY_I64(), ty_id: -1 }
         }
         return LowVal { vid: mir_const_i64(mut m, bid, 0), ty_k: AST_TY_I64(), ty_id: -1 }
     }
@@ -991,15 +1095,41 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
                 return LowVal { vid: ptr, ty_k: AST_TY_ENUM(), ty_id: eid_e }
             }
         }
+        let saved_f = ctx.var_names.len()
         let lv = low_lvalue(prog, mut m, mut ctx, eid)
         if lv.ty_k == AST_TY_V128() {
-            return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_VLOAD128(), MIR_TY_V128(), lv.vid, 0, 0), ty_k: lv.ty_k, ty_id: lv.ty_id }
+            let val = LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_VLOAD128(), MIR_TY_V128(), lv.vid, 0, 0), ty_k: lv.ty_k, ty_id: lv.ty_id }
+            if ctx.var_names.len() > saved_f {
+                low_emit_scope_frees(prog, mut m, mut ctx, saved_f, -1)
+                low_var_pop_to(mut ctx, saved_f)
+            }
+            return val
         }
         if lv.ty_k == AST_TY_F64() {
-            return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_FLOAD64(), MIR_TY_F64(), lv.vid, 0, 0), ty_k: lv.ty_k, ty_id: lv.ty_id }
+            let val = LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_FLOAD64(), MIR_TY_F64(), lv.vid, 0, 0), ty_k: lv.ty_k, ty_id: lv.ty_id }
+            if ctx.var_names.len() > saved_f {
+                low_emit_scope_frees(prog, mut m, mut ctx, saved_f, -1)
+                low_var_pop_to(mut ctx, saved_f)
+            }
+            return val
         }
-        if low_is_agg_type(lv.ty_k) { return lv }
-        return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), lv.vid, 0, 0), ty_k: lv.ty_k, ty_id: lv.ty_id }
+        if low_is_agg_type(lv.ty_k) {
+            if ctx.var_names.len() > saved_f && !low_is_owned_type(prog, lv.ty_k, lv.ty_id) {
+                let bsz = ast_type_byte_size(prog, lv.ty_k, lv.ty_id)
+                let tmp = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
+                low_emit_copy_words(mut m, ctx.cur_blk, tmp, lv.vid, bsz)
+                low_emit_scope_frees(prog, mut m, mut ctx, saved_f, -1)
+                low_var_pop_to(mut ctx, saved_f)
+                return LowVal { vid: tmp, ty_k: lv.ty_k, ty_id: lv.ty_id }
+            }
+            return lv
+        }
+        let val = LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), lv.vid, 0, 0), ty_k: lv.ty_k, ty_id: lv.ty_id }
+        if ctx.var_names.len() > saved_f {
+            low_emit_scope_frees(prog, mut m, mut ctx, saved_f, -1)
+            low_var_pop_to(mut ctx, saved_f)
+        }
+        return val
     }
     if k == AST_EXPR_INDEX() {
         return low_index(prog, mut m, mut ctx, eid, true)
@@ -1025,6 +1155,7 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
         return LowVal { vid: win_v, ty_k: AST_TY_I64(), ty_id: -1 }
     }
     if k == AST_EXPR_STRUCT_LIT() {
+        let saved_sl = ctx.var_names.len()
         let sid = a
         let bsz = prog.struct_byte_size[sid]
         let slot = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
@@ -1035,15 +1166,7 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
             let fname = prog.str_pool[prog.pool[b + 1 + i * 2]]
             let fe = prog.pool[b + 1 + i * 2 + 1]
             let fek = prog.expr_kind[fe]
-            var need_clone = (fek == AST_EXPR_FIELD())
-            if fek == AST_EXPR_VAR() {
-                let ei = low_var_find(ctx, prog.str_pool[prog.expr_a[fe]])
-                if ei >= 0 && ei < ctx.param_var_cnt {
-                    need_clone = true
-                } else if ei >= 0 {
-                    ctx.var_escaped[ei] = 1
-                }
-            }
+            let need_clone = (fek == AST_EXPR_VAR() || fek == AST_EXPR_FIELD() || fek == AST_EXPR_INDEX())
             let fv = low_expr(prog, mut m, mut ctx, fe)
             let foff = ast_struct_field_offset(prog, sid, fname)
             let fk = ast_struct_field_type_kind(prog, sid, fname)
@@ -1058,7 +1181,7 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
                     var ca = Vec.new(); ca.push(fv.vid)
                     let cloned = low_clone(prog, mut m, mut ctx, mut ca, fk, ftid)
                     low_emit_value_store(prog, mut m, mut ctx, dst, cloned, fk, ftid)
-                } else if need_clone && fk == AST_TY_STRUCT() && ftid >= 0 {
+                } else if need_clone && fk == AST_TY_STRUCT() && ftid >= 0 && low_struct_has_owned(prog, ftid, 0) {
                     low_emit_value_store(prog, mut m, mut ctx, dst, fv, fk, ftid)
                     low_clone_struct_fields(prog, mut m, mut ctx, dst, ftid)
                 } else {
@@ -1066,6 +1189,10 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
                 }
             }
             i += 1
+        }
+        if ctx.var_names.len() > saved_sl {
+            low_emit_scope_frees(prog, mut m, mut ctx, saved_sl, -1)
+            low_var_pop_to(mut ctx, saved_sl)
         }
         return LowVal { vid: slot, ty_k: AST_TY_STRUCT(), ty_id: sid }
     }
@@ -1195,7 +1322,7 @@ fn low_decl_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, cname: s
     }
     let result = low_call_named(prog, mut m, mut ctx, target_name, cargs, rk, rid)
     if ctx.var_names.len() > saved_v {
-        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, "")
+        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, -1)
         low_var_pop_to(mut ctx, saved_v)
     }
     result
@@ -1241,18 +1368,43 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
             if fid >= 0 { return low_decl_call(prog, mut m, mut ctx, prog.fn_names[fid], aoff) }
         }
     }
+    // Associated function call on struct type (`Type.new(...)`); local variable shadows type name.
+    if prog.expr_kind[recv_e] == AST_EXPR_VAR() {
+        let rnm = prog.str_pool[prog.expr_a[recv_e]]
+        if low_var_find(ctx, rnm) < 0 && prog.struct_map.has(rnm) {
+            let fid = ast_find_impl_fn(prog, rnm, mname)
+            if fid >= 0 {
+                return low_decl_call(prog, mut m, mut ctx, prog.fn_names[fid], aoff)
+            }
+        }
+    }
     // All static and instance methods share one cleanup path, including
     // methods expanded inline into several basic blocks.
     let saved_v = ctx.var_names.len()
     let result = low_method_inner(prog, mut m, mut ctx, recv_e, mname, aoff)
     if ctx.var_names.len() > saved_v {
-        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, "")
+        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, -1)
         low_var_pop_to(mut ctx, saved_v)
     }
     result
 }
 
 fn low_method_inner(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, recv_e: i64, mname: str, aoff: i64) -> LowVal {
+    // P0-5: If receiver is `vec[idx].m(...)` or `vec[idx].field...m(...)`, evaluate
+    // the vector header & index BEFORE args, then resolve the live element pointer
+    // AFTER args (which may grow/reallocate the same vector!).
+    var root = recv_e
+    while prog.expr_kind[root] == AST_EXPR_FIELD() { root = prog.expr_a[root] }
+    var idx_owner = LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+    var idx_val: i64 = -1
+    if prog.expr_kind[root] == AST_EXPR_INDEX() {
+        idx_owner = low_expr(prog, mut m, mut ctx, prog.expr_a[root])
+        if low_owns_temp(prog, prog.expr_a[root], idx_owner) {
+            low_var_push(mut ctx, "", idx_owner.vid, idx_owner.ty_k, idx_owner.ty_id, 0)
+        }
+        idx_val = low_expr(prog, mut m, mut ctx, prog.expr_b[root]).vid
+    }
+
     var first_ty = AST_TY_UNKNOWN()
     let cnt = prog.pool[aoff]
     // Evaluate arguments
@@ -1418,10 +1570,43 @@ fn low_method_inner(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, recv_
     }
 
     // Instance method call on receiver lvalue
-    let rv = low_lvalue(prog, mut m, mut ctx, recv_e)
-    if low_owns_temp(prog, recv_e, rv) {
-        low_var_push(mut ctx, "", rv.vid, rv.ty_k, rv.ty_id, 0)
+    var rv = LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+    if idx_val >= 0 {
+        let elem = low_element(prog, mut m, mut ctx, idx_owner, idx_val)
+        rv = low_record_path(prog, mut m, ctx.cur_blk, elem, recv_e)
+    } else {
+        rv = low_lvalue(prog, mut m, mut ctx, recv_e)
+        if low_owns_temp(prog, recv_e, rv) {
+            low_var_push(mut ctx, "", rv.vid, rv.ty_k, rv.ty_id, 0)
+        }
     }
+
+    // Struct `impl` instance method dispatch (MUST precede builtin `.len()` shortcut! P0-7)
+    if rv.ty_k == AST_TY_STRUCT() && rv.ty_id >= 0 {
+        let tname = prog.struct_names[rv.ty_id]
+        let fid = ast_find_impl_fn(prog, tname, mname)
+        if fid >= 0 {
+            let poff = prog.fn_param_off[fid]
+            let pcnt = prog.fn_param_cnt[fid]
+            var smargs = Vec.with_capacity(cargs.len() + 1)
+            smargs.push(rv.vid)
+            var ai: i64 = 0
+            while ai < cargs.len() {
+                var av = cargs[ai]
+                if ai + 1 < pcnt {
+                    let is_m = prog.pool[aoff + 1 + ai * 2 + 1]
+                    let ptk = prog.pool[poff + (ai + 1) * 4 + 1]
+                    if is_m == 0 && ptk == AST_TY_F64() {
+                        av = low_coerce_f64(mut m, ctx.cur_blk, av)
+                    }
+                }
+                smargs.push(av)
+                ai += 1
+            }
+            return low_call_named(prog, mut m, mut ctx, prog.fn_names[fid], smargs, prog.fn_ret_ty_kind[fid], prog.fn_ret_ty_id[fid])
+        }
+    }
+
     var margs = Vec.with_capacity(cargs.len() + 1)
     margs.push(rv.vid)
     i = 0
@@ -2404,7 +2589,7 @@ pub fn low_try_scalar_push_for(prog: AstProgram, mut m: MirModule, mut ctx: Lowe
         low_var_push(mut ctx, vnm, iv_slot, AST_TY_I64(), -1, 0)
     }
     ctx.cur_blk = b_fbody
-    let _rb_fast = low_block(prog, mut m, mut ctx, body_b)
+    let _rb_fast = low_block_opts(prog, mut m, mut ctx, body_b, false)
     low_var_pop_to(mut ctx, saved_v)
     ctx.scalar_push_vec_ptr = -1
     ctx.scalar_push_data = -1
@@ -2437,7 +2622,7 @@ pub fn low_try_scalar_push_for(prog: AstProgram, mut m: MirModule, mut ctx: Lowe
     let saved_sv = ctx.var_names.len()
     low_var_push(mut ctx, vnm, s_slot, AST_TY_I64(), -1, 0)
     ctx.cur_blk = b_sbody
-    let _rb_slow = low_block(prog, mut m, mut ctx, body_b)
+    let _rb_slow = low_block_opts(prog, mut m, mut ctx, body_b, false)
     low_var_pop_to(mut ctx, saved_sv)
     let si2 = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), s_slot, 0, 0)
     let _wsi2 = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), s_slot, mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), si2, c1), 0)
@@ -2826,7 +3011,7 @@ pub fn low_try_neon_mandelbrot_for(prog: AstProgram, mut m: MirModule, mut ctx: 
     ctx.loop_scope.push(ctx.var_names.len())
     ctx.loop_cont_blk.push(b_tstep)
     ctx.cur_blk = b_tbody
-    let _rbt = low_block(prog, mut m, mut ctx, body_b)
+    let _rbt = low_block_opts(prog, mut m, mut ctx, body_b, false)
     let _scope = ctx.loop_scope.pop()
     let _pbt = ctx.loop_brk_blk.pop()
     let _pct = ctx.loop_cont_blk.pop()
@@ -3221,7 +3406,7 @@ pub fn low_try_neon_spectral_dot_for(prog: AstProgram, mut m: MirModule, mut ctx
     let saved_sv = ctx.var_names.len()
     low_var_push(mut ctx, vnm, s_j, AST_TY_I64(), -1, 0)
     ctx.cur_blk = b_tbody
-    let _rbt = low_block(prog, mut m, mut ctx, body_b)
+    let _rbt = low_block_opts(prog, mut m, mut ctx, body_b, false)
     low_var_pop_to(mut ctx, saved_sv)
     let tj2 = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), s_j, 0, 0)
     let _wtj2 = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), s_j, mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), tj2, mir_const_i64(mut m, ctx.cur_blk, 1)), 0)
@@ -3233,8 +3418,8 @@ pub fn low_try_neon_spectral_dot_for(prog: AstProgram, mut m: MirModule, mut ctx
 
 // Deep-clone ALL owned container fields (Vec/Bytes/StrVec/HashMap/StrMap/BinaryHeap/JsonDoc/nested structs)
 // after shallow struct copy so independent copies never double-free or alias.
-pub fn low_clone_struct_fields(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, dst_ptr: i64, sid: i64) {
-    if sid < 0 || sid >= prog.struct_field_cnt.len() { return }
+fn low_clone_struct_fields_rec(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, dst_ptr: i64, sid: i64, depth: i64) {
+    if sid < 0 || sid >= prog.struct_field_cnt.len() || depth >= 16 { return }
     let foff = prog.struct_field_off[sid]
     let fcnt = prog.struct_field_cnt[sid]
     var byte_off: i64 = 0
@@ -3242,7 +3427,7 @@ pub fn low_clone_struct_fields(prog: AstProgram, mut m: MirModule, mut ctx: Lowe
     while i < fcnt {
         let fty = prog.pool[foff + i * 3 + 1]
         let ftid = prog.pool[foff + i * 3 + 2]
-        if low_is_owned_container(fty) || (fty == AST_TY_STRUCT() && ftid >= 0 && ftid != sid) {
+        if low_is_owned_container(fty) || (fty == AST_TY_STRUCT() && ftid >= 0 && ftid != sid && low_struct_has_owned(prog, ftid, depth + 1)) {
             var fptr = dst_ptr
             if byte_off > 0 {
                 let coff = mir_const_i64(mut m, ctx.cur_blk, byte_off)
@@ -3253,7 +3438,7 @@ pub fn low_clone_struct_fields(prog: AstProgram, mut m: MirModule, mut ctx: Lowe
                 let cloned = low_clone(prog, mut m, mut ctx, mut ca, fty, ftid)
                 low_emit_value_store(prog, mut m, mut ctx, fptr, cloned, fty, ftid)
             } else {
-                low_clone_struct_fields(prog, mut m, mut ctx, fptr, ftid)
+                low_clone_struct_fields_rec(prog, mut m, mut ctx, fptr, ftid, depth + 1)
             }
         }
         byte_off += ast_type_byte_size(prog, fty, ftid)
@@ -3261,12 +3446,51 @@ pub fn low_clone_struct_fields(prog: AstProgram, mut m: MirModule, mut ctx: Lowe
     }
 }
 
+pub fn low_clone_struct_fields(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, dst_ptr: i64, sid: i64) {
+    low_clone_struct_fields_rec(prog, mut m, mut ctx, dst_ptr, sid, 0)
+}
+
+fn low_free_struct_fields_rec(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, ptr: i64, sid: i64, depth: i64) {
+    if sid < 0 || sid >= prog.struct_field_cnt.len() || depth >= 16 { return }
+    let foff = prog.struct_field_off[sid]
+    let fcnt = prog.struct_field_cnt[sid]
+    var byte_off: i64 = 0
+    var i: i64 = 0
+    while i < fcnt {
+        let fty = prog.pool[foff + i * 3 + 1]
+        let ftid = prog.pool[foff + i * 3 + 2]
+        if low_is_owned_container(fty) || (fty == AST_TY_STRUCT() && ftid >= 0 && ftid != sid && low_struct_has_owned(prog, ftid, depth + 1)) {
+            var fptr = ptr
+            if byte_off > 0 {
+                let coff = mir_const_i64(mut m, ctx.cur_blk, byte_off)
+                fptr = mir_append(mut m, ctx.cur_blk, MIR_OP_ADD(), MIR_TY_PTR(), ptr, coff, 0)
+            }
+            if low_is_owned_container(fty) {
+                let free_fn = low_free_name_of(fty)
+                if free_fn.len() > 0 {
+                    var fa = Vec.new(); fa.push(fptr)
+                    let _f = low_call_named(prog, mut m, mut ctx, free_fn, fa, AST_TY_VOID(), -1)
+                    m.inst_flags[_f.vid] = m.inst_flags[_f.vid] | MIR_FL_INIT_OR_DROP()
+                }
+            } else {
+                low_free_struct_fields_rec(prog, mut m, mut ctx, fptr, ftid, depth + 1)
+            }
+        }
+        byte_off += ast_type_byte_size(prog, fty, ftid)
+        i += 1
+    }
+}
+
+pub fn low_free_struct_fields(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, ptr: i64, sid: i64) {
+    low_free_struct_fields_rec(prog, mut m, mut ctx, ptr, sid, 0)
+}
+
 // Returns true if returning `eid` borrows storage still owned elsewhere (param, struct field, or escaped var),
 // requiring a deep clone into `sret` to prevent aliasing & double-free!
 pub fn low_expr_needs_ret_clone(prog: AstProgram, ctx: LowerCtx, eid: i64) -> bool {
     if eid < 0 { return false }
     let k = prog.expr_kind[eid]
-    if k == AST_EXPR_FIELD() { return true }
+    if k == AST_EXPR_FIELD() || k == AST_EXPR_INDEX() { return true }
     if k == AST_EXPR_VAR() {
         let idx = low_var_find(ctx, prog.str_pool[prog.expr_a[eid]])
         if idx >= 0 && (idx < ctx.param_var_cnt || ctx.var_escaped[idx] != 0) {
@@ -3286,7 +3510,7 @@ pub fn low_emit_sret_store(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
             low_emit_value_store(prog, mut m, mut ctx, ctx.sret_val, cloned, rk, rid)
             return
         }
-        if rk == AST_TY_STRUCT() && rid >= 0 {
+        if rk == AST_TY_STRUCT() && rid >= 0 && low_struct_has_owned(prog, rid, 0) {
             low_emit_value_store(prog, mut m, mut ctx, ctx.sret_val, rv, rk, rid)
             low_clone_struct_fields(prog, mut m, mut ctx, ctx.sret_val, rid)
             return
@@ -3367,6 +3591,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
 
     if sk == AST_STMT_LET() {
         let nm = prog.str_pool[a]
+        let saved_let = ctx.var_names.len()
         let init_v = low_expr(prog, mut m, mut ctx, d)
         var tk = b
         var tid = c
@@ -3374,27 +3599,35 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
             tk = init_v.ty_k
             tid = init_v.ty_id
         }
-        // A fresh container returned into a private sret slot can live
+        // A fresh container/owned-struct returned into a private sret slot can live
         // there for the whole binding. Borrowed sources still need clones.
         if low_owns_temp(prog, d, init_v) && tk == init_v.ty_k && m.inst_op[init_v.vid] == MIR_OP_ALLOCA() {
+            if ctx.var_names.len() > saved_let {
+                low_emit_scope_frees(prog, mut m, mut ctx, saved_let, -1)
+                low_var_pop_to(mut ctx, saved_let)
+            }
             low_var_push(mut ctx, nm, init_v.vid, tk, tid, e)
             return
         }
         let bsz = ast_type_byte_size(prog, tk, tid)
         let slot = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
         let dk = prog.expr_kind[d]
-        let is_borrowed_src = (dk == AST_EXPR_VAR() || dk == AST_EXPR_FIELD())
-        // Deep value-copy ALL owned containers & container-bearing structs when binding from var or field!
+        let is_borrowed_src = (dk == AST_EXPR_VAR() || dk == AST_EXPR_FIELD() || dk == AST_EXPR_INDEX())
+        // Deep value-copy ALL owned containers & container-bearing structs when binding from var/field/index!
         if low_is_owned_container(tk) && is_borrowed_src {
             var ca = Vec.new()
             ca.push(init_v.vid)
             let cloned = low_clone(prog, mut m, mut ctx, mut ca, tk, tid)
             low_emit_value_store(prog, mut m, mut ctx, slot, cloned, tk, tid)
-        } else if tk == AST_TY_STRUCT() && tid >= 0 && is_borrowed_src {
+        } else if tk == AST_TY_STRUCT() && tid >= 0 && is_borrowed_src && low_struct_has_owned(prog, tid, 0) {
             low_emit_value_store(prog, mut m, mut ctx, slot, init_v, tk, tid)
             low_clone_struct_fields(prog, mut m, mut ctx, slot, tid)
         } else {
             low_emit_value_store(prog, mut m, mut ctx, slot, init_v, tk, tid)
+        }
+        if ctx.var_names.len() > saved_let {
+            low_emit_scope_frees(prog, mut m, mut ctx, saved_let, -1)
+            low_var_pop_to(mut ctx, saved_let)
         }
         low_var_push(mut ctx, nm, slot, tk, tid, e)
         return
@@ -3407,10 +3640,11 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         let dst = ctx.var_ptr[idx]
         let tk = ctx.var_ty_k[idx]
         let tid = ctx.var_ty_id[idx]
+        let saved_asg = ctx.var_names.len()
         let rv = low_expr(prog, mut m, mut ctx, c)
         if b == AST_ASSIGN_EQ() {
             let ck = prog.expr_kind[c]
-            let is_borrowed_src = (ck == AST_EXPR_VAR() || ck == AST_EXPR_FIELD())
+            let is_borrowed_src = (ck == AST_EXPR_VAR() || ck == AST_EXPR_FIELD() || ck == AST_EXPR_INDEX())
             if low_is_owned_container(tk) {
                 // Clone BEFORE freeing dst so self-assignment (`v = v`) is 100% safe!
                 var src_v = rv
@@ -3422,11 +3656,22 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
                 if free_nm.len() > 0 {
                     var fa = Vec.new(); fa.push(dst)
                     let _fr = low_call_named(prog, mut m, mut ctx, free_nm, fa, AST_TY_VOID(), -1)
+                    m.inst_flags[_fr.vid] = m.inst_flags[_fr.vid] | MIR_FL_INIT_OR_DROP()
                 }
                 low_emit_value_store(prog, mut m, mut ctx, dst, src_v, tk, tid)
-            } else if tk == AST_TY_STRUCT() && tid >= 0 && is_borrowed_src {
-                low_emit_value_store(prog, mut m, mut ctx, dst, rv, tk, tid)
-                low_clone_struct_fields(prog, mut m, mut ctx, dst, tid)
+            } else if tk == AST_TY_STRUCT() && tid >= 0 && low_struct_has_owned(prog, tid, 0) {
+                // Clone into temp BEFORE freeing dst so self-assignment (`b = b`) is 100% safe!
+                if is_borrowed_src {
+                    let bsz = ast_type_byte_size(prog, tk, tid)
+                    let tmp = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
+                    low_emit_value_store(prog, mut m, mut ctx, tmp, rv, tk, tid)
+                    low_clone_struct_fields(prog, mut m, mut ctx, tmp, tid)
+                    low_free_struct_fields(prog, mut m, mut ctx, dst, tid)
+                    low_emit_copy_words(mut m, ctx.cur_blk, dst, tmp, bsz)
+                } else {
+                    low_free_struct_fields(prog, mut m, mut ctx, dst, tid)
+                    low_emit_value_store(prog, mut m, mut ctx, dst, rv, tk, tid)
+                }
             } else {
                 low_emit_value_store(prog, mut m, mut ctx, dst, rv, tk, tid)
             }
@@ -3445,10 +3690,15 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
             let nv = mir_binop(mut m, ctx.cur_blk, mop, cur, rv.vid)
             let _s = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), dst, nv, 0)
         }
+        if ctx.var_names.len() > saved_asg {
+            low_emit_scope_frees(prog, mut m, mut ctx, saved_asg, -1)
+            low_var_pop_to(mut ctx, saved_asg)
+        }
         return
     }
 
     if sk == AST_STMT_FIELD_ASSIGN() {
+        let saved_fa = ctx.var_names.len()
         // Evaluate the receiver and index once, but resolve the backing address
         // after the RHS, which can grow or shrink the same vector.
         var root = a
@@ -3458,18 +3708,15 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         if prog.expr_kind[root] == AST_EXPR_INDEX() {
             base = low_expr(prog, mut m, mut ctx, prog.expr_a[root])
             idx = low_expr(prog, mut m, mut ctx, prog.expr_b[root]).vid
-        } else { base = low_lvalue(prog, mut m, mut ctx, a) }
-        let fname = prog.str_pool[b]
-        let dk = prog.expr_kind[d]
-        var need_clone = (dk == AST_EXPR_FIELD())
-        if dk == AST_EXPR_VAR() {
-            let ei = low_var_find(ctx, prog.str_pool[prog.expr_a[d]])
-            if ei >= 0 && ei < ctx.param_var_cnt {
-                need_clone = true
-            } else if ei >= 0 {
-                ctx.var_escaped[ei] = 1
+        } else {
+            base = low_lvalue(prog, mut m, mut ctx, a)
+            if low_owns_temp(prog, a, base) {
+                low_var_push(mut ctx, "", base.vid, base.ty_k, base.ty_id, 0)
             }
         }
+        let fname = prog.str_pool[b]
+        let dk = prog.expr_kind[d]
+        let is_borrowed_rhs = (dk == AST_EXPR_VAR() || dk == AST_EXPR_FIELD() || dk == AST_EXPR_INDEX())
         let rv = low_expr(prog, mut m, mut ctx, d)
         let owner = base
         if idx >= 0 {
@@ -3487,13 +3734,31 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
                     dst = mir_append(mut m, ctx.cur_blk, MIR_OP_ADD(), MIR_TY_PTR(), base.vid, coff, 0)
                 }
                 if c == AST_ASSIGN_EQ() {
-                    if need_clone && low_is_owned_container(fk) {
-                        var ca = Vec.new(); ca.push(rv.vid)
-                        let cloned = low_clone(prog, mut m, mut ctx, mut ca, fk, ftid)
-                        low_emit_value_store(prog, mut m, mut ctx, dst, cloned, fk, ftid)
-                    } else if need_clone && fk == AST_TY_STRUCT() && ftid >= 0 {
-                        low_emit_value_store(prog, mut m, mut ctx, dst, rv, fk, ftid)
-                        low_clone_struct_fields(prog, mut m, mut ctx, dst, ftid)
+                    if low_is_owned_container(fk) {
+                        var src_v = rv
+                        if is_borrowed_rhs {
+                            var ca = Vec.new(); ca.push(rv.vid)
+                            src_v = low_clone(prog, mut m, mut ctx, mut ca, fk, ftid)
+                        }
+                        let free_nm = low_free_name_of(fk)
+                        if free_nm.len() > 0 {
+                            var fa = Vec.new(); fa.push(dst)
+                            let _fr = low_call_named(prog, mut m, mut ctx, free_nm, fa, AST_TY_VOID(), -1)
+                            m.inst_flags[_fr.vid] = m.inst_flags[_fr.vid] | MIR_FL_INIT_OR_DROP()
+                        }
+                        low_emit_value_store(prog, mut m, mut ctx, dst, src_v, fk, ftid)
+                    } else if fk == AST_TY_STRUCT() && ftid >= 0 && low_struct_has_owned(prog, ftid, 0) {
+                        if is_borrowed_rhs {
+                            let bsz = ast_type_byte_size(prog, fk, ftid)
+                            let tmp = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
+                            low_emit_value_store(prog, mut m, mut ctx, tmp, rv, fk, ftid)
+                            low_clone_struct_fields(prog, mut m, mut ctx, tmp, ftid)
+                            low_free_struct_fields(prog, mut m, mut ctx, dst, ftid)
+                            low_emit_copy_words(mut m, ctx.cur_blk, dst, tmp, bsz)
+                        } else {
+                            low_free_struct_fields(prog, mut m, mut ctx, dst, ftid)
+                            low_emit_value_store(prog, mut m, mut ctx, dst, rv, fk, ftid)
+                        }
                     } else {
                         low_emit_value_store(prog, mut m, mut ctx, dst, rv, fk, ftid)
                     }
@@ -3515,10 +3780,15 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
             }
         }
         if idx >= 0 && low_owns_temp(prog, prog.expr_a[root], owner) { low_drop(prog, mut m, mut ctx, owner) }
+        if ctx.var_names.len() > saved_fa {
+            low_emit_scope_frees(prog, mut m, mut ctx, saved_fa, -1)
+            low_var_pop_to(mut ctx, saved_fa)
+        }
         return
     }
 
     if sk == AST_STMT_INDEX_ASSIGN() {
+        let saved_ia = ctx.var_names.len()
         let base = low_lvalue(prog, mut m, mut ctx, a)
         let idx = low_expr(prog, mut m, mut ctx, b)
         let rv = low_expr(prog, mut m, mut ctx, d)
@@ -3563,6 +3833,10 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
             let _s = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64_IDX(), MIR_TY_VOID(), dptr, idx.vid, val_vid)
         }
         if low_owns_temp(prog, a, base) { low_drop(prog, mut m, mut ctx, base) }
+        if ctx.var_names.len() > saved_ia {
+            low_emit_scope_frees(prog, mut m, mut ctx, saved_ia, -1)
+            low_var_pop_to(mut ctx, saved_ia)
+        }
         return
     }
 
@@ -3574,14 +3848,14 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         low_cond_branch(prog, mut m, mut ctx, a, b_then, b_else)
 
         ctx.cur_blk = b_then
-        let _rt = low_block(prog, mut m, mut ctx, b)
+        let _rt = low_block_opts(prog, mut m, mut ctx, b, false)
         if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
             let _j = mir_jmp(mut m, ctx.cur_blk, b_merge)
         }
 
         if c >= 0 {
             ctx.cur_blk = b_else
-            let _re = low_block(prog, mut m, mut ctx, c)
+            let _re = low_block_opts(prog, mut m, mut ctx, c, false)
             if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
                 let _j = mir_jmp(mut m, ctx.cur_blk, b_merge)
             }
@@ -3604,7 +3878,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         ctx.loop_brk_blk.push(b_exit)
         ctx.loop_cont_blk.push(b_hdr)
         ctx.cur_blk = b_body
-        let _rb = low_block(prog, mut m, mut ctx, b)
+        let _rb = low_block_opts(prog, mut m, mut ctx, b, false)
         let _scope = ctx.loop_scope.pop()
         let _pb = ctx.loop_brk_blk.pop()
         let _pc = ctx.loop_cont_blk.pop()
@@ -3665,6 +3939,9 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
                 low_emit_value_store(prog, mut m, mut ctx, elem, val, val.ty_k, val.ty_id)
             }
             low_var_push(mut ctx, vnm, elem, val.ty_k, val.ty_id, 0)
+            if val.ty_k == AST_TY_STRUCT() && low_struct_has_owned(prog, val.ty_id, 0) {
+                ctx.var_escaped[ctx.var_names.len() - 1] = 1
+            }
         } else {
             low_var_push(mut ctx, vnm, slot, AST_TY_I64(), -1, 0)
         }
@@ -3672,7 +3949,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         ctx.loop_brk_blk.push(b_exit)
         ctx.loop_cont_blk.push(b_step)
         ctx.cur_blk = b_body
-        let _rb = low_block(prog, mut m, mut ctx, e)
+        let _rb = low_block_opts(prog, mut m, mut ctx, e, false)
         let _scope = ctx.loop_scope.pop()
         let _pb = ctx.loop_brk_blk.pop()
         let _pc = ctx.loop_cont_blk.pop()
@@ -3700,7 +3977,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         }
         ctx.cur_blk = b_exit
         if ctx.var_names.len() > saved_loop {
-            low_emit_scope_frees(prog, mut m, mut ctx, saved_loop, "")
+            low_emit_scope_frees(prog, mut m, mut ctx, saved_loop, -1)
             low_var_pop_to(mut ctx, saved_loop)
         }
         return
@@ -3708,7 +3985,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
 
     if sk == AST_STMT_BREAK() {
         if ctx.loop_brk_blk.len() > 0 {
-            low_emit_scope_frees(prog, mut m, mut ctx, ctx.loop_scope[ctx.loop_scope.len() - 1], "")
+            low_emit_scope_frees(prog, mut m, mut ctx, ctx.loop_scope[ctx.loop_scope.len() - 1], -1)
             let tgt = ctx.loop_brk_blk[ctx.loop_brk_blk.len() - 1]
             let _j = mir_jmp(mut m, ctx.cur_blk, tgt)
             ctx.cur_blk = mir_blk_new(mut m, ctx.mir_fid)
@@ -3717,7 +3994,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
     }
     if sk == AST_STMT_CONTINUE() {
         if ctx.loop_cont_blk.len() > 0 {
-            low_emit_scope_frees(prog, mut m, mut ctx, ctx.loop_scope[ctx.loop_scope.len() - 1], "")
+            low_emit_scope_frees(prog, mut m, mut ctx, ctx.loop_scope[ctx.loop_scope.len() - 1], -1)
             let tgt = ctx.loop_cont_blk[ctx.loop_cont_blk.len() - 1]
             let _j = mir_jmp(mut m, ctx.cur_blk, tgt)
             ctx.cur_blk = mir_blk_new(mut m, ctx.mir_fid)
@@ -3736,12 +4013,15 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
                 rval = rv.vid
             }
         }
-        // Arguments stay caller-owned. A returned local moves into sret.
-        var moved = ""
+        // Arguments stay caller-owned. A returned local moves into sret (skip by exact index so shadowed outer vars still free!).
+        var skip_idx: i64 = -1
         if ctx.sret_val >= 0 && a >= 0 && prog.expr_kind[a] == AST_EXPR_VAR() {
-            moved = prog.str_pool[prog.expr_a[a]]
+            let ridx = low_var_find(ctx, prog.str_pool[prog.expr_a[a]])
+            if ridx >= ctx.param_var_cnt && ctx.var_escaped[ridx] == 0 {
+                skip_idx = ridx
+            }
         }
-        low_emit_scope_frees(prog, mut m, mut ctx, ctx.param_var_cnt, moved)
+        low_emit_scope_frees(prog, mut m, mut ctx, ctx.param_var_cnt, skip_idx)
         // Clean up active `with Arena.new()` and `with task.deterministic()` scopes on early return!
         var ai = ctx.arena_ptrs.len() - 1
         while ai >= 0 {
@@ -3833,7 +4113,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         let empty = Vec.new()
         let ap = low_call_named(prog, mut m, mut ctx, "__tas_arena_push", empty, AST_TY_I64(), -1).vid
         ctx.arena_ptrs.push(ap)
-        let _rb = low_block(prog, mut m, mut ctx, a)
+        let _rb = low_block_opts(prog, mut m, mut ctx, a, false)
         let _pop_ap = ctx.arena_ptrs.pop()
         if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
             var pa = Vec.new(); pa.push(ap)
@@ -3848,7 +4128,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         var z = Vec.new(); z.push(mir_const_i64(mut m, ctx.cur_blk, 0))
         let _sc = low_call_named(prog, mut m, mut ctx, "__tas_clock_set", z, AST_TY_VOID(), -1)
         ctx.clock_saves.push(old_c)
-        let _rb = low_block(prog, mut m, mut ctx, b)
+        let _rb = low_block_opts(prog, mut m, mut ctx, b, false)
         let _pop_c = ctx.clock_saves.pop()
         if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
             var rc = Vec.new(); rc.push(old_c)
@@ -3898,37 +4178,49 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         return
     }
     if sk == AST_STMT_EXPR() {
+        let saved_e = ctx.var_names.len()
         let v = low_expr(prog, mut m, mut ctx, a)
         if low_owns_temp(prog, a, v) { low_drop(prog, mut m, mut ctx, v) }
+        if ctx.var_names.len() > saved_e {
+            low_emit_scope_frees(prog, mut m, mut ctx, saved_e, -1)
+            low_var_pop_to(mut ctx, saved_e)
+        }
         return
     }
     if sk == AST_STMT_BLOCK() {
-        let _v = low_block(prog, mut m, mut ctx, a)
+        let _v = low_block_opts(prog, mut m, mut ctx, a, false)
         return
     }
 }
 
-pub fn low_emit_scope_frees(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, saved_v: i64, skip_name: str) {
+pub fn low_emit_scope_frees(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, saved_v: i64, skip_idx: i64) {
     // Only emit frees if block hasn't already terminated
     if m.blk_tail[ctx.cur_blk] != -1 && mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
         return
     }
     var i = ctx.var_names.len() - 1
     while i >= saved_v {
-        let nm = ctx.var_names[i]
-        if ctx.var_escaped[i] == 0 && (skip_name.len() == 0 || !str.eq(nm, skip_name)) {
-            let free_fn = low_free_name_of(ctx.var_ty_k[i])
-            if free_fn.len() > 0 {
-                var fa = Vec.new(); fa.push(ctx.var_ptr[i])
-                let _f = low_call_named(prog, mut m, mut ctx, free_fn, fa, AST_TY_VOID(), -1)
-                m.inst_flags[_f.vid] = m.inst_flags[_f.vid] | MIR_FL_INIT_OR_DROP()
+        if i != skip_idx && ctx.var_escaped[i] == 0 {
+            let tk = ctx.var_ty_k[i]
+            let tid = ctx.var_ty_id[i]
+            if tk == AST_TY_STRUCT() {
+                if low_struct_has_owned(prog, tid, 0) {
+                    low_free_struct_fields(prog, mut m, mut ctx, ctx.var_ptr[i], tid)
+                }
+            } else {
+                let free_fn = low_free_name_of(tk)
+                if free_fn.len() > 0 {
+                    var fa = Vec.new(); fa.push(ctx.var_ptr[i])
+                    let _f = low_call_named(prog, mut m, mut ctx, free_fn, fa, AST_TY_VOID(), -1)
+                    m.inst_flags[_f.vid] = m.inst_flags[_f.vid] | MIR_FL_INIT_OR_DROP()
+                }
             }
         }
         i -= 1
     }
 }
 
-pub fn low_block(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, bid: i64) -> LowVal {
+fn low_block_opts(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, bid: i64, want_result: bool) -> LowVal {
     let saved_v = ctx.var_names.len()
     let off = prog.blk_stmt_off[bid]
     let cnt = prog.blk_stmt_cnt[bid]
@@ -3938,43 +4230,54 @@ pub fn low_block(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, bid: i64
         i += 1
     }
     var res = LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
-    var skip_nm = ""
+    var skip_idx: i64 = -1
     let tail = prog.blk_tail[bid]
     if tail >= 0 {
-        if prog.expr_kind[tail] == AST_EXPR_VAR() {
-            skip_nm = prog.str_pool[prog.expr_a[tail]]
+        if want_result && prog.expr_kind[tail] == AST_EXPR_VAR() {
+            let tidx = low_var_find(ctx, prog.str_pool[prog.expr_a[tail]])
+            if tidx >= saved_v && ctx.var_escaped[tidx] == 0 {
+                skip_idx = tidx
+            }
         }
         res = low_expr(prog, mut m, mut ctx, tail)
-        // If returning a borrowed outer-scope var, escaped local var, or struct field from this block,
-        // deep-clone before popping scope so callers (`var out = { ...; v }`) never shallow-alias or double-free!
-        var need_blk_clone = false
-        if res.vid >= 0 {
-            let tk_e = prog.expr_kind[tail]
-            if tk_e == AST_EXPR_FIELD() {
-                need_blk_clone = true
-            } else if tk_e == AST_EXPR_VAR() {
-                let tidx = low_var_find(ctx, skip_nm)
-                if tidx >= 0 && (tidx < saved_v || ctx.var_escaped[tidx] != 0) {
+        if !want_result {
+            let blk_live = (m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]))
+            if blk_live && res.vid >= 0 && low_owns_temp(prog, tail, res) {
+                low_drop(prog, mut m, mut ctx, res)
+            }
+        } else {
+            // If returning a borrowed outer-scope var, escaped local var, or struct field from this block,
+            // deep-clone before popping scope so callers (`var out = { ...; v }`) never shallow-alias or double-free!
+            var need_blk_clone = false
+            if res.vid >= 0 {
+                let tk_e = prog.expr_kind[tail]
+                if tk_e == AST_EXPR_FIELD() || tk_e == AST_EXPR_INDEX() {
+                    need_blk_clone = true
+                } else if tk_e == AST_EXPR_VAR() && skip_idx < 0 {
                     need_blk_clone = true
                 }
             }
-        }
-        if need_blk_clone {
-            if low_is_owned_container(res.ty_k) {
-                var ca = Vec.new(); ca.push(res.vid)
-                res = low_clone(prog, mut m, mut ctx, mut ca, res.ty_k, res.ty_id)
-            } else if res.ty_k == AST_TY_STRUCT() && res.ty_id >= 0 {
-                let bsz = ast_type_byte_size(prog, res.ty_k, res.ty_id)
-                let tmp = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
-                low_emit_value_store(prog, mut m, mut ctx, tmp, res, res.ty_k, res.ty_id)
-                low_clone_struct_fields(prog, mut m, mut ctx, tmp, res.ty_id)
-                res.vid = tmp
+            if need_blk_clone {
+                if low_is_owned_container(res.ty_k) {
+                    var ca = Vec.new(); ca.push(res.vid)
+                    res = low_clone(prog, mut m, mut ctx, mut ca, res.ty_k, res.ty_id)
+                } else if res.ty_k == AST_TY_STRUCT() && res.ty_id >= 0 && low_struct_has_owned(prog, res.ty_id, 0) {
+                    let bsz = ast_type_byte_size(prog, res.ty_k, res.ty_id)
+                    let tmp = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), bsz, 8, 0)
+                    low_emit_value_store(prog, mut m, mut ctx, tmp, res, res.ty_k, res.ty_id)
+                    low_clone_struct_fields(prog, mut m, mut ctx, tmp, res.ty_id)
+                    res.vid = tmp
+                }
             }
         }
     }
-    low_emit_scope_frees(prog, mut m, mut ctx, saved_v, skip_nm)
+    low_emit_scope_frees(prog, mut m, mut ctx, saved_v, skip_idx)
     low_var_pop_to(mut ctx, saved_v)
     res
+}
+
+pub fn low_block(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, bid: i64) -> LowVal {
+    low_block_opts(prog, mut m, mut ctx, bid, true)
 }
 
 // ---- Lower Entire `AstProgram` into SOA `MirModule` ----
@@ -4115,19 +4418,24 @@ pub fn lower_program_to_mir_opts(prog: AstProgram, glitchless: bool) -> MirModul
             bsi += 1
         }
         var res = LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
-        var skip_nm = ""
+        var skip_idx: i64 = -1
         let btail = prog.blk_tail[body_bid]
         if btail >= 0 {
-            if prog.expr_kind[btail] == AST_EXPR_VAR() {
-                skip_nm = prog.str_pool[prog.expr_a[btail]]
+            if ctx.sret_val >= 0 && prog.expr_kind[btail] == AST_EXPR_VAR() {
+                let tidx = low_var_find(ctx, prog.str_pool[prog.expr_a[btail]])
+                if tidx >= saved_v && ctx.var_escaped[tidx] == 0 {
+                    skip_idx = tidx
+                }
             }
             res = low_expr(prog, mut m, mut ctx, btail)
         }
         let body_live = (m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]))
         if body_live && ctx.sret_val >= 0 && res.vid >= 0 {
             low_emit_sret_store(prog, mut m, mut ctx, btail, res, rk, rid)
+        } else if body_live && ctx.sret_val < 0 && btail >= 0 && res.vid >= 0 && low_owns_temp(prog, btail, res) {
+            low_drop(prog, mut m, mut ctx, res)
         }
-        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, skip_nm)
+        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, skip_idx)
         low_var_pop_to(mut ctx, saved_v)
         if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
             if ctx.sret_val >= 0 && res.vid >= 0 {
