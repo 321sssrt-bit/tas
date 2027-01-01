@@ -597,6 +597,7 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
     var fix_off = Vec.new()
     var fix_kind = Vec.new() // 1=B26, 2=B19, 3=TBZ14
     var fix_blk = Vec.new()
+    var bounds_branches = Vec.new()
 
     var b = b0
     while b < b0 + bn {
@@ -893,11 +894,15 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                 let rd = isel_write_gpr_reg(ra, id, A64_REG_IP0())
                 a64_emit(mut img.text, a64_orr_reg(rd, rn, rm))
                 isel_commit_gpr(mut img.text, ra, fl, id, rd)
-            } else if op == MIR_OP_XOR() {
+            } else if op == MIR_OP_XOR() || op == MIR_OP_XOR_LSR() {
                 let rn = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
                 let rm = isel_read_gpr(mut img.text, ra, fl, bb, A64_REG_IP1())
                 let rd = isel_write_gpr_reg(ra, id, A64_REG_IP0())
-                a64_emit(mut img.text, a64_eor_reg(rd, rn, rm))
+                if op == MIR_OP_XOR_LSR() {
+                    a64_emit(mut img.text, a64_eor_lsr(rd, rn, rm, c))
+                } else {
+                    a64_emit(mut img.text, a64_eor_reg(rd, rn, rm))
+                }
                 isel_commit_gpr(mut img.text, ra, fl, id, rd)
             } else if op == MIR_OP_SHL() {
                 let rn = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
@@ -1943,6 +1948,14 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                     }
                 }
                 isel_emit_epilogue(mut img.text, ra, fl)
+            } else if op == MIR_OP_BOUNDS() {
+                // Unsigned idx >= len includes negative indices. Keep the slow path out of line.
+                let idx = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
+                let base = isel_read_gpr(mut img.text, ra, fl, bb, A64_REG_IP1())
+                a64_emit(mut img.text, a64_ldr_x_uoff(A64_REG_IP1(), base, 8))
+                a64_emit(mut img.text, a64_cmp_reg(idx, A64_REG_IP1()))
+                bounds_branches.push(img.text.len())
+                a64_emit(mut img.text, a64_bcond(A64_COND_CS(), 0))
             } else if op == MIR_OP_TRAP() {
                 a64_emit(mut img.text, a64_movz(0, a & 0xFF, 0))
                 if target_os == TARGET_MACOS_ARM64() {
@@ -1957,6 +1970,17 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
             id = m.inst_next[id]
         }
         b += 1
+    }
+
+    // One local trampoline per function keeps conditional branches in range.
+    if bounds_branches.len() > 0 {
+        let trap_off = img.text.len()
+        for i in 0..bounds_branches.len() {
+            a64_patch_b19(mut img.text, bounds_branches[i], trap_off)
+        }
+        let sym = elf_sym_intern(mut img, "__tas_trap_bounds")
+        a64_emit(mut img.text, a64_b(0))
+        elf_add_reloc(mut img, trap_off, ELF_REL_CALL26(), sym, 0)
     }
 
     // Resolve all intra-function block branch fixups

@@ -259,6 +259,11 @@ pub fn low_try_intrinsic_call(prog: AstProgram, mut m: MirModule, mut ctx: Lower
         }
     }
 
+    if str.eq(cname, "tas_host_exe_path") && ast_find_fn(prog, "rt_os_exe_path") >= 0 {
+        let empty = Vec.new()
+        return low_call_named(prog, mut m, mut ctx, "rt_os_exe_path", empty, AST_TY_STR(), -1)
+    }
+
     // 1. Raw OS syscalls: __tas_syscall0..6(nr, a0..a5)
     if str.starts_with(cname, "__tas_syscall") {
         let nr = low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid
@@ -763,6 +768,7 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
     if k == AST_EXPR_INDEX() {
         let base = low_expr(prog, mut m, mut ctx, a)
         let idx = low_expr(prog, mut m, mut ctx, b)
+        let _guard = mir_append(mut m, ctx.cur_blk, MIR_OP_BOUNDS(), MIR_TY_VOID(), idx.vid, base.vid, 0)
         if base.ty_k == AST_TY_BYTES() {
             // Fast inline Bytes load: data = [base+0]; byte = data[idx]
             let dptr = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_PTR(), base.vid, 0, 0)
@@ -1132,8 +1138,9 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
             if str.eq(sub, "hash") && str.eq(mname, "crc32c") {
                 return low_call_named(prog, mut m, mut ctx, "__tas_crc32c", cargs, AST_TY_I64(), -1)
             }
-            if str.eq(sub, "crypto") && str.eq(mname, "sha256_hex") {
-                return low_call_named(prog, mut m, mut ctx, "__tas_sha256_hex", cargs, AST_TY_STR(), -1)
+            if str.eq(sub, "crypto") {
+                if str.eq(mname, "sha256_hex") { return low_call_named(prog, mut m, mut ctx, "__tas_sha256_hex", cargs, AST_TY_STR(), -1) }
+                if str.eq(mname, "sha256_bytes") { return low_call_named(prog, mut m, mut ctx, "__tas_sha256_bytes", cargs, AST_TY_BYTES(), -1) }
             }
             if str.eq(sub, "encoding") {
                 if str.eq(mname, "base64_encode") { return low_call_named(prog, mut m, mut ctx, "__tas_base64_encode", cargs, AST_TY_BYTES(), -1) }
@@ -3078,6 +3085,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         let base = low_lvalue(prog, mut m, mut ctx, a)
         let idx = low_expr(prog, mut m, mut ctx, b)
         let rv = low_expr(prog, mut m, mut ctx, d)
+        let _guard = mir_append(mut m, ctx.cur_blk, MIR_OP_BOUNDS(), MIR_TY_VOID(), idx.vid, base.vid, 0)
         if base.ty_k == AST_TY_BYTES() {
             // Fast inline Bytes store: data = [base+0]; data[idx] = val
             let dptr = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_PTR(), base.vid, 0, 0)

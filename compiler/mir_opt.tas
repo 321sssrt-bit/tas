@@ -1228,6 +1228,15 @@ pub fn mir_opt_peephole_fn(mut m: MirModule, fid: i64, allow_fma: bool) -> i64 {
                 bb = tmp
             }
 
+            // Fold the shifted operand only. DCE keeps the LSR if another use needs it.
+            if op == MIR_OP_XOR() && bb >= 0 && m.inst_op[bb] == MIR_OP_LSR() &&
+               mir_is_const(m, m.inst_b[bb]) {
+                m.inst_op[id] = MIR_OP_XOR_LSR()
+                m.inst_b[id] = m.inst_a[bb]
+                m.inst_c[id] = m.inst_a[m.inst_b[bb]] & 63
+                changed += 1
+            }
+
             // ADD(x, MUL(y, z)) -> MADD(y, z, x) (skip when MUL is 1-cycle shifted ADD *3/*5/*9!)
             if op == MIR_OP_ADD() && bb >= 0 && m.inst_op[bb] == MIR_OP_MUL() &&
                !(mir_is_const(m, m.inst_b[bb]) && (m.inst_a[m.inst_b[bb]] == 3 || m.inst_a[m.inst_b[bb]] == 5 || m.inst_a[m.inst_b[bb]] == 9)) {
@@ -1643,7 +1652,8 @@ pub fn mir_analyze_loops_and_licm_fn(mut m: MirModule, fid: i64) -> i64 {
                                     let cv = m.inst_a[m.inst_b[uid]]
                                     if cv != 3 && cv != 5 && cv != 9 { cand = m.inst_b[uid] }
                                 }
-                            } else if uop == MIR_OP_ADD() || uop == MIR_OP_SUB() || uop == MIR_OP_CMP() || uop == MIR_OP_BR_CMP() {
+                            } else if uop == MIR_OP_ADD() || uop == MIR_OP_SUB() || uop == MIR_OP_CMP() ||
+                                      uop == MIR_OP_BR_CMP() || uop == MIR_OP_XOR() {
                                 if mir_is_const(m, m.inst_b[uid]) {
                                     let cv = m.inst_a[m.inst_b[uid]]
                                     if cv < -4095 || cv > 4095 { cand = m.inst_b[uid] }
@@ -2111,7 +2121,7 @@ pub fn mir_op_safe_speculate(m: MirModule, id: i64) -> bool {
     if op == MIR_OP_CONST_I64() || op == MIR_OP_COPY() ||
        op == MIR_OP_ADD() || op == MIR_OP_SUB() || op == MIR_OP_MUL() ||
        op == MIR_OP_MADD() || op == MIR_OP_MSUB() || op == MIR_OP_UMULH() || op == MIR_OP_SMULH() ||
-       op == MIR_OP_AND() || op == MIR_OP_OR() || op == MIR_OP_XOR() ||
+       op == MIR_OP_AND() || op == MIR_OP_OR() || op == MIR_OP_XOR() || op == MIR_OP_XOR_LSR() ||
        op == MIR_OP_SHL() || op == MIR_OP_LSR() || op == MIR_OP_ASR() ||
        op == MIR_OP_NEG() || op == MIR_OP_NOT() || op == MIR_OP_CMP() ||
        op == MIR_OP_CLZ() || op == MIR_OP_CTZ() || op == MIR_OP_RBIT() ||

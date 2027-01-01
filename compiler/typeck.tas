@@ -1,0 +1,660 @@
+// Static checking over the parsed AST, before rewrites or partial evaluation.
+use "ast.tas"
+
+// Primitive types use AST_TY_* directly. Nominal types keep their declaration
+// index above the low byte, so distinct struct/enum declarations never unify.
+fn tc_type(k: i64, id: i64) -> i64 {
+    if k == AST_TY_STRUCT() || k == AST_TY_ENUM() { return (id << 8) | k }
+    k
+}
+
+struct TypeChecker {
+    names: StrVec,
+    types: Vec[i64],
+    builtins: StrMap,
+    signatures: StrVec,
+    owner: str,
+    result: i64,
+    failed: bool,
+}
+
+fn tc_name(p: AstProgram, t: i64) -> str {
+    if t == AST_TY_I64() { return "i64" }
+    if t == AST_TY_F64() { return "f64" }
+    if t == AST_TY_BOOL() { return "bool" }
+    if t == AST_TY_STR() { return "str" }
+    if t == AST_TY_VOID() { return "void" }
+    if t == AST_TY_VEC_I64() { return "Vec[i64]" }
+    if t == AST_TY_VEC_F64() { return "Vec[f64]" }
+    if t == AST_TY_STRVEC() { return "StrVec" }
+    if t == AST_TY_BYTES() { return "Bytes" }
+    if t == AST_TY_HASHMAP() { return "HashMap" }
+    if t == AST_TY_STRMAP() { return "StrMap" }
+    if t == AST_TY_BINARY_HEAP() { return "BinaryHeap" }
+    if t == AST_TY_JSON_DOC() { return "JsonDoc" }
+    if t == AST_TY_V128() { return "v128" }
+    if (t & 255) == AST_TY_STRUCT() { return p.struct_names[t >> 8] }
+    if (t & 255) == AST_TY_ENUM() { return p.enum_names[t >> 8] }
+    "unknown"
+}
+
+fn tc_error(mut t: TypeChecker, line: i64, msg: str) -> i64 {
+    if !t.failed {
+        t.failed = true
+        std.io.eprintln(str.concat("tas: type error in ", str.concat(t.owner,
+            str.concat(" at line ", str.concat(str.from_i64(line), str.concat(": ", msg))))))
+    }
+    AST_TY_UNKNOWN()
+}
+
+fn tc_numeric(k: i64) -> bool { k == AST_TY_I64() || k == AST_TY_F64() }
+
+fn tc_expect(p: AstProgram, mut t: TypeChecker, ln: i64, want: i64, got: i64, what: str) {
+    if want == got || (want == AST_TY_F64() && got == AST_TY_I64()) { return }
+    let _err = tc_error(mut t, ln, str.concat(what, str.concat(": expected ",
+        str.concat(tc_name(p, want), str.concat(", got ", tc_name(p, got))))))
+}
+
+fn tc_bind(mut t: TypeChecker, name: str, ty: i64) {
+    t.names.push(name)
+    t.types.push(ty)
+}
+
+fn tc_restore(mut t: TypeChecker, n: i64) {
+    while t.names.len() > n {
+        let _name = t.names.pop()
+        let _type = t.types.pop()
+    }
+}
+
+fn tc_lookup(mut t: TypeChecker, name: str, ln: i64) -> i64 {
+    var i = t.names.len()
+    while i > 0 {
+        i -= 1
+        if str.eq(t.names[i], name) { return t.types[i] }
+    }
+    tc_error(mut t, ln, str.concat("undefined variable ", name))
+}
+
+// Intrinsics and source-level methods have no matching TAS declaration.
+// First character = return type, remaining characters = arguments.
+// i i64, f f64, b bool, s str, v void, q v128, B Bytes, V Vec[i64],
+// F Vec[f64], S StrVec, M HashMap, T StrMap, H BinaryHeap, J JsonDoc.
+// Instance methods use a leading dot to distinguish them from constructors.
+fn tc_sig(mut t: TypeChecker, name: str, sig: str) {
+    t.builtins.insert(name, t.signatures.len())
+    t.signatures.push(sig)
+}
+
+fn tc_code(c: i64) -> i64 {
+    if c == 105 { return AST_TY_I64() }
+    if c == 102 { return AST_TY_F64() }
+    if c == 98 { return AST_TY_BOOL() }
+    if c == 115 { return AST_TY_STR() }
+    if c == 118 { return AST_TY_VOID() }
+    if c == 113 { return AST_TY_V128() }
+    if c == 66 { return AST_TY_BYTES() }
+    if c == 86 { return AST_TY_VEC_I64() }
+    if c == 70 { return AST_TY_VEC_F64() }
+    if c == 83 { return AST_TY_STRVEC() }
+    if c == 77 { return AST_TY_HASHMAP() }
+    if c == 84 { return AST_TY_STRMAP() }
+    if c == 72 { return AST_TY_BINARY_HEAP() }
+    if c == 74 { return AST_TY_JSON_DOC() }
+    AST_TY_UNKNOWN()
+}
+
+fn tc_register(mut t: TypeChecker) {
+    tc_sig(mut t, "Vec.new", "V")
+    tc_sig(mut t, "Vec.with_capacity", "Vi")
+    tc_sig(mut t, "Vec.zeroed", "Vi")
+    tc_sig(mut t, ".Vec[i64].push", "vi")
+    tc_sig(mut t, ".Vec[i64].pop", "i")
+    tc_sig(mut t, ".Vec[i64].clear", "v")
+    tc_sig(mut t, "Vec[f64].new", "F")
+    tc_sig(mut t, "Vec[f64].with_capacity", "Fi")
+    tc_sig(mut t, "Vec[f64].zeroed", "Fi")
+    tc_sig(mut t, ".Vec[f64].push", "vf")
+    tc_sig(mut t, ".Vec[f64].pop", "f")
+    tc_sig(mut t, ".Vec[f64].clear", "v")
+    tc_sig(mut t, "StrVec.new", "S")
+    tc_sig(mut t, "StrVec.with_capacity", "Si")
+    tc_sig(mut t, ".StrVec.push", "vs")
+    tc_sig(mut t, ".StrVec.pop", "s")
+    tc_sig(mut t, ".StrVec.clear", "v")
+    tc_sig(mut t, "Bytes.new", "B")
+    tc_sig(mut t, "Bytes.with_capacity", "Bi")
+    tc_sig(mut t, "Bytes.zeroed", "Bi")
+    tc_sig(mut t, ".Bytes.push", "vi")
+    tc_sig(mut t, "HashMap.new", "M")
+    tc_sig(mut t, "HashMap.with_capacity", "Mi")
+    tc_sig(mut t, ".HashMap.insert", "vii")
+    tc_sig(mut t, ".HashMap.get", "ii")
+    tc_sig(mut t, ".HashMap.get_or", "iii")
+    tc_sig(mut t, ".HashMap.has", "bi")
+    tc_sig(mut t, ".HashMap.contains", "bi")
+    tc_sig(mut t, "StrMap.new", "T")
+    tc_sig(mut t, "StrMap.with_capacity", "Ti")
+    tc_sig(mut t, ".StrMap.insert", "vsi")
+    tc_sig(mut t, ".StrMap.get", "is")
+    tc_sig(mut t, ".StrMap.get_or", "isi")
+    tc_sig(mut t, ".StrMap.has", "bs")
+    tc_sig(mut t, ".StrMap.contains", "bs")
+    tc_sig(mut t, "BinaryHeap.new", "H")
+    tc_sig(mut t, "BinaryHeap.with_capacity", "Hi")
+    tc_sig(mut t, ".BinaryHeap.push", "vi")
+    tc_sig(mut t, ".BinaryHeap.pop", "i")
+    tc_sig(mut t, ".HashMap.remove", "bi")
+    tc_sig(mut t, ".BinaryHeap.peek", "i")
+    tc_sig(mut t, ".Bytes.push_u32_le", "vi")
+    tc_sig(mut t, ".Bytes.push_u64_le", "vi")
+    tc_sig(mut t, ".Bytes.set_u32_le", "vii")
+    tc_sig(mut t, ".Bytes.set_u64_le", "vii")
+    tc_sig(mut t, ".Bytes.push_bytes", "vB")
+    tc_sig(mut t, ".Bytes.push_str", "vs")
+    tc_sig(mut t, ".JsonDoc.is_valid", "b")
+    tc_sig(mut t, ".JsonDoc.kind", "i")
+    tc_sig(mut t, ".JsonDoc.get_i64", "is")
+    tc_sig(mut t, ".JsonDoc.at_i64", "ii")
+    tc_sig(mut t, ".str.byte_at", "ii")
+    tc_sig(mut t, "str.eq", "bss")
+    tc_sig(mut t, "str.starts_with", "bss")
+    tc_sig(mut t, "str.ends_with", "bss")
+    tc_sig(mut t, "str.slice", "ssii")
+    tc_sig(mut t, "str.concat", "sss")
+    tc_sig(mut t, "str.from_bytes", "sB")
+    tc_sig(mut t, "std.crypto.sha256_hex", "sB")
+    tc_sig(mut t, "std.crypto.sha256_bytes", "BB")
+    tc_sig(mut t, "str.from_i64", "si")
+    tc_sig(mut t, "args.str", "si")
+    tc_sig(mut t, "args.count", "i")
+    tc_sig(mut t, "Clock.now", "i")
+    tc_sig(mut t, "args.i64", "ii")
+    tc_sig(mut t, "task.sleep", "vi")
+    tc_sig(mut t, "math.abs", "ff")
+    tc_sig(mut t, "math.sqrt", "ff")
+    tc_sig(mut t, "std.math.abs", "ff")
+    tc_sig(mut t, "std.math.sqrt", "ff")
+    tc_sig(mut t, "std.hash.crc32c", "iB")
+    tc_sig(mut t, "std.encoding.base64_encode", "BB")
+    tc_sig(mut t, "std.encoding.base64_decode", "BB")
+    tc_sig(mut t, "std.sort.i64", "vV")
+    tc_sig(mut t, "std.io.file_exists", "bs")
+    tc_sig(mut t, "std.io.read_file", "Bs")
+    tc_sig(mut t, "std.io.read_file_str", "ss")
+    tc_sig(mut t, "std.io.write_bytes", "bsB")
+    tc_sig(mut t, "std.io.write_exec", "bsB")
+    tc_sig(mut t, "ushr", "iii")
+    tc_sig(mut t, "udiv", "iii")
+    tc_sig(mut t, "umod", "iii")
+    tc_sig(mut t, "umulh", "iii")
+    tc_sig(mut t, "ult", "bii")
+    tc_sig(mut t, "ule", "bii")
+    tc_sig(mut t, "ugt", "bii")
+    tc_sig(mut t, "uge", "bii")
+    tc_sig(mut t, "clz", "ii")
+    tc_sig(mut t, "ctz", "ii")
+
+    tc_sig(mut t, "__tas_syscall0", "ii")
+    tc_sig(mut t, "__tas_syscall1", "iii")
+    tc_sig(mut t, "__tas_syscall2", "iiii")
+    tc_sig(mut t, "__tas_syscall3", "iiiii")
+    tc_sig(mut t, "__tas_syscall4", "iiiiii")
+    tc_sig(mut t, "__tas_syscall5", "iiiiiii")
+    tc_sig(mut t, "__tas_syscall6", "iiiiiiii")
+    tc_sig(mut t, "__tas_rt_bss", "i")
+    tc_sig(mut t, "__tas_alloca", "ii")
+    tc_sig(mut t, "__tas_ldar_i64", "ii")
+    tc_sig(mut t, "__tas_str_data", "is")
+    tc_sig(mut t, "__tas_str_make", "sii")
+    tc_sig(mut t, "__tas_ptr_add", "iii")
+    tc_sig(mut t, "__tas_load_u8", "iii")
+    tc_sig(mut t, "__tas_load_u16", "iii")
+    tc_sig(mut t, "__tas_load_u32", "iii")
+    tc_sig(mut t, "__tas_load_i64", "iii")
+    tc_sig(mut t, "__tas_store_u8", "viii")
+    tc_sig(mut t, "__tas_store_u16", "viii")
+    tc_sig(mut t, "__tas_store_u32", "viii")
+    tc_sig(mut t, "__tas_store_i64", "viii")
+    tc_sig(mut t, "__tas_prfm_read", "vi")
+    tc_sig(mut t, "__tas_csel_gt", "iiiii")
+    tc_sig(mut t, "__tas_stlr_i64", "vii")
+    tc_sig(mut t, "__tas_cas_i64", "iiii")
+    tc_sig(mut t, "__tas_yield", "v")
+    tc_sig(mut t, "__tas_crc32cb", "iii")
+    tc_sig(mut t, "__tas_crc32ch", "iii")
+    tc_sig(mut t, "__tas_crc32cw", "iii")
+    tc_sig(mut t, "__tas_crc32cx", "iii")
+    tc_sig(mut t, "__tas_pmull_lo_i64", "iii")
+    tc_sig(mut t, "__tas_sha256h", "qqqq")
+    tc_sig(mut t, "__tas_sha256h2", "qqqq")
+    tc_sig(mut t, "__tas_sha256su1", "qqqq")
+    tc_sig(mut t, "__tas_vbsl", "qqqq")
+    tc_sig(mut t, "__tas_sha256su0", "qqq")
+    tc_sig(mut t, "__tas_vadd_16b", "qqq")
+    tc_sig(mut t, "__tas_vsub_16b", "qqq")
+    tc_sig(mut t, "__tas_vqsub_16b", "qqq")
+    tc_sig(mut t, "__tas_vadd_4s", "qqq")
+    tc_sig(mut t, "__tas_vadd_2d", "qqq")
+    tc_sig(mut t, "__tas_vsub_2d", "qqq")
+    tc_sig(mut t, "__tas_vand", "qqq")
+    tc_sig(mut t, "__tas_vorr", "qqq")
+    tc_sig(mut t, "__tas_veor", "qqq")
+    tc_sig(mut t, "__tas_vbic", "qqq")
+    tc_sig(mut t, "__tas_vcmeq_16b", "qqq")
+    tc_sig(mut t, "__tas_vcmgt_16b", "qqq")
+    tc_sig(mut t, "__tas_vcmhi_16b", "qqq")
+    tc_sig(mut t, "__tas_vcmge_16b", "qqq")
+    tc_sig(mut t, "__tas_vcmge_2d", "qqq")
+    tc_sig(mut t, "__tas_vtbl1", "qqq")
+    tc_sig(mut t, "__tas_vload", "qii")
+    tc_sig(mut t, "__tas_vstore", "viiq")
+    tc_sig(mut t, "__tas_vld3", "viqqq")
+    tc_sig(mut t, "__tas_vst3", "viqqq")
+    tc_sig(mut t, "__tas_vld4", "viqqqq")
+    tc_sig(mut t, "__tas_vst4", "viqqqq")
+    tc_sig(mut t, "__tas_vdup_16b", "qi")
+    tc_sig(mut t, "__tas_vdup_u8", "qi")
+    tc_sig(mut t, "__tas_vdup_4s", "qi")
+    tc_sig(mut t, "__tas_vdup_u32", "qi")
+    tc_sig(mut t, "__tas_vdup_2d", "qi")
+    tc_sig(mut t, "__tas_vdup_i64", "qi")
+    tc_sig(mut t, "__tas_vcmlt0_16b", "qq")
+    tc_sig(mut t, "__tas_vrev32_16b", "qq")
+    tc_sig(mut t, "__tas_vshl_16b", "qqi")
+    tc_sig(mut t, "__tas_vushr_16b", "qqi")
+    tc_sig(mut t, "__tas_vshrn4_u64", "iq")
+    tc_sig(mut t, "__tas_vaddv_16b", "iq")
+    tc_sig(mut t, "__tas_vumaxv_16b", "iq")
+    tc_sig(mut t, "__tas_vaddp_2d_sum", "iq")
+}
+
+fn tc_arity(mut t: TypeChecker, ln: i64, name: str, want: i64, got: i64) -> i64 {
+    tc_error(mut t, ln, str.concat(name, str.concat(": expected ", str.concat(str.from_i64(want),
+        str.concat(" arguments, got ", str.from_i64(got))))))
+}
+
+fn tc_call(p: AstProgram, mut t: TypeChecker, name: str, off: i64, ln: i64) -> i64 {
+    let n = p.pool[off]
+    let fid = p.fn_map.get_or(name, -1)
+    if fid >= 0 {
+        if n != p.fn_param_cnt[fid] { return tc_arity(mut t, ln, name, p.fn_param_cnt[fid], n) }
+        for i in 0..n {
+            let param = p.fn_param_off[fid] + i * 4
+            let want = tc_type(p.pool[param + 1], p.pool[param + 2])
+            let arg = p.pool[off + 1 + i * 2]
+            let by_ref = p.pool[off + 2 + i * 2]
+            let got = tc_expr(p, mut t, arg)
+            if by_ref != p.pool[param + 3] {
+                return tc_error(mut t, ln, str.concat("mut argument mismatch in ", name))
+            }
+            if by_ref != 0 && (got != want ||
+               (p.expr_kind[arg] != AST_EXPR_VAR() && p.expr_kind[arg] != AST_EXPR_FIELD())) {
+                return tc_error(mut t, ln, str.concat("incompatible mutable reference in ", name))
+            }
+            tc_expect(p, mut t, ln, want, got, name)
+        }
+        return tc_type(p.fn_ret_ty_kind[fid], p.fn_ret_ty_id[fid])
+    }
+
+    // Overloads whose signatures depend on argument count or type.
+    if str.eq(name, "println") && n == 0 { return AST_TY_VOID() }
+    if str.eq(name, "println") || str.eq(name, "print") || str.eq(name, "std.io.eprintln") ||
+       str.eq(name, "std.json.parse") || str.eq(name, "__tas_addr_of") {
+        if n != 1 { return tc_arity(mut t, ln, name, 1, n) }
+        let ty = tc_expr(p, mut t, p.pool[off + 1])
+        if str.eq(name, "__tas_addr_of") { return AST_TY_I64() }
+        if p.pool[off + 2] != 0 { return tc_error(mut t, ln, str.concat("unexpected mut in ", name)) }
+        if str.eq(name, "std.json.parse") {
+            if ty == AST_TY_STR() || ty == AST_TY_BYTES() { return AST_TY_JSON_DOC() }
+        } else if ty == AST_TY_STR() || ty == AST_TY_I64() || ty == AST_TY_BOOL() {
+            return AST_TY_VOID()
+        }
+        return tc_error(mut t, ln, str.concat(name, str.concat(": invalid argument type ", tc_name(p, ty))))
+    }
+    let id = t.builtins.get_or(name, -1)
+    if id < 0 { return tc_error(mut t, ln, str.concat("undefined function or method ", name)) }
+    var sig = t.signatures[id]
+    if n == 1 && (str.starts_with(name, "__tas_load_") || str.eq(name, "__tas_vload")) {
+        sig = str.slice(sig, 0, 2)
+    }
+    if n == 2 && str.starts_with(name, "__tas_store_") { sig = "vii" }
+    if n == 2 && str.eq(name, "__tas_vstore") { sig = "viq" }
+    if sig.len() != n + 1 { return tc_arity(mut t, ln, name, sig.len() - 1, n) }
+    for i in 0..n {
+        let arg = p.pool[off + 1 + i * 2]
+        let by_ref = p.pool[off + 2 + i * 2] != 0
+        let need_ref = str.eq(name, "std.sort.i64") || (i > 0 && str.starts_with(name, "__tas_vld"))
+        if by_ref != need_ref { return tc_error(mut t, ln, str.concat("mut argument mismatch in ", name)) }
+        let got = tc_expr(p, mut t, arg)
+        tc_expect(p, mut t, ln, tc_code(sig.byte_at(i + 1)), got, name)
+    }
+    tc_code(sig.byte_at(0))
+}
+
+fn tc_variant(p: AstProgram, mut t: TypeChecker, id: i64, name: str, off: i64, ln: i64) -> i64 {
+    let tag = ast_enum_variant_tag(p, id, name)
+    if tag < 0 { return tc_error(mut t, ln, str.concat("undefined enum variant ", name)) }
+    let v = p.enum_var_off[id] + tag * 3
+    let fields = p.pool[v + 1]
+    let count = p.pool[v + 2]
+    var n: i64 = 0
+    if off >= 0 { n = p.pool[off] }
+    if n != count { return tc_arity(mut t, ln, name, count, n) }
+    for i in 0..n {
+        let ty = tc_type(p.pool[fields + i], p.pool[fields + count + i])
+        let got = tc_expr(p, mut t, p.pool[off + 1 + i * 2])
+        tc_expect(p, mut t, ln, ty, got, name)
+    }
+    tc_type(AST_TY_ENUM(), id)
+}
+
+fn tc_method(p: AstProgram, mut t: TypeChecker, recv: i64, name: str, off: i64, ln: i64) -> i64 {
+    if p.expr_kind[recv] == AST_EXPR_VAR() {
+        let r = p.str_pool[p.expr_a[recv]]
+        let en = p.enum_map.get_or(r, -1)
+        if en >= 0 { return tc_variant(p, mut t, en, name, off, ln) }
+        if str.eq(r, "Vec") || str.eq(r, "Vec[f64]") || str.eq(r, "StrVec") || str.eq(r, "Bytes") ||
+           str.eq(r, "HashMap") || str.eq(r, "StrMap") || str.eq(r, "BinaryHeap") || str.eq(r, "str") ||
+           str.eq(r, "math") || str.eq(r, "args") || str.eq(r, "Clock") || str.eq(r, "task") {
+            return tc_call(p, mut t, str.concat(r, str.concat(".", name)), off, ln)
+        }
+    }
+    if p.expr_kind[recv] == AST_EXPR_FIELD() {
+        let base = p.expr_a[recv]
+        if p.expr_kind[base] == AST_EXPR_VAR() && str.eq(p.str_pool[p.expr_a[base]], "std") {
+            let sub = p.str_pool[p.expr_b[recv]]
+            return tc_call(p, mut t, str.concat("std.", str.concat(sub, str.concat(".", name))), off, ln)
+        }
+    }
+    let ty = tc_expr(p, mut t, recv)
+    if str.eq(name, "len") && ((ty >= AST_TY_STR() && ty <= AST_TY_JSON_DOC()) || ty == AST_TY_VEC_F64()) {
+        if p.pool[off] != 0 { return tc_arity(mut t, ln, name, 0, p.pool[off]) }
+        return AST_TY_I64()
+    }
+    let key = str.concat(".", str.concat(tc_name(p, ty), str.concat(".", name)))
+    tc_call(p, mut t, key, off, ln)
+}
+
+fn tc_field(p: AstProgram, mut t: TypeChecker, ty: i64, field: str, ln: i64) -> i64 {
+    if (ty & 255) == AST_TY_STRUCT() {
+        let sid = ty >> 8
+        let k = ast_struct_field_type_kind(p, sid, field)
+        if k != AST_TY_UNKNOWN() { return tc_type(k, ast_struct_field_type_id(p, sid, field)) }
+    }
+    tc_error(mut t, ln, str.concat("unknown field ", str.concat(tc_name(p, ty), str.concat(".", field))))
+}
+
+fn tc_index(p: AstProgram, mut t: TypeChecker, a: i64, b: i64, ln: i64) -> i64 {
+    let ty = tc_expr(p, mut t, a)
+    let idx = tc_expr(p, mut t, b)
+    tc_expect(p, mut t, ln, AST_TY_I64(), idx, "index")
+    if ty == AST_TY_VEC_I64() || ty == AST_TY_BYTES() { return AST_TY_I64() }
+    if ty == AST_TY_VEC_F64() { return AST_TY_F64() }
+    if ty == AST_TY_STRVEC() { return AST_TY_STR() }
+    tc_error(mut t, ln, str.concat("cannot index ", tc_name(p, ty)))
+}
+
+fn tc_binary(p: AstProgram, mut t: TypeChecker, op: i64, l: i64, r: i64, ln: i64) -> i64 {
+    if op == AST_OP_AND() || op == AST_OP_OR() {
+        if l == AST_TY_BOOL() && l == r { return AST_TY_BOOL() }
+    } else if op >= AST_OP_EQ() {
+        if tc_numeric(l) && tc_numeric(r) { return AST_TY_BOOL() }
+        if op <= AST_OP_NE() && l == r && (l == AST_TY_STR() || l == AST_TY_BOOL()) { return AST_TY_BOOL() }
+    } else if l == AST_TY_I64() && r == AST_TY_I64() {
+        return AST_TY_I64()
+    } else if op <= AST_OP_DIV() && tc_numeric(l) && tc_numeric(r) {
+        return AST_TY_F64()
+    }
+    tc_error(mut t, ln, str.concat("incompatible operands ", str.concat(tc_name(p, l),
+        str.concat(" and ", tc_name(p, r)))))
+}
+
+fn tc_match(p: AstProgram, mut t: TypeChecker, scrut: i64, off: i64, ln: i64) -> i64 {
+    let ty = tc_expr(p, mut t, scrut)
+    if (ty & 255) != AST_TY_ENUM() { return tc_error(mut t, ln, "match requires an enum") }
+    let id = ty >> 8
+    var result = AST_TY_UNKNOWN()
+    for i in 0..p.pool[off] {
+        let arm = off + 1 + i * 5
+        let en = p.pool[arm]
+        if en >= 0 && !str.eq(p.str_pool[en], p.enum_names[id]) { return tc_error(mut t, ln, "wrong enum in match arm") }
+        let name = p.str_pool[p.pool[arm + 1]]
+        let tag = ast_enum_variant_tag(p, id, name)
+        if tag < 0 { return tc_error(mut t, ln, str.concat("unknown variant ", name)) }
+        let v = p.enum_var_off[id] + tag * 3
+        let fields = p.pool[v + 1]
+        let count = p.pool[v + 2]
+        if p.pool[arm + 3] != count { return tc_error(mut t, ln, str.concat("wrong binding count for ", name)) }
+        let saved = t.names.len()
+        for j in 0..count {
+            let binding = p.str_pool[p.pool[p.pool[arm + 2] + j]]
+            tc_bind(mut t, binding, tc_type(p.pool[fields + j], p.pool[fields + count + j]))
+        }
+        let got = tc_block(p, mut t, p.pool[arm + 4])
+        tc_restore(mut t, saved)
+        if result == AST_TY_UNKNOWN() { result = got }
+        else { tc_expect(p, mut t, ln, result, got, "match arm") }
+    }
+    result
+}
+
+fn tc_expr(p: AstProgram, mut t: TypeChecker, e: i64) -> i64 {
+    if e < 0 { return AST_TY_VOID() }
+    if t.failed { return AST_TY_UNKNOWN() }
+    let k = p.expr_kind[e]
+    let a = p.expr_a[e]
+    let b = p.expr_b[e]
+    let c = p.expr_c[e]
+    let ln = p.expr_line[e]
+    if k == AST_EXPR_INT() { return AST_TY_I64() }
+    if k == AST_EXPR_BOOL() { return AST_TY_BOOL() }
+    if k == AST_EXPR_FLOAT() { return AST_TY_F64() }
+    if k == AST_EXPR_STR() { return AST_TY_STR() }
+    if k == AST_EXPR_VAR() { return tc_lookup(mut t, p.str_pool[a], ln) }
+    if k == AST_EXPR_CALL() { return tc_call(p, mut t, p.str_pool[a], b, ln) }
+    if k == AST_EXPR_METHOD() { return tc_method(p, mut t, a, p.str_pool[b], c, ln) }
+    if k == AST_EXPR_INDEX() { return tc_index(p, mut t, a, b, ln) }
+    if k == AST_EXPR_FIELD() {
+        if p.expr_kind[a] == AST_EXPR_VAR() {
+            let id = p.enum_map.get_or(p.str_pool[p.expr_a[a]], -1)
+            if id >= 0 { return tc_variant(p, mut t, id, p.str_pool[b], -1, ln) }
+        }
+        let base = tc_expr(p, mut t, a)
+        return tc_field(p, mut t, base, p.str_pool[b], ln)
+    }
+    if k == AST_EXPR_STRUCT_LIT() {
+        if a < 0 { return tc_error(mut t, ln, str.concat("unknown struct ", p.str_pool[c])) }
+        let ty = tc_type(AST_TY_STRUCT(), a)
+        for i in 0..p.pool[b] {
+            let name = p.str_pool[p.pool[b + 1 + i * 2]]
+            let want = tc_field(p, mut t, ty, name, ln)
+            let got = tc_expr(p, mut t, p.pool[b + 2 + i * 2])
+            tc_expect(p, mut t, ln, want, got, name)
+        }
+        return ty
+    }
+    if k == AST_EXPR_UNOP() {
+        let sub = tc_expr(p, mut t, b)
+        if a == AST_UNOP_NEG() && tc_numeric(sub) { return sub }
+        if a == AST_UNOP_NOT() && sub == AST_TY_BOOL() { return sub }
+        return tc_error(mut t, ln, str.concat("invalid unary operand ", tc_name(p, sub)))
+    }
+    if k == AST_EXPR_BINOP() {
+        let l = tc_expr(p, mut t, b)
+        let r = tc_expr(p, mut t, c)
+        return tc_binary(p, mut t, a, l, r, ln)
+    }
+    if k == AST_EXPR_CAST() {
+        let from = tc_expr(p, mut t, a)
+        if tc_numeric(from) && tc_numeric(b) { return b }
+        if from == AST_TY_BOOL() && b == AST_TY_I64() { return b }
+        return tc_error(mut t, ln, "invalid cast")
+    }
+    if k == AST_EXPR_BLOCK() { return tc_block(p, mut t, a) }
+    if k == AST_EXPR_MATCH() { return tc_match(p, mut t, a, b, ln) }
+    if k == AST_EXPR_RACE() {
+        let left = tc_block(p, mut t, a)
+        let right = tc_block(p, mut t, b)
+        tc_expect(p, mut t, ln, left, right, "race branch")
+        return left
+    }
+    tc_error(mut t, ln, "unsupported expression")
+}
+
+// A block with no fallthrough has no value requirement. Still check unreachable
+// source so dead code and constant folding cannot hide errors.
+fn tc_stmt(p: AstProgram, mut t: TypeChecker, s: i64) -> bool {
+    let k = p.stmt_kind[s]
+    let ln = p.stmt_line[s]
+    let a = p.stmt_a[s]
+    let b = p.stmt_b[s]
+    let c = p.stmt_c[s]
+    let d = p.stmt_d[s]
+    if k == AST_STMT_LET() {
+        let got = tc_expr(p, mut t, d)
+        var ty = tc_type(b, c)
+        if ty == AST_TY_UNKNOWN() && c < 0 { ty = got }
+        if ty == AST_TY_VOID() || ty == AST_TY_UNKNOWN() {
+            let _err = tc_error(mut t, ln, str.concat("invalid type for ", p.str_pool[a]))
+        }
+        tc_expect(p, mut t, ln, ty, got, p.str_pool[a])
+        tc_bind(mut t, p.str_pool[a], ty)
+    } else if k == AST_STMT_ASSIGN() || k == AST_STMT_FIELD_ASSIGN() || k == AST_STMT_INDEX_ASSIGN() {
+        var ty = AST_TY_UNKNOWN()
+        var op = c
+        var rhs = d
+        if k == AST_STMT_ASSIGN() {
+            ty = tc_lookup(mut t, p.str_pool[a], ln)
+            op = b
+            rhs = c
+        } else if k == AST_STMT_FIELD_ASSIGN() {
+            let base = tc_expr(p, mut t, a)
+            ty = tc_field(p, mut t, base, p.str_pool[b], ln)
+        } else {
+            ty = tc_index(p, mut t, a, b, ln)
+        }
+        let got = tc_expr(p, mut t, rhs)
+        if op != AST_ASSIGN_EQ() && !tc_numeric(ty) {
+            let _err = tc_error(mut t, ln, "compound assignment requires numbers")
+        }
+        tc_expect(p, mut t, ln, ty, got, "assignment")
+    } else if k == AST_STMT_IF() || k == AST_STMT_WHILE() {
+        let cond = tc_expr(p, mut t, a)
+        tc_expect(p, mut t, ln, AST_TY_BOOL(), cond, "condition")
+        let then_ty = tc_block(p, mut t, b)
+        if k == AST_STMT_IF() && c >= 0 {
+            let else_ty = tc_block(p, mut t, c)
+            return then_ty == -1 && else_ty == -1
+        }
+    } else if k == AST_STMT_FOR() {
+        let lo = tc_expr(p, mut t, b)
+        let hi = tc_expr(p, mut t, c)
+        tc_expect(p, mut t, ln, AST_TY_I64(), lo, "range start")
+        tc_expect(p, mut t, ln, AST_TY_I64(), hi, "range end")
+        let saved = t.names.len()
+        tc_bind(mut t, p.str_pool[a], AST_TY_I64())
+        let _body = tc_block(p, mut t, p.stmt_e[s])
+        tc_restore(mut t, saved)
+    } else if k == AST_STMT_RETURN() || k == AST_STMT_BECOME() {
+        var got = AST_TY_VOID()
+        if k == AST_STMT_RETURN() { got = tc_expr(p, mut t, a) }
+        else { got = tc_call(p, mut t, p.str_pool[a], b, ln) }
+        tc_expect(p, mut t, ln, t.result, got, "return")
+        return true
+    } else if k == AST_STMT_WITH_DET() {
+        let seed = tc_expr(p, mut t, a)
+        tc_expect(p, mut t, ln, AST_TY_I64(), seed, "seed")
+        return tc_block(p, mut t, b) == -1
+    } else if k == AST_STMT_BLOCK() || k == AST_STMT_WITH_ARENA() {
+        return tc_block(p, mut t, a) == -1
+    } else if k == AST_STMT_ASSERT() {
+        let cond = tc_expr(p, mut t, a)
+        tc_expect(p, mut t, ln, AST_TY_BOOL(), cond, "assert")
+    } else if k == AST_STMT_ASSERT_EQ() {
+        let left = tc_expr(p, mut t, a)
+        let right = tc_expr(p, mut t, b)
+        let _eq = tc_binary(p, mut t, AST_OP_EQ(), left, right, ln)
+    } else if k == AST_STMT_EXPR() {
+        let _value = tc_expr(p, mut t, a)
+    }
+    false
+}
+
+fn tc_block(p: AstProgram, mut t: TypeChecker, blk: i64) -> i64 {
+    let saved = t.names.len()
+    var terminated = false
+    for i in 0..p.blk_stmt_cnt[blk] {
+        if t.failed { break }
+        if tc_stmt(p, mut t, p.pool[p.blk_stmt_off[blk] + i]) { terminated = true }
+    }
+    let tail = tc_expr(p, mut t, p.blk_tail[blk])
+    tc_restore(mut t, saved)
+    if terminated { return -1 }
+    tail
+}
+
+pub fn type_check(p: AstProgram) -> bool {
+    var t = TypeChecker {
+        names: StrVec.new(), types: Vec.new(), builtins: StrMap.new(), signatures: StrVec.new(),
+        owner: "", result: AST_TY_VOID(), failed: false,
+    }
+    tc_register(mut t)
+    for sid in 0..p.struct_names.len() {
+        for j in 0..p.struct_field_cnt[sid] {
+            let off = p.struct_field_off[sid] + j * 3
+            if p.pool[off + 1] == AST_TY_UNKNOWN() || p.pool[off + 1] == AST_TY_VOID() {
+                std.io.eprintln(str.concat("tas: type error: invalid field type in ", p.struct_names[sid]))
+                return false
+            }
+        }
+    }
+    for id in 0..p.enum_names.len() {
+        for j in 0..p.enum_var_cnt[id] {
+            let off = p.enum_var_off[id] + j * 3
+            for i in 0..p.pool[off + 2] {
+                let ty = p.pool[p.pool[off + 1] + i]
+                if ty == AST_TY_UNKNOWN() || ty == AST_TY_VOID() {
+                    std.io.eprintln(str.concat("tas: type error: invalid payload type in ", p.enum_names[id]))
+                    return false
+                }
+            }
+        }
+    }
+    for fid in 0..p.fn_names.len() {
+        t.owner = p.fn_names[fid]
+        t.result = tc_type(p.fn_ret_ty_kind[fid], p.fn_ret_ty_id[fid])
+        if t.result == AST_TY_UNKNOWN() {
+            let _err = tc_error(mut t, p.fn_line[fid], "unknown return type")
+            return false
+        }
+        for i in 0..p.fn_param_cnt[fid] {
+            let off = p.fn_param_off[fid] + i * 4
+            if p.pool[off + 1] == AST_TY_UNKNOWN() || p.pool[off + 1] == AST_TY_VOID() {
+                let _err = tc_error(mut t, p.fn_line[fid], "invalid parameter type")
+                return false
+            }
+            tc_bind(mut t, p.str_pool[p.pool[off]], tc_type(p.pool[off + 1], p.pool[off + 2]))
+        }
+        let body = p.fn_body_blk[fid]
+        let got = tc_block(p, mut t, body)
+        // In a procedure a final call may be used solely for its effects.
+        let tail = p.blk_tail[body]
+        let discard = t.result == AST_TY_VOID() && tail >= 0 &&
+            (p.expr_kind[tail] == AST_EXPR_CALL() || p.expr_kind[tail] == AST_EXPR_METHOD())
+        if got != -1 && !discard {
+            var ln = p.fn_line[fid]
+            if p.blk_tail[body] >= 0 { ln = p.expr_line[p.blk_tail[body]] }
+            tc_expect(p, mut t, ln, t.result, got, "return")
+        }
+        if t.failed { return false }
+        tc_restore(mut t, 0)
+    }
+    t.result = AST_TY_VOID()
+    for i in 0..p.test_names.len() {
+        t.owner = p.test_names[i]
+        let _body = tc_block(p, mut t, p.test_body_blk[i])
+        if t.failed { return false }
+    }
+    true
+}

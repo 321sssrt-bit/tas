@@ -31,6 +31,10 @@ pub fn __tas_trap_msg(msg: str) {
     rt_os_exit(1)
 }
 
+pub fn __tas_trap_bounds() {
+    __tas_trap_msg("tas: index out of bounds")
+}
+
 pub fn __tas_div_i64(a: i64, b: i64) -> i64 {
     if b == 0 {
         __tas_trap_msg("division by zero")

@@ -552,6 +552,8 @@ pub fn main() -> i64 {
     var sbuf = Bytes.with_capacity(1000)
     for i in 0..1000 { sbuf.push((i * 37 + 11) & 255) }
     println(std.crypto.sha256_hex(sbuf))
+    let digest = std.crypto.sha256_bytes(sbuf)
+    println(std.crypto.sha256_hex(digest))
 
     // 3) Base64 encode/decode across 1000, 1001, 1002 bytes (NEON + tail + padding)
     var b64_acc: i64 = 0

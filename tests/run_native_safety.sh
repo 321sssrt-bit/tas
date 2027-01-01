@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Check diagnostics, traps (including unused loads), and standalone installations.
+set -euo pipefail
+tas="$(realpath "${1:-build/tas-stage2}")"
+tmp="$(mktemp -d /tmp/tas_native_safety_XXXXXX)"
+trap 'rm -rf "$tmp"' EXIT
+src="$tmp/case.tas"
+exe="$tmp/program"
+
+reject() {
+    local pattern="$1" rc=0
+    shift
+    "$@" >"$tmp/out" 2>"$tmp/err" || rc=$?
+    if [[ $rc != 1 ]] || ! grep -Fq "$pattern" "$tmp/err"; then
+        echo "FAIL: $* exited $rc, expected rc=1 with '$pattern' on stderr" >&2
+        cat "$src" "$tmp/err" >&2
+        exit 1
+    fi
+}
+
+bad() {
+    printf '%s\n' "$2" >"$src"
+    for cmd in build check test; do
+        reject "$1" "$tas" "$cmd" "$src" -o "$tmp/unexpected"
+        test ! -e "$tmp/unexpected"
+    done
+}
+
+bad 'i64 and str' 'fn main() -> i64 { let total = 42; total * 31 + "i" }'
+bad 'expected i64, got str' 'fn main() -> i64 { let x: i64 = "bad"; 0 }'
+bad 'assignment' 'fn main() -> i64 { var x = 1; x = "bad"; 0 }'
+bad 'expected 1 arguments' 'fn f(x: i64) -> i64 { x } fn main() -> i64 { f() }'
+bad 'expected i64, got str' 'fn f(x: i64) -> i64 { x } fn main() -> i64 { f("bad") }'
+bad 'undefined variable missing' 'fn main() -> i64 { missing }'
+bad 'undefined function' 'fn main() -> i64 { missing() }'
+bad 'undefined variable x' 'fn main() -> i64 { if true { let x = 1 }; x }'
+bad 'return' 'fn main() -> i64 { return "bad" }'
+bad 'return' 'fn f() -> bool { 2 } fn main() -> i64 { 0 }'
+bad 'return' 'fn f(b: bool) -> str { if b { return "yes" } }'
+bad 'return' 'fn main() -> i64 { with task.deterministic(seed: 0) { "bad" } }'
+bad 'invalid unary' 'fn main() -> i64 { let b = !1; 0 }'
+for expr in '"s" - 1' 'true + 1' '1 && true' 'true || 1' 'true == 1' '1 != "a"' '"a" < 0' 'true > false' '1 <= false' '0 >= "x"'; do
+    bad 'incompatible operands' "fn main() -> i64 { let x = $expr; 0 }"
+done
+bad 'expected i64' 'struct P { x: i64 } fn main() -> i64 { let p = P { x: "bad" }; 0 }'
+bad 'assignment' 'struct P { x: i64 } fn main() -> i64 { var p = P { x: 1 }; p.x = true; 0 }'
+bad 'unknown field' 'struct P { x: i64 } fn main() -> i64 { let p = P { x: 1 }; p.y }'
+bad 'expected i64' 'test "push" { var v = Vec.new(); v.push("bad") }'
+bad 'expected i64' 'test "index" { var b = Bytes.zeroed(2); b["x"] = 1 }'
+bad 'expected str' 'test "map" { var m = StrMap.new(); m.insert(1, 2) }'
+bad 'expected i64' 'test "intrinsic" { let x = __tas_load_i64("a") }'
+bad 'undefined function' 'test "intrinsic" { __tas_unknown() }'
+bad 'undefined function' 'fn main() -> i64 { 0 } test "unused" { missing() }'
+echo '  PASS  type diagnostics on build, check and test'
+
+bounds() {
+    local init="$1" value="$2" idx operation
+    for idx in 'v.len()' '-1'; do
+        for operation in "let unused = v[$idx]" "v[$idx] = $value"; do
+            printf 'fn main() -> i64 { %s; %s; 0 }\n' "$init" "$operation" >"$src"
+            "$tas" build "$src" -o "$exe"
+            reject 'index out of bounds' "$exe"
+            printf 'test "bounds" { %s; %s }\n' "$init" "$operation" >"$src"
+            "$tas" test "$src" -o "$exe"
+            reject 'index out of bounds' "$exe"
+        done
+    done
+}
+bounds 'var v = Vec.zeroed(1)' 7
+bounds 'var v = Vec[f64].zeroed(1)' 1.5
+bounds 'var v = StrVec.with_capacity(4); v.push("ok")' '"x"'
+bounds 'var v = Bytes.zeroed(1)' 42
+echo '  PASS  32 native out-of-bounds traps'
+
+cat >"$src" <<'TAS'
+fn main() -> i64 {
+    let x = args.i64(0)
+    let y = args.i64(1)
+    let shifted = ushr(y, 13)
+    assert_eq(x ^ shifted, 40)
+    assert_eq(shifted, 2)
+    assert_eq(x ^ ushr(-y, 63), 43)
+    assert_eq(x ^ ushr(y, 64), 16426)
+    assert_eq(x ^ ushr(y, 77), 40)
+    0
+}
+TAS
+"$tas" build --no-pe "$src" -o "$exe"
+"$exe" 42 16384
+echo '  PASS  XOR with shared and masked logical shifts'
+
+if [[ -r /proc/self/smaps_rollup ]]; then
+    cat >"$src" <<'TAS'
+use std.crypto
+fn checkpoint() {
+    println(1)
+    assert_eq(__tas_syscall3(63, 0, __tas_alloca(16), 1), 1)
+}
+fn main() -> i64 {
+    let input = Bytes.zeroed(400000)
+    var h = std.crypto.sha256_bytes(input)
+    checkpoint()
+    for i in 0..2000 { h = std.crypto.sha256_bytes(h) }
+    checkpoint()
+    assert(std.crypto.sha256_hex(h) == "516d04b29d2a47a7cdb0013280c6456bc1b57f1a53daa3369a3e21f2d4bc03dc")
+    0
+}
+TAS
+    "$tas" build --no-pe "$src" -o "$exe"
+    # Read current RSS at both checkpoints, excluding the shell's pre-exec peak.
+    mkfifo "$tmp/resume" "$tmp/ready"
+    "$exe" <"$tmp/resume" >"$tmp/ready" &
+    pid=$!
+    for sample in before after; do
+        read -r ready <&4
+        [[ $ready == 1 ]]
+        read -r "$sample" < <(awk '/^Rss:/ {print $2}' "/proc/$pid/smaps_rollup")
+        printf x >&3
+    done 3>"$tmp/resume" 4<"$tmp/ready"
+    wait "$pid"
+    echo "  sha256_bytes 2000 rounds, RSS $before -> $after KiB"
+    (( before > 0 && after <= before + 16 ))
+fi
+
+cat >"$src" <<'TAS'
+fn answer() -> i64 { with task.deterministic(seed: 0) { 42 } }
+fn main() -> i64 {
+    let n = args.i64(0)
+    var v = Vec.zeroed(n)
+    for i in 0..n { v[i] = i }
+    assert_eq(v[n - 1], n - 1)
+    let f: f64 = v[0] + 1.5
+    assert f == 1.5 && "ok" == "ok"
+    println(answer())
+    0
+}
+TAS
+"$tas" check "$src" -o "$tmp/unexpected"
+test ! -e "$tmp/unexpected"
+# Record end-to-end latency on this host without imposing a flaky CI deadline.
+TIMEFORMAT='  Sample native build took %3R s'
+time "$tas" build "$src" -o "$exe"
+test "$("$exe" 7)" = 42
+mkdir -p "$tmp/bin" "$tmp/lib/tas"
+cp "$tas" "$tmp/bin/tas"
+stdlib="$(realpath stdlib)"
+(
+    cd "$tmp"
+    if [[ ! -e /usr/local/lib/tas/stdlib/stdlib.tas ]]; then
+        reject 'standard library not found' bin/tas build "$src" -o "$exe"
+    fi
+    reject 'standard library not found' bin/tas check "$src" --stdlib missing.tas
+    bin/tas check "$src" --stdlib "$stdlib/stdlib.tas"
+    ln -s "$stdlib" lib/tas/stdlib
+    bin/tas build "$src" -o "$exe"
+    test "$("$exe" 7)" = 42
+    ln -s "$stdlib" bin/stdlib
+    bin/tas build "$src" -o "$exe"
+    test "$("$exe" 7)" = 42
+    echo 'fn main() -> i64 { 0 }' >"$src"
+    bin/tas build "$src" --no-stdlib -o "$exe"
+    "$exe"
+)
+echo '  PASS  valid program, check-only and portable stdlib discovery'

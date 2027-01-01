@@ -2886,7 +2886,7 @@ static void pe_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;
 }
 
-static const char *pe_ref_sha256_hex(PeCtx *ctx, const uint8_t *data, size_t len) {
+static void pe_ref_sha256(const uint8_t *data, size_t len, uint8_t digest[32]) {
     uint32_t st[8] = {
         0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
         0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
@@ -2903,12 +2903,26 @@ static const char *pe_ref_sha256_hex(PeCtx *ctx, const uint8_t *data, size_t len
     pe_sha256_block(st, tail);
     if (tlen == 128u) pe_sha256_block(st, tail + 64);
 
+    for (int i = 0; i < 32; i++) digest[i] = (uint8_t)(st[i/4] >> (24 - 8*(i%4)));
+}
+
+static PeBytes *pe_ref_sha256_bytes(PeCtx *ctx, const uint8_t *data, size_t len) {
+    PeBytes *by = (PeBytes *)calloc(1, sizeof(PeBytes));
+    by->len = by->cap = 32;
+    by->data = (uint8_t *)malloc(32);
+    pe_ref_sha256(data, len, by->data);
+    pe_track_alloc(ctx, 1, by);
+    return by;
+}
+
+static const char *pe_ref_sha256_hex(PeCtx *ctx, const uint8_t *data, size_t len) {
+    uint8_t digest[32];
+    pe_ref_sha256(data, len, digest);
     static const char HEX[17] = "0123456789abcdef";
     char *out = (char *)malloc(65);
-    for (int i = 0; i < 8; i++) {
-        for (int j = 0; j < 8; j++) {
-            out[i * 8 + j] = HEX[(st[i] >> (28 - 4 * j)) & 15u];
-        }
+    for (int i = 0; i < 32; i++) {
+        out[2*i] = HEX[digest[i] >> 4];
+        out[2*i+1] = HEX[digest[i] & 15u];
     }
     out[64] = '\0';
     pe_track_alloc(ctx, 3, out);
@@ -4458,6 +4472,14 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                     if (ctx->failed || bv.kind != VAL_BYTES) { pe_fail(ctx, e->line, "crc32c expects Bytes"); return res; }
                     res.kind = VAL_I64;
                     res.u.i64 = pe_ref_crc32c(bv.u.bytes->data, bv.u.bytes->len);
+                    return res;
+                }
+                if (strcmp(mod, "crypto") == 0 && strcmp(m, "sha256_bytes") == 0 &&
+                    e->u.method_call.arg_count == 1) {
+                    PeVal bv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    if (ctx->failed || bv.kind != VAL_BYTES) { pe_fail(ctx, e->line, "sha256_bytes expects Bytes"); return res; }
+                    res.kind = VAL_BYTES;
+                    res.u.bytes = pe_ref_sha256_bytes(ctx, bv.u.bytes->data, bv.u.bytes->len);
                     return res;
                 }
                 if (strcmp(mod, "crypto") == 0 && strcmp(m, "sha256_hex") == 0 &&

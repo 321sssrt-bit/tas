@@ -28,7 +28,7 @@ This document specifies the pure `.tas` zero-libc AArch64 runtime and standard l
 | `stdlib/rt_vec_bytes.tas` | `Vec[i64]`, `Bytes` (`Vec[u8]`), `StrVec` (`Vec[str]`), `StrMap` (`str -> i64`) value-copy containers + Stage-0 compiler-building byte/vec helpers. |
 | `stdlib/rt_str_io.tas` | `str` primitives (`len`, `byte_at`, `slice`, `eq`, `concat`, `from_bytes`, `from_i64`, `starts_with`, `ends_with`), bump string slab, buffered `println` / `std.io.eprintln` and fast `i64 -> decimal` formatter. |
 | `stdlib/std_crc32c.tas` | `std.hash.crc32c(Bytes) -> i64` — RFC 3720 Castagnoli, 8-way 512B-stride `crc32cx` + `pmull64` GF(2) folding. |
-| `stdlib/std_sha256.tas` | `std.crypto.sha256_hex(Bytes) -> str` — FIPS 180-4, pipelined ARMv8 `sha256h`/`h2`/`su0`/`su1` + exact padding & lowercase hex. |
+| `stdlib/std_sha256.tas` | `std.crypto.sha256_hex(Bytes) -> str`, `std.crypto.sha256_bytes(Bytes) -> Bytes` — FIPS 180-4, pipelined ARMv8 `sha256h`/`h2`/`su0`/`su1` + exact padding & lowercase hex. |
 | `stdlib/std_base64.tas` | `std.encoding.base64_encode` / `base64_decode` — strict RFC 4648 §3.5, NEON `ld3`/`tbl`/`st4` & `ld4`/3-LUT/`vmaxv`/`st3`. |
 | `stdlib/std_sort.tas` | `std.sort.i64(mut Vec[i64])` — L1-resident 128-way IPS4o + 2-pass 12+12 LSD (`<= 31` varying bits), general 64-bit signed MSD/LSD radix + insertion sort. |
 | `stdlib/std_map.tas` | `HashMap` (`i64 -> i64`) — 16-byte NEON SwissTable, compact 17 B/slot non-power-of-2 groups, exact tombstone/zero-value/extreme-key semantics. |
@@ -259,13 +259,14 @@ All intrinsics follow the `__tas_*` naming frozen in `docs/NATIVE_BACKEND_SPEC.m
 - **Edge cases**: RFC 3720 vectors (`""` -> `0`, `"123456789"` -> `0xE3069283`, 32×`0x00`, 32×`0xFF`, `0..31`), boundary lengths `0..8192`.
 - **Bench checksum (`100M`)**: `2380675165`. Target: `~5.2–5.5 ms`.
 
-### 7.3 `std.crypto.sha256_hex` (`std_sha256.tas`)
+### 7.3 `std.crypto.sha256_hex` and `std.crypto.sha256_bytes` (`std_sha256.tas`)
 - **API**: `std.crypto.sha256_hex(b: Bytes) -> str` (64-char lowercase hex, NUL-terminated in string slab).
+- `std.crypto.sha256_bytes(b: Bytes) -> Bytes` returns 32 owned bytes in digest order. Reassigning `h = std.crypto.sha256_bytes(h)` drops the previous buffer and allocates no strings. A 32-byte input uses fixed single-block padding.
 - **Algorithm**:
-  1. Init FIPS 180-4 `H0..H7` (`0x6a09e667..0x5be0cd19`) on 32B stack buffer.
+  1. Initialize FIPS 180-4 `H0..H7` in the 32-byte output buffer or on the stack for hex output.
   2. Full 64B blocks (`full = len >> 6`): call pipelined ARMv8 Crypto SHA-256 block compressor (`sha256h`/`h2`/`su0`/`su1` + `rev32` + `prfm pldl1keep [data + 256]`, loading next 64B block overlapped with final 4 rounds).
   3. Final 1- or 2-block FIPS 180-4 padding in 128B stack `tail`: copy `rem = len & 63` bytes, write `0x80`, choose `pblk = (rem + 1 > 56) ? 2 : 1`, zero up to `tlen - 8`, write 64-bit big-endian bit length `len * 8`, compress `pblk` blocks.
-  4. Format `H0..H7` to 64 lowercase hex ASCII bytes + `'\0'` in string slab.
+  4. Reverse bytes within each 32-bit word for raw output, or format `H0..H7` to 64 lowercase hex ASCII bytes + `'\0'` in string slab.
 - **Edge cases**: `""`, `"abc"`, 56B two-block NIST vector, padding borders `55/56/57/63/64/65/119/120/121/1024/4096/4097/8192`.
 - **Bench checksum (`64 MiB`)**: `c46af5af...fc11`. Target: `~37.3 ms` (Cortex-X925 HW latency floor).
 

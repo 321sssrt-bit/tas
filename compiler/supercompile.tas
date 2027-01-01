@@ -137,11 +137,11 @@ pub fn sc_scan_block(mut prog: AstProgram, bid: i64) {
     if tail >= 0 { sc_scan_expr(mut prog, tail) }
 }
 
-pub fn sc_scan_dynamic_effects(mut prog: AstProgram) {
+pub fn sc_scan_dynamic_effects(mut prog: AstProgram, user_fns: i64) {
     prog.uses_args = 0
     prog.uses_io = 0
     var fid: i64 = 0
-    while fid < prog.fn_names.len() {
+    while fid < user_fns {
         sc_scan_block(mut prog, prog.fn_body_blk[fid])
         fid += 1
     }
@@ -381,11 +381,11 @@ pub fn sc_try_synth_tail_fn(mut prog: AstProgram, fid: i64) -> i64 {
     0
 }
 
-pub fn sc_run_stage12(mut prog: AstProgram) -> i64 {
-    sc_scan_dynamic_effects(mut prog)
+pub fn sc_run_stage12(mut prog: AstProgram, user_fns: i64) -> i64 {
+    sc_scan_dynamic_effects(mut prog, user_fns)
     var applied: i64 = 0
     var fid: i64 = 0
-    while fid < prog.fn_names.len() {
+    while fid < user_fns {
         applied += sc_try_synth_tail_fn(mut prog, fid)
         fid += 1
     }

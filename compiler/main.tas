@@ -4,6 +4,7 @@
 // Pipeline:
 //   Source (.tas + stdlib/*.tas)
 //     -> lexer.tas -> parser.tas (AstProgram)
+//     -> typeck.tas (lexical scopes, types, calls, return paths)
 //     -> supercompile.tas (Stage 1/2 algebraic rewrites + Stage 3 PE -> Micro-ELF)
 //     -> lower_mir.tas (SOA SSA MIR)
 //     -> mir_opt.tas (const fold, LICM, peephole fusion, magic div, DCE)
@@ -14,6 +15,7 @@
 use "lexer.tas"
 use "ast.tas"
 use "parser.tas"
+use "typeck.tas"
 use "supercompile.tas"
 use "mir.tas"
 use "mir_opt.tas"
@@ -66,11 +68,30 @@ pub fn cli_default_stdlib_path(target_os: i64) -> str {
     "stdlib/stdlib.tas"
 }
 
+// The C seed bootstraps from the working tree. Native Linux redirects this
+// call to rt_os_exe_path, just like tas_host_os_target above.
+pub fn tas_host_exe_path() -> str { "" }
+
+pub fn cli_find_stdlib(target_os: i64) -> str {
+    let rel = cli_default_stdlib_path(target_os)
+    if std.io.file_exists(rel) { return rel }
+    let exe = tas_host_exe_path()
+    if exe.len() > 0 {
+        let dir = par_dirname(exe)
+        let local = str.concat(dir, str.concat("/", rel))
+        if std.io.file_exists(local) { return local }
+        let installed = str.concat(dir, str.concat("/../lib/tas/", rel))
+        if std.io.file_exists(installed) { return installed }
+    }
+    str.concat("/usr/local/lib/tas/", rel)
+}
+
 pub fn cli_print_usage() {
-    std.io.eprintln("TAS 3.114.514 — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
+    std.io.eprintln("TAS 4.114.514 — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
     std.io.eprintln("Usage:")
     std.io.eprintln("  tas build   <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
     std.io.eprintln("  tas test    <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--glitchless] [--stdlib <path>]")
+    std.io.eprintln("  tas check   <file.tas> [--target linux-arm64|macos-arm64] [--stdlib <path>] [--no-stdlib]")
     std.io.eprintln("  tas inspect <file.tas> [--target linux-arm64|macos-arm64] [--no-pe] [--glitchless] [--elf-mode compact|clean|golf]")
     std.io.eprintln("  tas --version")
 }
@@ -133,7 +154,7 @@ pub fn cli_dump_mir_summary(m: MirModule) {
         str.concat(" blocks, ", str.concat(str.from_i64(m.inst_op.len()), " insts")))))))
 }
 
-// flags bitmask: 1=test_mode, 2=no_pe, 4=glitchless, 8=use_stdlib, 16=emit_mir
+// flags bitmask: 1=test_mode, 2=no_pe, 4=glitchless, 8=use_stdlib, 16=emit_mir, 32=check_only
 pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: str, target_os: i64, flags: i64) -> i64 {
     let test_mode = (flags & 1) != 0
     let no_pe = (flags & 2) != 0
@@ -150,6 +171,23 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
         return 1
     }
 
+    // Check all declarations before replacing main or optimizing any code.
+    // Only scan user functions for effects: the runtime always contains syscalls.
+    let user_fns = prog.fn_names.len()
+    // Optionally bundle zero-libc native stdlib (`stdlib/stdlib.tas` or `stdlib/stdlib_darwin.tas`)
+    var has_rt = false
+    if use_stdlib {
+        let serr = parse_file(stdlib_path, mut prog, mut loaded)
+        if serr.len() > 0 {
+            std.io.eprintln(str.concat("tas: stdlib parse error: ", serr))
+            return 1
+        }
+        has_rt = true
+    }
+
+    if !type_check(prog) { return 1 }
+    if (flags & 32) != 0 { return 0 }
+
     if test_mode {
         cli_synth_test_main(mut prog)
     }
@@ -157,10 +195,10 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
     // Stage 1/2 supercompilation (or effect scan only under --glitchless)
     var eff_no_pe = no_pe || test_mode
     if glitchless {
-        sc_scan_dynamic_effects(mut prog)
+        sc_scan_dynamic_effects(mut prog, user_fns)
         eff_no_pe = true
     } else {
-        let _applied = sc_run_stage12(mut prog)
+        let _applied = sc_run_stage12(mut prog, user_fns)
     }
 
     // Stage 3 PE + Stage 4 Micro-ELF / Micro-Mach-O fast path (when eligible & enabled)
@@ -183,17 +221,6 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
             }
             return 0
         }
-    }
-
-    // Optionally bundle zero-libc native stdlib (`stdlib/stdlib.tas` or `stdlib/stdlib_darwin.tas`)
-    var has_rt = false
-    if use_stdlib && std.io.file_exists(stdlib_path) {
-        let serr = parse_file(stdlib_path, mut prog, mut loaded)
-        if serr.len() > 0 {
-            std.io.eprintln(str.concat("tas: stdlib parse error: ", serr))
-            return 1
-        }
-        has_rt = true
     }
 
     // Lower AST -> SOA SSA MIR
@@ -243,16 +270,17 @@ pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64, t
         return 1
     }
 
+    let user_fns = prog.fn_names.len()
     var applied: i64 = 0
     var eff_no_pe = no_pe
     if glitchless {
-        sc_scan_dynamic_effects(mut prog)
+        sc_scan_dynamic_effects(mut prog, user_fns)
         eff_no_pe = true
     } else {
-        applied = sc_run_stage12(mut prog)
+        applied = sc_run_stage12(mut prog, user_fns)
     }
 
-    println(str.concat("TAS 3.114.514 Inspection: ", in_path))
+    println(str.concat("TAS 4.114.514 Inspection: ", in_path))
     println(str.concat("  AST      : ", str.concat(str.from_i64(prog.struct_names.len()),
         str.concat(" struct(s), ", str.concat(str.from_i64(prog.enum_names.len()),
         str.concat(" enum(s), ", str.concat(str.from_i64(prog.fn_names.len()), " fn(s)")))))))
@@ -289,9 +317,9 @@ pub fn main() -> i64 {
     let cmd = args.str(0)
     if str.eq(cmd, "--version") || str.eq(cmd, "-V") {
         if host_target == TARGET_MACOS_ARM64() {
-            println("TAS 3.114.514 (aarch64-macos zero-toolchain)")
+            println("TAS 4.114.514 (aarch64-macos zero-toolchain)")
         } else {
-            println("TAS 3.114.514 (aarch64-linux zero-libc)")
+            println("TAS 4.114.514 (aarch64-linux zero-libc)")
         }
         return 0
     }
@@ -300,7 +328,7 @@ pub fn main() -> i64 {
         return 0
     }
 
-    if !str.eq(cmd, "build") && !str.eq(cmd, "inspect") && !str.eq(cmd, "test") {
+    if !str.eq(cmd, "build") && !str.eq(cmd, "inspect") && !str.eq(cmd, "test") && !str.eq(cmd, "check") {
         std.io.eprintln(str.concat("tas: unknown command: ", cmd))
         cli_print_usage()
         return 1
@@ -355,10 +383,6 @@ pub fn main() -> i64 {
         i += 1
     }
 
-    if !stdlib_explicit {
-        stdlib_path = cli_default_stdlib_path(target_os)
-    }
-
     if in_path.len() == 0 {
         std.io.eprintln("tas: missing input .tas file")
         return 1
@@ -374,11 +398,19 @@ pub fn main() -> i64 {
     if str.eq(cmd, "inspect") {
         return cmd_inspect(in_path, no_pe, glitchless, elf_mode, target_os)
     }
+    if use_stdlib {
+        if !stdlib_explicit { stdlib_path = cli_find_stdlib(target_os) }
+        if !std.io.file_exists(stdlib_path) {
+            std.io.eprintln(str.concat("tas: standard library not found (use --stdlib <path> or --no-stdlib): ", stdlib_path))
+            return 1
+        }
+    }
     var flags: i64 = 0
     if test_mode { flags = flags | 1 }
     if no_pe { flags = flags | 2 }
     if glitchless { flags = flags | 4 }
     if use_stdlib { flags = flags | 8 }
     if emit_mir { flags = flags | 16 }
+    if str.eq(cmd, "check") { flags = flags | 32 }
     compile_native(in_path, out_path, elf_mode, stdlib_path, target_os, flags)
 }

@@ -1,4 +1,4 @@
-// TAS Route B — std.crypto.sha256_hex (FIPS 180-4, Pipelined ARMv8 Crypto SHA-256)
+// TAS Route B — std.crypto.sha256_hex / sha256_bytes (FIPS 180-4, Pipelined ARMv8 Crypto SHA-256)
 //
 // BSS offsets used:
 //   [488]        tables_inited bitmask (bit 0 = SHA256_K initialized)
@@ -226,9 +226,8 @@ fn sha256_hex_nibble(n: i64) -> i64 {
     87 + n
 }
 
-pub fn __tas_sha256_hex(b: RtBytes) -> str {
+fn sha256_digest(b: RtBytes, st: i64) {
     let kbase = sha256_init_k()
-    let st = __tas_alloca(32)
     __tas_store_u32(st + 0,  0x6a09e667)
     __tas_store_u32(st + 4,  0xbb67ae85)
     __tas_store_u32(st + 8,  0x3c6ef372)
@@ -239,6 +238,18 @@ pub fn __tas_sha256_hex(b: RtBytes) -> str {
     __tas_store_u32(st + 28, 0x5be0cd19)
 
     var len = b.len
+    let tail = __tas_alloca(128)
+    if len == 32 && b.data != 0 {
+        // A chained digest needs one block with a big-endian bit length of 256.
+        __tas_vstore(tail, __tas_vload(b.data))
+        __tas_vstore(tail + 16, __tas_vload(b.data + 16))
+        __tas_store_i64(tail + 32, 0x80)
+        __tas_store_i64(tail + 40, 0)
+        __tas_store_i64(tail + 48, 0)
+        __tas_store_i64(tail + 56, 0x0001000000000000)
+        sha256_blocks(st, tail, 1, kbase)
+        return
+    }
     if len < 0 { len = 0 }
     let full = ushr(len, 6)
     if full > 0 && b.data != 0 {
@@ -246,7 +257,6 @@ pub fn __tas_sha256_hex(b: RtBytes) -> str {
     }
 
     // FIPS 180-4 1- or 2-block tail padding (exact on 55/56/63/64/119/120 borders)
-    let tail = __tas_alloca(128)
     var rem = len & 63
     if rem > 0 && b.data != 0 {
         __tas_memcpy(tail, b.data + (full << 6), rem)
@@ -262,7 +272,19 @@ pub fn __tas_sha256_hex(b: RtBytes) -> str {
         __tas_store_u8(tail + tlen - 1 - i, ushr(bits, i * 8) & 255)
     }
     sha256_blocks(st, tail, pblk, kbase)
+}
 
+pub fn __tas_sha256_bytes(b: RtBytes) -> RtBytes {
+    let dst = __tas_alloc(32)
+    sha256_digest(b, dst)
+    __tas_vstore(dst, __tas_vrev32_16b(__tas_vload(dst)))
+    __tas_vstore(dst + 16, __tas_vrev32_16b(__tas_vload(dst + 16)))
+    RtBytes { data: dst, len: 32, cap: 32 }
+}
+
+pub fn __tas_sha256_hex(b: RtBytes) -> str {
+    let st = __tas_alloca(32)
+    sha256_digest(b, st)
     let out = __tas_str_alloc(65)
     for i in 0..8 {
         let w = __tas_load_u32(st + i * 4)

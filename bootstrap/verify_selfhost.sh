@@ -105,6 +105,7 @@ run_native_tests() {
         exit 1
     fi
     echo "  PASS  emitted native loop ELF executed under PATH=/nonexistent (rc=45)"
+    bash tests/run_native_safety.sh "$STAGE2"
     echo "=== All native zero-toolchain tests PASSED ==="
 }
 

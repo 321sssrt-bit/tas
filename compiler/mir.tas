@@ -77,6 +77,7 @@ pub fn MIR_OP_MSUB() -> i64    { 33 } // c - a * b
 pub fn MIR_OP_CMP() -> i64     { 34 } // cmp(a, b, pred=c) -> 0/1
 pub fn MIR_OP_SELECT() -> i64  { 35 } // select(cond=a, true_v=b, false_v=c)
 pub fn MIR_OP_CSEL_GT() -> i64 { 36 } // csel_gt(a, b, extra->[t, f])
+pub fn MIR_OP_XOR_LSR() -> i64 { 37 } // a ^ ushr(b, immediate c)
 
 // Memory Ops (40..59)
 pub fn MIR_OP_LOAD8_U() -> i64    { 40 }
@@ -110,6 +111,9 @@ pub fn MIR_OP_TAILCALL() -> i64 { 66 }
 pub fn MIR_OP_RET() -> i64      { 67 }
 pub fn MIR_OP_TRAP() -> i64     { 68 }
 pub fn MIR_OP_SYSCALL() -> i64  { 69 }
+
+// Effectful, even if the indexed value is unused. a = index, b = container header.
+pub fn MIR_OP_BOUNDS() -> i64   { 70 }
 
 // Hardware Crypto & CRC32C Intrinsics (80..99)
 pub fn MIR_OP_CRC32CB() -> i64   { 80 }

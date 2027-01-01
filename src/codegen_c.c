@@ -2206,7 +2206,7 @@ static const char *TAS_C_STD_CRC32C_PREAMBLE =
     "#endif\n";
 
 static const char *TAS_C_STD_SHA256_PREAMBLE =
-    "\n/* ---- std.crypto.sha256_hex (ARMv8 Crypto SHA2 / scalar FIPS 180-4 fallback) ---- */\n"
+    "\n/* ---- std.crypto.sha256_hex / sha256_bytes (ARMv8 Crypto SHA2 / scalar FIPS 180-4 fallback) ---- */\n"
     "#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)\n"
     "#include <arm_neon.h>\n"
     "#endif\n"
@@ -2305,7 +2305,7 @@ static const char *TAS_C_STD_SHA256_PREAMBLE =
     "    }\n"
     "}\n"
     "#endif\n"
-    "static __attribute__((unused)) const char *tas_sha256_hex(TasVecU8 b) {\n"
+    "static void _tas_sha256_digest(TasVecU8 b, uint8_t out[32]) {\n"
     "    uint32_t st[8] = {\n"
     "        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,\n"
     "        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u\n"
@@ -2322,14 +2322,22 @@ static const char *TAS_C_STD_SHA256_PREAMBLE =
     "    uint64_t bits = (uint64_t)b.len * 8ULL;\n"
     "    for (int i = 0; i < 8; i++) tail[tlen - 1 - i] = (uint8_t)(bits >> (i * 8));\n"
     "    _tas_sha256_blocks(st, tail, pblk);\n"
+    "    for (int i = 0; i < 32; i++) out[i] = (uint8_t)(st[i/4] >> (24 - 8*(i%4)));\n"
+    "}\n"
+    "static __attribute__((unused)) TasVecU8 tas_sha256_bytes(TasVecU8 b) {\n"
+    "    TasVecU8 out = tas_vec_u8_new(32);\n"
+    "    _tas_sha256_digest(b, out.data);\n"
+    "    out.len = 32;\n"
+    "    return out;\n"
+    "}\n"
+    "static __attribute__((unused)) const char *tas_sha256_hex(TasVecU8 b) {\n"
+    "    uint8_t digest[32];\n"
+    "    _tas_sha256_digest(b, digest);\n"
     "    static const char HEX[16] = \"0123456789abcdef\";\n"
     "    char *out = _tas_alloc_str(65u);\n"
-    "    for (int i = 0; i < 8; i++) {\n"
-    "        uint32_t w = st[i];\n"
-    "        out[i*8+0] = HEX[(w >> 28) & 15u]; out[i*8+1] = HEX[(w >> 24) & 15u];\n"
-    "        out[i*8+2] = HEX[(w >> 20) & 15u]; out[i*8+3] = HEX[(w >> 16) & 15u];\n"
-    "        out[i*8+4] = HEX[(w >> 12) & 15u]; out[i*8+5] = HEX[(w >>  8) & 15u];\n"
-    "        out[i*8+6] = HEX[(w >>  4) & 15u]; out[i*8+7] = HEX[(w >>  0) & 15u];\n"
+    "    for (int i = 0; i < 32; i++) {\n"
+    "        out[2*i] = HEX[digest[i] >> 4];\n"
+    "        out[2*i+1] = HEX[digest[i] & 15u];\n"
     "    }\n"
     "    out[64] = '\\0';\n"
     "    return out;\n"
@@ -4191,6 +4199,7 @@ static TasType infer_expr_type(CgCtx *ctx, const TasExpr *e) {
             } else if (is_std_mod_expr(recv, "hash")) {
                 return (TasType){ TAS_TY_I64, NULL };
             } else if (is_std_mod_expr(recv, "crypto")) {
+                if (strcmp(meth, "sha256_bytes") == 0) return (TasType){ TAS_TY_BYTES, NULL };
                 if (strcmp(meth, "sha256_hex") == 0) return (TasType){ TAS_TY_STR, NULL };
             } else if (is_std_mod_expr(recv, "encoding")) {
                 return (TasType){ TAS_TY_BYTES, NULL };
@@ -4630,6 +4639,10 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
             }
             if (is_std_mod_expr(recv, "hash") && strcmp(meth, "crc32c") == 0 && e->u.method_call.arg_count > 0) {
                 emit_bytes_arg_call(ctx, "tas_crc32c", "int64_t", e->u.method_call.args[0].expr);
+                break;
+            }
+            if (is_std_mod_expr(recv, "crypto") && strcmp(meth, "sha256_bytes") == 0 && e->u.method_call.arg_count > 0) {
+                emit_bytes_arg_call(ctx, "tas_sha256_bytes", "TasVecU8", e->u.method_call.args[0].expr);
                 break;
             }
             if (is_std_mod_expr(recv, "crypto") && strcmp(meth, "sha256_hex") == 0 && e->u.method_call.arg_count > 0) {

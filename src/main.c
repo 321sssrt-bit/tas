@@ -507,7 +507,7 @@ int main(int argc, char **argv) {
             extra_argv = &argv[i + 1];
             break;
         } else if (strcmp(arg, "--version") == 0 || strcmp(arg, "-V") == 0) {
-            printf("tas %s (aarch64-linux-elf / x86_64-linux-elf / c11)\n", TAS_VERSION);
+            printf("TAS %s (aarch64-linux-elf / x86_64-linux-elf / c11)\n", TAS_VERSION);
             return 0;
         } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             print_usage();

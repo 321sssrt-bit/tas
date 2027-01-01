@@ -162,3 +162,11 @@ pub fn rt_os_unlink(cstr: i64) -> i64 {
 pub fn rt_os_exit(code: i64) {
     __tas_syscall1(94, code)
 }
+
+// readlinkat does not append a NUL. Copy the complete path into string storage.
+pub fn rt_os_exe_path() -> str {
+    let buf = __tas_alloca(4096)
+    let n = __tas_syscall4(78, -100, __tas_str_data("/proc/self/exe"), buf, 4096)
+    if n <= 0 || n >= 4096 { return "" }
+    __tas_str_from_raw(buf, n)
+}

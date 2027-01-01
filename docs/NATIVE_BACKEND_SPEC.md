@@ -521,7 +521,7 @@ The compiler's `_start`, memory operations, and built-in syntax (`println`, `Vec
 - File I/O: `__tas_io_file_exists(path: str) -> bool`, `__tas_io_read_file(path: str) -> Bytes`, `__tas_io_read_file_str(path: str) -> str`, `__tas_io_write_bytes(path: str, b: Bytes) -> bool`, `__tas_io_write_exec(path: str, b: Bytes) -> bool`
 - CLI Args: `__tas_args_count() -> i64`, `__tas_args_i64(idx: i64) -> i64`, `__tas_args_str(idx: i64) -> str`
 - Containers: `__tas_vec_*`, `__tas_bytes_*`, `__tas_str_*`, `__tas_strvec_*`, `__tas_map_*`, `__tas_strmap_*`, `__tas_heap_*`, `__tas_json_*`
-- Stdlib modules: `__tas_crc32c(b: Bytes) -> i64`, `__tas_sha256_hex(b: Bytes) -> str`, `__tas_base64_encode(b: Bytes) -> Bytes`, `__tas_base64_decode(b: Bytes) -> Bytes`, `__tas_sort_i64(mut v: Vec[i64])`
+- Stdlib modules: `__tas_crc32c(b: Bytes) -> i64`, `__tas_sha256_hex(b: Bytes) -> str`, `__tas_sha256_bytes(b: Bytes) -> Bytes`, `__tas_base64_encode(b: Bytes) -> Bytes`, `__tas_base64_decode(b: Bytes) -> Bytes`, `__tas_sort_i64(mut v: Vec[i64])`
 
 ---
 
