@@ -77,7 +77,9 @@ pub fn MIR_OP_MSUB() -> i64    { 33 } // c - a * b
 pub fn MIR_OP_CMP() -> i64     { 34 } // cmp(a, b, pred=c) -> 0/1
 pub fn MIR_OP_SELECT() -> i64  { 35 } // select(cond=a, true_v=b, false_v=c)
 pub fn MIR_OP_CSEL_GT() -> i64 { 36 } // csel_gt(a, b, extra->[t, f])
-pub fn MIR_OP_XOR_LSR() -> i64 { 37 } // a ^ ushr(b, immediate c)
+// c = (ADD/SUB/XOR opcode << 8) | (LSL/LSR/ASR kind << 6) | amount
+pub fn MIR_OP_ALU_SHIFT() -> i64 { 37 }
+pub fn MIR_FL_WORD() -> i64 { 128 } // low 32 bits, zero-extended
 
 // Memory Ops (40..59)
 pub fn MIR_OP_LOAD8_U() -> i64    { 40 }
@@ -112,7 +114,16 @@ pub fn MIR_OP_RET() -> i64      { 67 }
 pub fn MIR_OP_TRAP() -> i64     { 68 }
 pub fn MIR_OP_SYSCALL() -> i64  { 69 }
 
-// Effectful, even if the indexed value is unused. a = index, b = container header.
+// A typed length read is a LOAD64, never a speculative read from a raw pointer.
+pub fn MIR_FL_CONTAINER_LEN() -> i64 { 64 }
+
+pub fn mir_container_len(mut m: MirModule, bid: i64, base: i64) -> i64 {
+    let id = mir_append(mut m, bid, MIR_OP_LOAD64(), MIR_TY_I64(), base, 8, 0)
+    m.inst_flags[id] = MIR_FL_CONTAINER_LEN()
+    id
+}
+
+// Effectful even when the indexed value is unused. a = index, b = length.
 pub fn MIR_OP_BOUNDS() -> i64   { 70 }
 
 // Hardware Crypto & CRC32C Intrinsics (80..99)
@@ -334,7 +345,7 @@ pub fn mir_blk_new(mut m: MirModule, fid: i64) -> i64 {
 }
 
 pub fn mir_inst_is_pure(op: i64) -> bool {
-    if op == MIR_OP_CONST_I64() || op == MIR_OP_CONST_ADDR() || op == MIR_OP_COPY() {
+    if op == MIR_OP_CONST_I64() || op == MIR_OP_CONST_ADDR() || op == MIR_OP_COPY() || op == MIR_OP_ALU_SHIFT() {
         return true
     }
     if op >= MIR_OP_ADD() && op <= MIR_OP_SELECT() {

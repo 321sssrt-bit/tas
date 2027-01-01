@@ -381,6 +381,89 @@ Phase 2 adds a general-purpose, **Glitchless (pure 1-core runtime, zero compile-
 - `doc.at_i64(idx: i64) -> i64` — For a root JSON array, returns integer value at element `idx` (`0` if out of bounds or non-integer).
 - ARM64 implementation: NEON `vceqq_u8` structural scanner + zero-copy flat-tape / streaming validator (Peak RSS `~9–12 MiB` on 7.8 MB payload).
 
+#### Native standard library additions in v5.114.514
+
+Call these functions directly with dot notation. The native compiler loads the corresponding TAS source on demand. Pass `mut` at the call site for output buffers and cursors. Writers append to their buffers. Byte ranges are half-open.
+
+- `read_line_bytes` strips LF or CRLF and returns false at EOF with no input. `read_stdin` reads the remaining bytes.
+- `Date` has `year`, `month`, and `day` fields of type `i64`. Days start at 1970-01-01, weekdays run from Monday (1) to Sunday (7). ISO readers expect a complete `YYYY-MM-DD`. Packed dates use `(year << 16) | (month << 8) | day`.
+- CSV field readers return 0 at EOF, 1 before another field and 2 at the end of a row.
+- Regexes match bytes and support groups, alternation, classes, `.`, `*`, `+` and `?` with up to 63 consuming atoms. `find_from` returns −1 on failure. Decode successful matches with `match_start` and `match_end` (exclusive).
+- Treat compiled regexes and signed big integers as opaque vectors. `from_u64` interprets the bits of an `i64` as unsigned.
+- JSON cursor helpers read individual tokens. Use `std.json.parse` for strict document validation.
+
+```tas
+std.io.read_line_bytes(mut out: Bytes) -> bool
+std.io.read_line() -> str
+std.io.read_stdin() -> Bytes
+std.io.remove_file(path: str) -> bool
+
+std.fmt.parse_i64_bytes(b: Bytes, start: i64, end: i64) -> i64
+std.fmt.parse_i64(s: str) -> i64
+std.fmt.push_i64(mut out: Bytes, x: i64) -> void
+std.fmt.push_hex(mut out: Bytes, x: i64, width: i64) -> void
+std.fmt.hex(x: i64, width: i64) -> str
+std.fmt.push_f64_fixed(mut out: Bytes, x0: f64, digits: i64) -> void
+std.fmt.f64_fixed(x: f64, digits: i64) -> str
+std.fmt.trim(s: str) -> str
+std.fmt.split_ws(s: str) -> StrVec
+std.fmt.split_byte(s: str, sep: i64) -> StrVec
+
+std.date.is_leap(year: i64) -> bool
+std.date.ymd_to_days(year: i64, month: i64, day: i64) -> i64
+std.date.from_days(days: i64) -> Date
+std.date.days_to_ymd(days: i64) -> i64
+std.date.iso_weekday(days: i64) -> i64
+std.date.push_iso(mut out: Bytes, days: i64) -> void
+std.date.format_iso(days: i64) -> str
+std.date.parse_iso_bytes(b: Bytes, pos: i64) -> i64
+std.date.parse_iso(s: str) -> i64
+
+std.csv.push_field_bytes(mut out: Bytes, src: Bytes, lo: i64, hi: i64) -> void
+std.csv.push_field(mut out: Bytes, field: str) -> void
+std.csv.push_row(mut out: Bytes, fields: StrVec) -> void
+std.csv.next_field(data: Bytes, mut pos: i64, mut out: Bytes) -> i64
+std.csv.skip_field(data: Bytes, mut pos: i64) -> i64
+std.csv.parse_row(data: Bytes, mut pos: i64) -> StrVec
+
+std.regex.compile(pattern: str) -> Vec[i64]
+std.regex.is_valid(prog: Vec[i64]) -> bool
+std.regex.match_start(packed: i64) -> i64
+std.regex.match_end(packed: i64) -> i64
+std.regex.find_from(prog: Vec[i64], text: Bytes, start: i64) -> i64
+std.regex.is_match(prog: Vec[i64], text: Bytes) -> bool
+std.regex.find_all(prog: Vec[i64], text: Bytes) -> Vec[i64]
+
+std.bigint.from_u64(v: i64) -> Vec[i64]
+std.bigint.from_i64(v: i64) -> Vec[i64]
+std.bigint.from_str(s: str) -> Vec[i64]
+std.bigint.is_zero(a: Vec[i64]) -> bool
+std.bigint.neg(a: Vec[i64]) -> Vec[i64]
+std.bigint.abs(a: Vec[i64]) -> Vec[i64]
+std.bigint.cmp(a: Vec[i64], b: Vec[i64]) -> i64
+std.bigint.add(a: Vec[i64], b: Vec[i64]) -> Vec[i64]
+std.bigint.sub(a: Vec[i64], b: Vec[i64]) -> Vec[i64]
+std.bigint.mul(a: Vec[i64], b: Vec[i64]) -> Vec[i64]
+std.bigint.to_bytes(a: Vec[i64], mut out: Bytes) -> void
+std.bigint.to_str(a: Vec[i64]) -> str
+
+std.json.push_escaped(mut out: Bytes, src: Bytes, lo: i64, hi: i64) -> void
+std.json.push_str(mut out: Bytes, s: str) -> void
+std.json.push_i64(mut out: Bytes, v: i64) -> void
+std.json.push_bool(mut out: Bytes, v: bool) -> void
+std.json.push_null(mut out: Bytes) -> void
+std.json.skip_ws(raw: Bytes, mut pos: i64) -> void
+std.json.peek(raw: Bytes, mut pos: i64) -> i64
+std.json.consume(raw: Bytes, mut pos: i64, ch: i64) -> bool
+std.json.read_str_bytes(raw: Bytes, mut pos: i64, mut out: Bytes) -> bool
+std.json.read_str_len(raw: Bytes, mut pos: i64) -> i64
+std.json.str_eq(raw: Bytes, mut pos: i64, target: str) -> bool
+std.json.read_i64(raw: Bytes, mut pos: i64) -> i64
+std.json.read_bool(raw: Bytes, mut pos: i64) -> bool
+std.json.read_null(raw: Bytes, mut pos: i64) -> bool
+std.json.skip_value(raw: Bytes, mut pos: i64) -> bool
+```
+
 ### 6.3 Stdlib Arena — Exact Workload Specs, Checksums & Local ARM64 C11 Baselines
 
 All 8 workloads match `egoist/grace/bench/std_grace/*.grace` (`reference/grace_stdlib/grace/bench/std_grace/`):

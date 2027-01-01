@@ -1,0 +1,479 @@
+// TAS stdlib — General-purpose signed arbitrary-precision BigInt
+//
+// Representation: single flat Vec[i64] (auto-dropped, zero memory leaks)
+//   a[0]       = sign: 0 (zero, always length 1), 1 (positive), -1 (negative)
+//   a[1..len]  = little-endian base-10^8 magnitude limbs (0 <= limb < 10^8), no leading zeros
+
+fn std_bigint_base() -> i64 { 100000000 }
+
+fn std_bigint_zero() -> Vec[i64] {
+    var z = Vec.with_capacity(1)
+    z.push(0)
+    z
+}
+
+fn std_bigint_norm(mut a: Vec[i64]) {
+    while a.len() > 1 && a[a.len() - 1] == 0 {
+        let _ = a.pop()
+    }
+    if a.len() <= 1 {
+        if a.len() == 0 { a.push(0) } else { a[0] = 0 }
+    }
+}
+
+pub fn std_bigint_from_u64(v: i64) -> Vec[i64] {
+    if v == 0 { return std_bigint_zero() }
+    let base = std_bigint_base()
+    var out = Vec.with_capacity(4)
+    out.push(1)
+    var u = v
+    while u != 0 {
+        let q = udiv(u, base)
+        out.push(u - q * base)
+        u = q
+    }
+    out
+}
+
+pub fn std_bigint_from_i64(v: i64) -> Vec[i64] {
+    if v == 0 { return std_bigint_zero() }
+    let base = std_bigint_base()
+    var out = Vec.with_capacity(4)
+    var u = v
+    if v < 0 {
+        out.push(-1)
+        u = 0 - v // two's complement negate handles INT64_MIN cleanly with udiv
+    } else {
+        out.push(1)
+    }
+    while u != 0 {
+        let q = udiv(u, base)
+        out.push(u - q * base)
+        u = q
+    }
+    out
+}
+
+pub fn std_bigint_from_str(s: str) -> Vec[i64] {
+    let n = s.len()
+    var lo: i64 = 0
+    while lo < n && (s.byte_at(lo) == 32 || s.byte_at(lo) == 9 || s.byte_at(lo) == 10 || s.byte_at(lo) == 13) {
+        lo += 1
+    }
+    var hi = n
+    while hi > lo && (s.byte_at(hi - 1) == 32 || s.byte_at(hi - 1) == 9 || s.byte_at(hi - 1) == 10 || s.byte_at(hi - 1) == 13) {
+        hi -= 1
+    }
+    if lo >= hi { return std_bigint_zero() }
+    var sign: i64 = 1
+    if s.byte_at(lo) == 45 {
+        sign = -1
+        lo += 1
+    } else if s.byte_at(lo) == 43 {
+        lo += 1
+    }
+    while lo < hi && s.byte_at(lo) == 48 { lo += 1 }
+    if lo >= hi { return std_bigint_zero() }
+
+    let digits = hi - lo
+    let nlimbs = (digits + 7) / 8
+    var out = Vec.with_capacity(nlimbs + 1)
+    out.push(sign)
+    var end = hi
+    while end > lo {
+        var start = end - 8
+        if start < lo { start = lo }
+        var limb: i64 = 0
+        var i = start
+        while i < end {
+            let c = s.byte_at(i)
+            if c < 48 || c > 57 { return std_bigint_zero() }
+            limb = limb * 10 + (c - 48)
+            i += 1
+        }
+        out.push(limb)
+        end = start
+    }
+    std_bigint_norm(mut out)
+    out
+}
+
+pub fn std_bigint_is_zero(a: Vec[i64]) -> bool {
+    a.len() <= 1 || a[0] == 0
+}
+
+pub fn std_bigint_neg(a: Vec[i64]) -> Vec[i64] {
+    var out = Vec.with_capacity(a.len())
+    if a.len() <= 1 || a[0] == 0 {
+        out.push(0)
+        return out
+    }
+    out.push(0 - a[0])
+    for i in 1..a.len() { out.push(a[i]) }
+    out
+}
+
+pub fn std_bigint_abs(a: Vec[i64]) -> Vec[i64] {
+    var out = Vec.with_capacity(a.len())
+    if a.len() <= 1 || a[0] == 0 {
+        out.push(0)
+        return out
+    }
+    out.push(1)
+    for i in 1..a.len() { out.push(a[i]) }
+    out
+}
+
+fn std_bigint_cmp_mag(a: Vec[i64], b: Vec[i64]) -> i64 {
+    let la = a.len()
+    let lb = b.len()
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    var i = la - 1
+    while i >= 1 {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i -= 1
+    }
+    0
+}
+
+pub fn std_bigint_cmp(a: Vec[i64], b: Vec[i64]) -> i64 {
+    var sa: i64 = 0
+    if a.len() > 1 { sa = a[0] }
+    var sb: i64 = 0
+    if b.len() > 1 { sb = b[0] }
+    if sa < sb { return -1 }
+    if sa > sb { return 1 }
+    if sa == 0 { return 0 }
+    let c = std_bigint_cmp_mag(a, b)
+    if sa > 0 { return c }
+    0 - c
+}
+
+fn std_bigint_add_mag(a: Vec[i64], b: Vec[i64], sign: i64) -> Vec[i64] {
+    let base = std_bigint_base()
+    let la = a.len()
+    let lb = b.len()
+    var maxl = la
+    if lb > maxl { maxl = lb }
+    var out = Vec.with_capacity(maxl + 1)
+    out.push(sign)
+    var carry: i64 = 0
+    var i: i64 = 1
+    while i < maxl {
+        var s = carry
+        if i < la { s += a[i] }
+        if i < lb { s += b[i] }
+        if s >= base {
+            out.push(s - base)
+            carry = 1
+        } else {
+            out.push(s)
+            carry = 0
+        }
+        i += 1
+    }
+    if carry > 0 { out.push(carry) }
+    std_bigint_norm(mut out)
+    out
+}
+
+// Requires |a| >= |b|
+fn std_bigint_sub_mag(a: Vec[i64], b: Vec[i64], sign: i64) -> Vec[i64] {
+    let base = std_bigint_base()
+    let la = a.len()
+    let lb = b.len()
+    var out = Vec.with_capacity(la)
+    out.push(sign)
+    var borrow: i64 = 0
+    var i: i64 = 1
+    while i < la {
+        var d = a[i] - borrow
+        if i < lb { d -= b[i] }
+        if d < 0 {
+            d += base
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        out.push(d)
+        i += 1
+    }
+    std_bigint_norm(mut out)
+    out
+}
+
+pub fn std_bigint_add(a: Vec[i64], b: Vec[i64]) -> Vec[i64] {
+    if std_bigint_is_zero(a) { return b }
+    if std_bigint_is_zero(b) { return a }
+    let sa = a[0]
+    let sb = b[0]
+    if sa == sb {
+        return std_bigint_add_mag(a, b, sa)
+    }
+    let c = std_bigint_cmp_mag(a, b)
+    if c == 0 { return std_bigint_zero() }
+    if c > 0 { return std_bigint_sub_mag(a, b, sa) }
+    std_bigint_sub_mag(b, a, sb)
+}
+
+pub fn std_bigint_sub(a: Vec[i64], b: Vec[i64]) -> Vec[i64] {
+    if std_bigint_is_zero(b) { return a }
+    if std_bigint_is_zero(a) { return std_bigint_neg(b) }
+    let sa = a[0]
+    let sb = 0 - b[0]
+    if sa == sb {
+        return std_bigint_add_mag(a, b, sa)
+    }
+    let c = std_bigint_cmp_mag(a, b)
+    if c == 0 { return std_bigint_zero() }
+    if c > 0 { return std_bigint_sub_mag(a, b, sa) }
+    std_bigint_sub_mag(b, a, sb)
+}
+
+// Fast 3-row unrolled schoolbook with delayed carry (zero inner-loop division!)
+// Operates on raw limb slices a[alo..ahi], b[blo..bhi], returning raw limbs (no sign word).
+fn std_bigint_mul_schoolbook(a: Vec[i64], alo: i64, na: i64, b: Vec[i64], blo: i64, nb: i64) -> Vec[i64] {
+    let base = std_bigint_base()
+    var out = Vec.zeroed(na + nb + 2)
+    var i: i64 = 0
+    while i + 2 < na {
+        let x = a[alo + i]
+        let y = a[alo + i + 1]
+        let z = a[alo + i + 2]
+        var next: i64 = 0
+        var last: i64 = 0
+        for j in 0..nb {
+            let m = b[blo + j]
+            out[i + j] = out[i + j] + next + x * m
+            next = last + y * m
+            last = z * m
+        }
+        out[i + nb] = out[i + nb] + next
+        out[i + nb + 1] = out[i + nb + 1] + last
+        i += 3
+        if i % 900 == 0 {
+            var carry: i64 = 0
+            for k in 0..i + nb + 2 {
+                let v = out[k] + carry
+                carry = v / base
+                out[k] = v - carry * base
+            }
+        }
+    }
+    while i < na {
+        let ai = a[alo + i]
+        for j in 0..nb {
+            out[i + j] = out[i + j] + ai * b[blo + j]
+        }
+        i += 1
+    }
+    var carry: i64 = 0
+    let olen = out.len()
+    for k in 0..olen {
+        let v = out[k] + carry
+        carry = v / base
+        out[k] = v - carry * base
+    }
+    while carry > 0 {
+        let q = carry / base
+        out.push(carry - q * base)
+        carry = q
+    }
+    while out.len() > 1 && out[out.len() - 1] == 0 {
+        let _ = out.pop()
+    }
+    out
+}
+
+fn std_bigint_raw_add(a: Vec[i64], alo: i64, na: i64, b: Vec[i64], blo: i64, nb: i64) -> Vec[i64] {
+    let base = std_bigint_base()
+    var maxn = na
+    if nb > maxn { maxn = nb }
+    var out = Vec.with_capacity(maxn + 1)
+    var carry: i64 = 0
+    for i in 0..maxn {
+        var s = carry
+        if i < na { s += a[alo + i] }
+        if i < nb { s += b[blo + i] }
+        if s >= base {
+            out.push(s - base)
+            carry = 1
+        } else {
+            out.push(s)
+            carry = 0
+        }
+    }
+    if carry > 0 { out.push(carry) }
+    out
+}
+
+fn std_bigint_raw_sub_inplace(mut acc: Vec[i64], sub: Vec[i64]) {
+    let base = std_bigint_base()
+    let ns = sub.len()
+    var borrow: i64 = 0
+    var i: i64 = 0
+    while i < ns || borrow != 0 {
+        var d = acc[i] - borrow
+        if i < ns { d -= sub[i] }
+        if d < 0 {
+            d += base
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        acc[i] = d
+        i += 1
+    }
+}
+
+fn std_bigint_raw_add_shifted(mut dst: Vec[i64], src: Vec[i64], shift: i64) {
+    let base = std_bigint_base()
+    let ns = src.len()
+    var carry: i64 = 0
+    var i: i64 = 0
+    while i < ns || carry != 0 {
+        let idx = shift + i
+        while idx >= dst.len() { dst.push(0) }
+        var s = dst[idx] + carry
+        if i < ns { s += src[i] }
+        if s >= base {
+            dst[idx] = s - base
+            carry = 1
+        } else {
+            dst[idx] = s
+            carry = 0
+        }
+        i += 1
+    }
+}
+
+fn std_bigint_mul_karatsuba(a: Vec[i64], alo: i64, na: i64, b: Vec[i64], blo: i64, nb: i64) -> Vec[i64] {
+    if na < 160 || nb < 160 {
+        return std_bigint_mul_schoolbook(a, alo, na, b, blo, nb)
+    }
+    var m = na
+    if nb > m { m = nb }
+    let half = m / 2
+    var na0 = half
+    if na0 > na { na0 = na }
+    let na1 = na - na0
+    var nb0 = half
+    if nb0 > nb { nb0 = nb }
+    let nb1 = nb - nb0
+
+    let z0 = std_bigint_mul_karatsuba(a, alo, na0, b, blo, nb0)
+    let sa = std_bigint_raw_add(a, alo, na0, a, alo + na0, na1)
+    let sb = std_bigint_raw_add(b, blo, nb0, b, blo + nb0, nb1)
+    var z1 = std_bigint_mul_karatsuba(sa, 0, sa.len(), sb, 0, sb.len())
+    std_bigint_raw_sub_inplace(mut z1, z0)
+
+    var out = Vec.zeroed(na + nb + 2)
+    std_bigint_raw_add_shifted(mut out, z0, 0)
+    if na1 > 0 && nb1 > 0 {
+        let z2 = std_bigint_mul_karatsuba(a, alo + na0, na1, b, blo + nb0, nb1)
+        std_bigint_raw_sub_inplace(mut z1, z2)
+        std_bigint_raw_add_shifted(mut out, z2, half * 2)
+    }
+    while z1.len() > 1 && z1[z1.len() - 1] == 0 { let _ = z1.pop() }
+    std_bigint_raw_add_shifted(mut out, z1, half)
+    while out.len() > 1 && out[out.len() - 1] == 0 { let _ = out.pop() }
+    out
+}
+
+pub fn std_bigint_mul(a: Vec[i64], b: Vec[i64]) -> Vec[i64] {
+    if std_bigint_is_zero(a) || std_bigint_is_zero(b) {
+        return std_bigint_zero()
+    }
+    let sign = a[0] * b[0]
+    let na = a.len() - 1
+    let nb = b.len() - 1
+    // Direct zero-copy 3-row unrolled delayed-carry schoolbook fast path
+    if na < 160 || nb < 160 {
+        let base = std_bigint_base()
+        var out = Vec.zeroed(na + nb + 2)
+        out[0] = sign
+        var i: i64 = 0
+        while i + 2 < na {
+            let x = a[1 + i]
+            let y = a[2 + i]
+            let z = a[3 + i]
+            var next: i64 = 0
+            var last: i64 = 0
+            for j in 0..nb {
+                let m = b[1 + j]
+                out[1 + i + j] = out[1 + i + j] + next + x * m
+                next = last + y * m
+                last = z * m
+            }
+            out[1 + i + nb] = out[1 + i + nb] + next
+            out[2 + i + nb] = out[2 + i + nb] + last
+            i += 3
+            if i % 900 == 0 {
+                var carry: i64 = 0
+                for k in 1..i + nb + 2 {
+                    let v = out[k] + carry
+                    carry = v / base
+                    out[k] = v - carry * base
+                }
+            }
+        }
+        while i < na {
+            let ai = a[1 + i]
+            for j in 0..nb {
+                out[1 + i + j] = out[1 + i + j] + ai * b[1 + j]
+            }
+            i += 1
+        }
+        var carry: i64 = 0
+        let olen = out.len()
+        for k in 1..olen {
+            let v = out[k] + carry
+            carry = v / base
+            out[k] = v - carry * base
+        }
+        while carry > 0 {
+            let q = carry / base
+            out.push(carry - q * base)
+            carry = q
+        }
+        std_bigint_norm(mut out)
+        return out
+    }
+    let raw = std_bigint_mul_karatsuba(a, 1, na, b, 1, nb)
+    var out = Vec.with_capacity(raw.len() + 1)
+    out.push(sign)
+    for i in 0..raw.len() { out.push(raw[i]) }
+    std_bigint_norm(mut out)
+    out
+}
+
+pub fn std_bigint_to_bytes(a: Vec[i64], mut out: Bytes) {
+    if std_bigint_is_zero(a) {
+        out.push(48)
+        return
+    }
+    if a[0] < 0 { out.push(45) }
+    var i = a.len() - 1
+    var leading = true
+    while i >= 1 {
+        // Exact Q32 reciprocal peel of 8 decimal digits (base 10^8)
+        var digits = ((a[i] << 32) + 99999999) / 100000000
+        for k in 0..8 {
+            digits = (digits & 4294967295) * 10
+            let d = digits >> 32
+            if leading && d == 0 { continue }
+            leading = false
+            out.push(48 + d)
+        }
+        i -= 1
+    }
+    if leading { out.push(48) }
+}
+
+pub fn std_bigint_to_str(a: Vec[i64]) -> str {
+    var out = Bytes.with_capacity(a.len() * 8 + 2)
+    std_bigint_to_bytes(a, mut out)
+    str.from_bytes(out)
+}

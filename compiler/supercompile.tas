@@ -24,7 +24,7 @@ pub fn sc_scan_expr(mut prog: AstProgram, eid: i64) {
         sc_scan_expr(mut prog, b)
     } else if k == AST_EXPR_CALL() {
         let cname = prog.str_pool[a]
-        if str.starts_with(cname, "__tas_syscall") {
+        if str.starts_with(cname, "__tas_syscall") || str.starts_with(cname, "std_io_") {
             prog.uses_io = 1
         }
         let cnt = prog.pool[b]

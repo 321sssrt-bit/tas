@@ -48,6 +48,7 @@ pub fn low_clone_name_of(ty_k: i64) -> str {
 pub fn low_free_name_of(ty_k: i64) -> str {
     if ty_k == AST_TY_VEC_I64() || ty_k == AST_TY_VEC_F64() { return "__tas_vec_free" }
     if ty_k == AST_TY_BYTES() { return "__tas_bytes_free" }
+    if ty_k == AST_TY_STRVEC() { return "__tas_strvec_free" }
     if ty_k == AST_TY_HASHMAP() { return "__tas_map_free" }
     if ty_k == AST_TY_BINARY_HEAP() { return "__tas_heap_free" }
     if ty_k == AST_TY_JSON_DOC() { return "__tas_json_free" }
@@ -768,7 +769,8 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
     if k == AST_EXPR_INDEX() {
         let base = low_expr(prog, mut m, mut ctx, a)
         let idx = low_expr(prog, mut m, mut ctx, b)
-        let _guard = mir_append(mut m, ctx.cur_blk, MIR_OP_BOUNDS(), MIR_TY_VOID(), idx.vid, base.vid, 0)
+        let length = mir_container_len(mut m, ctx.cur_blk, base.vid)
+        let _guard = mir_append(mut m, ctx.cur_blk, MIR_OP_BOUNDS(), MIR_TY_VOID(), idx.vid, length, 0)
         if base.ty_k == AST_TY_BYTES() {
             // Fast inline Bytes load: data = [base+0]; byte = data[idx]
             let dptr = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_PTR(), base.vid, 0, 0)
@@ -918,35 +920,7 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
         let intr = low_try_intrinsic_call(prog, mut m, mut ctx, cname, b)
         if intr.vid != -2 { return intr }
 
-        // User / stdlib function call
-        let tfid = ast_find_fn(prog, cname)
-        let cnt = prog.pool[b]
-        var cargs = Vec.new()
-        var i: i64 = 0
-        while i < cnt {
-            let ae = prog.pool[b + 1 + i * 2]
-            let is_m = prog.pool[b + 1 + i * 2 + 1]
-            if is_m != 0 {
-                cargs.push(low_lvalue(prog, mut m, mut ctx, ae).vid)
-            } else {
-                var av = low_expr(prog, mut m, mut ctx, ae).vid
-                if tfid >= 0 && i < prog.fn_param_cnt[tfid] {
-                    let ptk = prog.pool[prog.fn_param_off[tfid] + i * 4 + 1]
-                    if ptk == AST_TY_F64() { av = low_coerce_f64(mut m, ctx.cur_blk, av) }
-                }
-                cargs.push(av)
-            }
-            i += 1
-        }
-        var rk = AST_TY_I64()
-        var rid: i64 = -1
-        var target_name = cname
-        if str.eq(cname, "main") { target_name = "tas_main" }
-        if tfid >= 0 {
-            rk = prog.fn_ret_ty_kind[tfid]
-            rid = prog.fn_ret_ty_id[tfid]
-        }
-        return low_call_named(prog, mut m, mut ctx, target_name, cargs, rk, rid)
+        return low_decl_call(prog, mut m, mut ctx, cname, b)
     }
     if k == AST_EXPR_METHOD() {
         return low_method_call(prog, mut m, mut ctx, a, prog.str_pool[b], c)
@@ -1030,8 +1004,59 @@ pub fn low_expr(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64)
     LowVal { vid: mir_const_i64(mut m, ctx.cur_blk, 0), ty_k: AST_TY_I64(), ty_id: -1 }
 }
 
+fn low_decl_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, cname: str, aoff: i64) -> LowVal {
+    // User / stdlib function call
+    let tfid = ast_find_fn(prog, cname)
+    let saved_v = ctx.var_names.len()
+    let cnt = prog.pool[aoff]
+    var cargs = Vec.new()
+    var i: i64 = 0
+    while i < cnt {
+        let ae = prog.pool[aoff + 1 + i * 2]
+        let is_m = prog.pool[aoff + 1 + i * 2 + 1]
+        if is_m != 0 {
+            cargs.push(low_lvalue(prog, mut m, mut ctx, ae).vid)
+        } else {
+            let arg = low_expr(prog, mut m, mut ctx, ae)
+            var av = arg.vid
+            // A call result borrowed by an outer call lives through that call.
+            let kind = prog.expr_kind[ae]
+            if (kind == AST_EXPR_CALL() || kind == AST_EXPR_METHOD()) && low_is_owned_container(arg.ty_k) {
+                low_var_push(mut ctx, "", av, arg.ty_k, arg.ty_id, 0)
+            }
+            if tfid >= 0 && i < prog.fn_param_cnt[tfid] {
+                let ptk = prog.pool[prog.fn_param_off[tfid] + i * 4 + 1]
+                if ptk == AST_TY_F64() { av = low_coerce_f64(mut m, ctx.cur_blk, av) }
+            }
+            cargs.push(av)
+        }
+        i += 1
+    }
+    var rk = AST_TY_I64()
+    var rid: i64 = -1
+    var target_name = cname
+    if str.eq(cname, "main") { target_name = "tas_main" }
+    if tfid >= 0 {
+        rk = prog.fn_ret_ty_kind[tfid]
+        rid = prog.fn_ret_ty_id[tfid]
+    }
+    let result = low_call_named(prog, mut m, mut ctx, target_name, cargs, rk, rid)
+    if ctx.var_names.len() > saved_v {
+        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, "")
+        low_var_pop_to(mut ctx, saved_v)
+    }
+    result
+}
+
 // ---- Lower Method Calls (`Vec.*`, `Bytes.*`, `str.*`, `std.*`, `args.*`, `HashMap.*`, ...) ----
 pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, recv_e: i64, mname: str, aoff: i64) -> LowVal {
+    if prog.expr_kind[recv_e] == AST_EXPR_FIELD() {
+        let base = prog.expr_a[recv_e]
+        if prog.expr_kind[base] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[base]], "std") {
+            let fid = ast_std_fn(prog, prog.str_pool[prog.expr_b[recv_e]], mname)
+            if fid >= 0 { return low_decl_call(prog, mut m, mut ctx, prog.fn_names[fid], aoff) }
+        }
+    }
     let cnt = prog.pool[aoff]
     // Evaluate arguments
     var cargs = Vec.new()
@@ -1140,6 +1165,7 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
             }
             if str.eq(sub, "crypto") {
                 if str.eq(mname, "sha256_hex") { return low_call_named(prog, mut m, mut ctx, "__tas_sha256_hex", cargs, AST_TY_STR(), -1) }
+                if str.eq(mname, "sha256_into") { return low_call_named(prog, mut m, mut ctx, "__tas_sha256_into", cargs, AST_TY_VOID(), -1) }
                 if str.eq(mname, "sha256_bytes") { return low_call_named(prog, mut m, mut ctx, "__tas_sha256_bytes", cargs, AST_TY_BYTES(), -1) }
             }
             if str.eq(sub, "encoding") {
@@ -1197,7 +1223,7 @@ pub fn low_method_call(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, re
         if rv.ty_k == AST_TY_HASHMAP() || rv.ty_k == AST_TY_STRMAP() {
             return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 24, 0), ty_k: AST_TY_I64(), ty_id: -1 }
         }
-        return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 8, 0), ty_k: AST_TY_I64(), ty_id: -1 }
+        return LowVal { vid: mir_container_len(mut m, ctx.cur_blk, rv.vid), ty_k: AST_TY_I64(), ty_id: -1 }
     }
 
     if rv.ty_k == AST_TY_STR() && str.eq(mname, "byte_at") {
@@ -2935,6 +2961,30 @@ pub fn low_emit_sret_store(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
 }
 
 // ---- Lower Statement & Block ----
+// In condition position, short-circuit directly to the final successors.
+// Keep low_expr's materialized boolean for value-producing expressions.
+fn low_cond_branch(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, eid: i64, yes: i64, no: i64) {
+    let kind = prog.expr_kind[eid]
+    let op = prog.expr_a[eid]
+    if kind == AST_EXPR_UNOP() && op == AST_UNOP_NOT() {
+        low_cond_branch(prog, mut m, mut ctx, prog.expr_b[eid], no, yes)
+        return
+    }
+    if kind == AST_EXPR_BINOP() && (op == AST_OP_AND() || op == AST_OP_OR()) {
+        let rhs = mir_blk_new(mut m, ctx.mir_fid)
+        if op == AST_OP_AND() {
+            low_cond_branch(prog, mut m, mut ctx, prog.expr_b[eid], rhs, no)
+        } else {
+            low_cond_branch(prog, mut m, mut ctx, prog.expr_b[eid], yes, rhs)
+        }
+        ctx.cur_blk = rhs
+        low_cond_branch(prog, mut m, mut ctx, prog.expr_c[eid], yes, no)
+        return
+    }
+    let cond = low_expr(prog, mut m, mut ctx, eid)
+    let _br = mir_br(mut m, ctx.cur_blk, cond.vid, yes, no)
+}
+
 pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64) {
     let sk = prog.stmt_kind[sid]
     let a = prog.stmt_a[sid]
@@ -3085,7 +3135,8 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         let base = low_lvalue(prog, mut m, mut ctx, a)
         let idx = low_expr(prog, mut m, mut ctx, b)
         let rv = low_expr(prog, mut m, mut ctx, d)
-        let _guard = mir_append(mut m, ctx.cur_blk, MIR_OP_BOUNDS(), MIR_TY_VOID(), idx.vid, base.vid, 0)
+        let length = mir_container_len(mut m, ctx.cur_blk, base.vid)
+        let _guard = mir_append(mut m, ctx.cur_blk, MIR_OP_BOUNDS(), MIR_TY_VOID(), idx.vid, length, 0)
         if base.ty_k == AST_TY_BYTES() {
             // Fast inline Bytes store: data = [base+0]; data[idx] = val
             let dptr = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_PTR(), base.vid, 0, 0)
@@ -3123,12 +3174,11 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
     }
 
     if sk == AST_STMT_IF() {
-        let cv = low_expr(prog, mut m, mut ctx, a)
         let b_then = mir_blk_new(mut m, ctx.mir_fid)
         var b_else = mir_blk_new(mut m, ctx.mir_fid)
         var b_merge = b_else
         if c >= 0 { b_merge = mir_blk_new(mut m, ctx.mir_fid) }
-        let _br = mir_br(mut m, ctx.cur_blk, cv.vid, b_then, b_else)
+        low_cond_branch(prog, mut m, mut ctx, a, b_then, b_else)
 
         ctx.cur_blk = b_then
         let _rt = low_block(prog, mut m, mut ctx, b)
@@ -3155,8 +3205,7 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         let _j0 = mir_jmp(mut m, ctx.cur_blk, b_hdr)
 
         ctx.cur_blk = b_hdr
-        let cv = low_expr(prog, mut m, mut ctx, a)
-        let _br = mir_br(mut m, ctx.cur_blk, cv.vid, b_body, b_exit)
+        low_cond_branch(prog, mut m, mut ctx, a, b_body, b_exit)
 
         ctx.loop_brk_blk.push(b_exit)
         ctx.loop_cont_blk.push(b_hdr)
@@ -3258,6 +3307,12 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
                 rval = rv.vid
             }
         }
+        // Arguments stay caller-owned. A returned local moves into sret.
+        var moved = ""
+        if ctx.sret_val >= 0 && a >= 0 && prog.expr_kind[a] == AST_EXPR_VAR() {
+            moved = prog.str_pool[prog.expr_a[a]]
+        }
+        low_emit_scope_frees(prog, mut m, mut ctx, ctx.param_var_cnt, moved)
         // Clean up active `with Arena.new()` and `with task.deterministic()` scopes on early return!
         var ai = ctx.arena_ptrs.len() - 1
         while ai >= 0 {
@@ -3373,10 +3428,9 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
         return
     }
     if sk == AST_STMT_ASSERT() {
-        let cv = low_expr(prog, mut m, mut ctx, a).vid
         let b_ok = mir_blk_new(mut m, ctx.mir_fid)
         let b_fail = mir_blk_new(mut m, ctx.mir_fid)
-        let _br = mir_br(mut m, ctx.cur_blk, cv, b_ok, b_fail)
+        low_cond_branch(prog, mut m, mut ctx, a, b_ok, b_fail)
         ctx.cur_blk = b_fail
         var fa = Vec.new()
         fa.push(mir_const_i64(mut m, b_fail, prog.stmt_line[sid]))
@@ -3433,23 +3487,10 @@ pub fn low_emit_scope_frees(prog: AstProgram, mut m: MirModule, mut ctx: LowerCt
     while i >= saved_v {
         let nm = ctx.var_names[i]
         if ctx.var_escaped[i] == 0 && (skip_name.len() == 0 || !str.eq(nm, skip_name)) {
-            let tk = ctx.var_ty_k[i]
-            let p = ctx.var_ptr[i]
-            if tk == AST_TY_VEC_I64() || tk == AST_TY_VEC_F64() {
-                var fa = Vec.new(); fa.push(p)
-                let _f = low_call_named(prog, mut m, mut ctx, "__tas_vec_free", fa, AST_TY_VOID(), -1)
-            } else if tk == AST_TY_BYTES() {
-                var fa = Vec.new(); fa.push(p)
-                let _f = low_call_named(prog, mut m, mut ctx, "__tas_bytes_free", fa, AST_TY_VOID(), -1)
-            } else if tk == AST_TY_HASHMAP() {
-                var fa = Vec.new(); fa.push(p)
-                let _f = low_call_named(prog, mut m, mut ctx, "__tas_map_free", fa, AST_TY_VOID(), -1)
-            } else if tk == AST_TY_BINARY_HEAP() {
-                var fa = Vec.new(); fa.push(p)
-                let _f = low_call_named(prog, mut m, mut ctx, "__tas_heap_free", fa, AST_TY_VOID(), -1)
-            } else if tk == AST_TY_JSON_DOC() {
-                var fa = Vec.new(); fa.push(p)
-                let _f = low_call_named(prog, mut m, mut ctx, "__tas_json_free", fa, AST_TY_VOID(), -1)
+            let free_fn = low_free_name_of(ctx.var_ty_k[i])
+            if free_fn.len() > 0 {
+                var fa = Vec.new(); fa.push(ctx.var_ptr[i])
+                let _f = low_call_named(prog, mut m, mut ctx, free_fn, fa, AST_TY_VOID(), -1)
             }
         }
         i -= 1
@@ -3508,30 +3549,25 @@ pub fn low_block(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, bid: i64
 // ---- Lower Entire `AstProgram` into SOA `MirModule` ----
 pub fn lower_program_to_mir_opts(prog: AstProgram, glitchless: bool) -> MirModule {
     var m = mir_module_new()
-    let nfn = prog.fn_names.len()
-
-    // Pass 1: Pre-declare all functions in deterministic source order
-    var fid: i64 = 0
-    while fid < nfn {
-        var fname = prog.fn_names[fid]
-        if str.eq(fname, "main") { fname = "tas_main" }
-        let rk = prog.fn_ret_ty_kind[fid]
-        var pcnt = prog.fn_param_cnt[fid]
-        var rmty = low_mir_type_of(rk)
-        if low_is_agg_type(rk) {
-            pcnt += 1 // hidden sret ptr arg 0
-            rmty = MIR_TY_VOID()
-        }
-        let _mf = mir_fn_new(mut m, fname, pcnt, rmty, false)
-        fid += 1
+    // The interned function list doubles as a BFS queue. Each reachable
+    // caller enqueues its actual callees (including implicit clones, frees
+    // and intrinsic redirects) exactly once, before their bodies are lowered.
+    // Test mode already replaced main with calls/blocks for the entire suite.
+    let _main = low_intern_fn(mut m, "tas_main", 0, MIR_TY_I64())
+    if ast_find_fn(prog, "__tas_rt_init") >= 0 {
+        let _init = low_intern_fn(mut m, "__tas_rt_init", 2, MIR_TY_VOID())
+        let _fini = low_intern_fn(mut m, "__tas_rt_fini", 0, MIR_TY_VOID())
+        let _trap = low_intern_fn(mut m, "__tas_trap_bounds", 0, MIR_TY_VOID())
     }
-
-    // Pass 2: Lower each function body
-    fid = 0
-    while fid < nfn {
-        var fname = prog.fn_names[fid]
-        if str.eq(fname, "main") { fname = "tas_main" }
-        let mir_fid = m.fn_map.get(fname)
+    var next_fn: i64 = 0
+    while next_fn < m.fn_names.len() {
+        let mir_fid = next_fn
+        next_fn += 1
+        var fname = m.fn_names[mir_fid]
+        if str.eq(fname, "tas_main") { fname = "main" }
+        let fid = ast_find_fn(prog, fname)
+        if fid < 0 { continue }
+        m.fn_flags[mir_fid] = 0
         let entry_b = mir_blk_new(mut m, mir_fid)
         let rk = prog.fn_ret_ty_kind[fid]
         let rid = prog.fn_ret_ty_id[fid]
@@ -3672,7 +3708,6 @@ pub fn lower_program_to_mir_opts(prog: AstProgram, glitchless: bool) -> MirModul
                 let _r = mir_ret(mut m, ctx.cur_blk, -1)
             }
         }
-        fid += 1
     }
 
     m.orig_inst_cnt = m.inst_op.len()

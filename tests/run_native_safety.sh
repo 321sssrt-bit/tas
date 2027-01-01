@@ -51,6 +51,10 @@ bad 'expected str' 'test "map" { var m = StrMap.new(); m.insert(1, 2) }'
 bad 'expected i64' 'test "intrinsic" { let x = __tas_load_i64("a") }'
 bad 'undefined function' 'test "intrinsic" { __tas_unknown() }'
 bad 'undefined function' 'fn main() -> i64 { 0 } test "unused" { missing() }'
+bad 'mut argument mismatch' 'test "cursor" { var p = 0; let b = Bytes.new(); std.json.skip_ws(b, p) }'
+bad 'expected str' 'test "pattern" { let r = std.regex.compile(3) }'
+bad 'expected 2 arguments' 'test "arity" { let s = std.fmt.hex(0) }'
+bad 'undefined function' 'test "private" { let n = std.bigint.base() }'
 echo '  PASS  type diagnostics on build, check and test'
 
 bounds() {
@@ -72,6 +76,74 @@ bounds 'var v = StrVec.with_capacity(4); v.push("ok")' '"x"'
 bounds 'var v = Bytes.zeroed(1)' 42
 echo '  PASS  32 native out-of-bounds traps'
 
+# The limit may be stale, inclusive, or paired with a negative start.
+for body in \
+    'for i in 0..=v.len() { v[i] = 0 }' \
+    'for i in -1..v.len() { let unused = v[i] }' \
+    'for i in 0..v.len() { let unused = v.pop(); v[i] = 1 }' \
+    'let n = v.len(); let last = v.pop(); for i in 0..n { let unused = v[i] }' \
+    'for i in 0..v.len() { let unused = v[i + 1] }'; do
+    printf 'fn main() -> i64 { var v = Vec.zeroed(3); %s; 0 }\n' "$body" >"$src"
+    "$tas" build --no-pe "$src" -o "$exe"
+    reject 'index out of bounds' "$exe"
+done
+echo '  PASS  counted-loop bounds after mutation and at both endpoints'
+
+bad 'mut argument mismatch' 'fn main() -> i64 { var b = Bytes.zeroed(32); std.crypto.sha256_into(b, b); 0 }'
+for size in 31 33; do
+    printf 'fn main() -> i64 { var b = Bytes.zeroed(%s); std.crypto.sha256_into(b, mut b); 0 }\n' "$size" >"$src"
+    "$tas" build --no-pe "$src" -o "$exe"
+    reject 'index out of bounds' "$exe"
+done
+
+# Legacy file I/O and JSON documents work without any of the seven extra files.
+mkdir "$tmp/minimal"
+cp stdlib/rt_*.tas stdlib/stdlib.tas stdlib/std_json.tas "$tmp/minimal/"
+cat >"$src" <<'TAS'
+struct Date { custom: i64 }
+fn main() -> i64 {
+    let d: Date = Date { custom: 42 }
+    let doc = std.json.parse("[]")
+    assert(doc.is_valid())
+    assert(std.io.file_exists(args.str(0)))
+    assert_eq(d.custom, 42)
+    0
+}
+TAS
+"$tas" build --no-pe --stdlib "$tmp/minimal/stdlib.tas" "$src" -o "$exe"
+"$exe" "$src"
+cat >"$src" <<'TAS'
+fn main() -> i64 {
+    var b = Bytes.new()
+    b.push(33)
+    assert(std.io.read_line_bytes(mut b))
+    assert(str.from_bytes(b) == "!foo")
+    assert(std.io.read_line() == "bar")
+    var blank = Bytes.new()
+    assert(std.io.read_line_bytes(mut blank))
+    assert_eq(blank.len(), 0)
+    let rest = std.io.read_stdin()
+    assert(str.from_bytes(rest) == "baz\r")
+    assert(!std.io.read_line_bytes(mut b))
+    assert(std.io.read_line() == "")
+    0
+}
+TAS
+"$tas" build "$src" -o "$exe"
+printf 'foo\r\nbar\n\nbaz\r' | "$exe"
+echo '  PASS  lazy v5 modules and stdin line, CRLF, empty line, remainder and EOF'
+
+# Explicit imports, including unused function bodies, must still typecheck.
+printf 'use "child.tas"\nfn main() -> i64 { 0 }\n' >"$src"
+printf 'fn dead() -> i64 { "wrong" }\n' >"$tmp/child.tas"
+reject 'return' "$tas" build --no-pe "$src" -o "$exe"
+printf 'fn dead() -> i64 { std.hash.crc32c(Bytes.new()) }\n' >"$tmp/child.tas"
+"$tas" build --no-pe "$src" -o "$exe"
+printf 'fn main() -> i64 { 0 }\n' >"$tmp/empty.tas"
+"$tas" build --no-pe "$tmp/empty.tas" -o "$tmp/empty"
+cmp "$exe" "$tmp/empty"
+echo '  PASS  transitive stdlib imports, dead function checking and stripping'
+
 cat >"$src" <<'TAS'
 fn main() -> i64 {
     let x = args.i64(0)
@@ -82,6 +154,16 @@ fn main() -> i64 {
     assert_eq(x ^ ushr(-y, 63), 43)
     assert_eq(x ^ ushr(y, 64), 16426)
     assert_eq(x ^ ushr(y, 77), 40)
+    let wide = (x << 32) + y
+    assert_eq(ushr(wide, 4) & 4294967295, 2684355584)
+    assert_eq(ushr(wide, 32) & 4294967295, 42)
+    assert_eq(ushr(wide & 4294967295, 4) & 4294967295, 1024)
+    assert_eq((x - (y << 1)) & 4294967295, 4294934570)
+    assert_eq(x + (-y >> 13), 40)
+    assert_eq((x ^ ushr(wide, 4)) & 4294967295, 2684355626)
+    var b = Bytes.zeroed(1)
+    if (x == 42 || b[-1] == 1) && !(y == 0 && b[1] == 1) { b[0] = 7 }
+    assert_eq(b[0], 7)
     0
 }
 TAS

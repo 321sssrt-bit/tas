@@ -1228,31 +1228,24 @@ pub fn mir_opt_peephole_fn(mut m: MirModule, fid: i64, allow_fma: bool) -> i64 {
                 bb = tmp
             }
 
-            // Fold the shifted operand only. DCE keeps the LSR if another use needs it.
-            if op == MIR_OP_XOR() && bb >= 0 && m.inst_op[bb] == MIR_OP_LSR() &&
-               mir_is_const(m, m.inst_b[bb]) {
-                m.inst_op[id] = MIR_OP_XOR_LSR()
-                m.inst_b[id] = m.inst_a[bb]
-                m.inst_c[id] = m.inst_a[m.inst_b[bb]] & 63
-                changed += 1
-            }
-
+            // Loop depths are assigned after peephole. Restrict contraction
+            // to this block so outer products never sink into inner loops.
             // ADD(x, MUL(y, z)) -> MADD(y, z, x) (skip when MUL is 1-cycle shifted ADD *3/*5/*9!)
-            if op == MIR_OP_ADD() && bb >= 0 && m.inst_op[bb] == MIR_OP_MUL() &&
+            if op == MIR_OP_ADD() && bb >= 0 && m.inst_op[bb] == MIR_OP_MUL() && m.inst_blk[bb] == b &&
                !(mir_is_const(m, m.inst_b[bb]) && (m.inst_a[m.inst_b[bb]] == 3 || m.inst_a[m.inst_b[bb]] == 5 || m.inst_a[m.inst_b[bb]] == 9)) {
                 m.inst_op[id] = MIR_OP_MADD()
                 m.inst_a[id] = m.inst_a[bb]
                 m.inst_b[id] = m.inst_b[bb]
                 m.inst_c[id] = a
                 changed += 1
-            } else if op == MIR_OP_ADD() && a >= 0 && m.inst_op[a] == MIR_OP_MUL() &&
+            } else if op == MIR_OP_ADD() && a >= 0 && m.inst_op[a] == MIR_OP_MUL() && m.inst_blk[a] == b &&
                       !(mir_is_const(m, m.inst_b[a]) && (m.inst_a[m.inst_b[a]] == 3 || m.inst_a[m.inst_b[a]] == 5 || m.inst_a[m.inst_b[a]] == 9)) {
                 m.inst_op[id] = MIR_OP_MADD()
                 m.inst_a[id] = m.inst_a[a]
                 m.inst_b[id] = m.inst_b[a]
                 m.inst_c[id] = bb
                 changed += 1
-            } else if op == MIR_OP_SUB() && bb >= 0 && m.inst_op[bb] == MIR_OP_MUL() {
+            } else if op == MIR_OP_SUB() && bb >= 0 && m.inst_op[bb] == MIR_OP_MUL() && m.inst_blk[bb] == b {
                 // SUB(x, MUL(y, z)) -> MSUB(y, z, x)
                 m.inst_op[id] = MIR_OP_MSUB()
                 m.inst_a[id] = m.inst_a[bb]
@@ -1631,14 +1624,16 @@ pub fn mir_analyze_loops_and_licm_fn(mut m: MirModule, fid: i64) -> i64 {
 
         if !is_irreducible && outside_cnt == 1 && pre >= b0 && pre < hdr &&
            m.blk_succ0[pre] == hdr && m.blk_succ1[pre] == -1 {
-            // Single O(loop_insts) scan to collect up to 4 non-foldable CONST_I64s inside call-free loops
+            // Regalloc assigns call-crossing intervals to x19..x28. Limit pressure across calls.
             var hoist_consts = Vec.new()
-            if !has_call {
+            var budget: i64 = 4
+            if has_call { budget = 2 }
+            if m.blk_tail[pre] >= 0 {
                 bi = hi
-                while bi < bn && hoist_consts.len() < 4 {
+                while bi < bn && hoist_consts.len() < budget {
                     if in_loop[bi] != 0 {
                         var uid = m.blk_head[b0 + bi]
-                        while uid != -1 && hoist_consts.len() < 4 {
+                        while uid != -1 && hoist_consts.len() < budget {
                             let uop = m.inst_op[uid]
                             var cand: i64 = -1
                             if uop == MIR_OP_STORE8_IDX() || uop == MIR_OP_STORE32_IDX() ||
@@ -1662,7 +1657,7 @@ pub fn mir_analyze_loops_and_licm_fn(mut m: MirModule, fid: i64) -> i64 {
                                       uop == MIR_OP_STORE32() || uop == MIR_OP_STORE64() {
                                 if mir_is_const(m, m.inst_b[uid]) { cand = m.inst_b[uid] }
                             }
-                            if cand >= 0 {
+                            if cand >= 0 && (!has_call || m.inst_a[cand] > 65535 || m.inst_a[cand] < -65536) {
                                 let cb_c = m.inst_blk[cand]
                                 if cb_c >= b0 && cb_c < b0 + bn && in_loop[cb_c - b0] != 0 {
                                     var dup = false
@@ -1675,10 +1670,11 @@ pub fn mir_analyze_loops_and_licm_fn(mut m: MirModule, fid: i64) -> i64 {
                                 }
                             }
                             // Also check 2nd const operand on MADD/MSUB (e.g. LCG mul + add consts!)
-                            if (uop == MIR_OP_MADD() || uop == MIR_OP_MSUB()) && hoist_consts.len() < 4 && mir_is_const(m, m.inst_b[uid]) {
+                            if (uop == MIR_OP_MADD() || uop == MIR_OP_MSUB()) && hoist_consts.len() < budget && mir_is_const(m, m.inst_b[uid]) {
                                 let cand2 = m.inst_b[uid]
                                 let cb2 = m.inst_blk[cand2]
-                                if cb2 >= b0 && cb2 < b0 + bn && in_loop[cb2 - b0] != 0 {
+                                if cb2 >= b0 && cb2 < b0 + bn && in_loop[cb2 - b0] != 0 &&
+                                   (!has_call || m.inst_a[cand2] > 65535 || m.inst_a[cand2] < -65536) {
                                     var dup = false
                                     var hk: i64 = 0
                                     while hk < hoist_consts.len() {
@@ -1733,7 +1729,8 @@ pub fn mir_analyze_loops_and_licm_fn(mut m: MirModule, fid: i64) -> i64 {
                                 let lb_op = m.inst_op[lbase]
                                 if lb_op == MIR_OP_ALLOCA() && loff >= 0 && loff + 8 <= m.inst_a[lbase] {
                                     is_inv_load = true
-                                } else if lb_op == MIR_OP_PARAM() && m.inst_ty[lbase] == MIR_TY_PTR() && loff == 0 {
+                                } else if lb_op == MIR_OP_PARAM() && m.inst_ty[lbase] == MIR_TY_PTR() &&
+                                          (loff == 0 || (m.inst_flags[cur] & MIR_FL_CONTAINER_LEN()) != 0) {
                                     is_inv_load = true
                                 }
                             }
@@ -2121,7 +2118,7 @@ pub fn mir_op_safe_speculate(m: MirModule, id: i64) -> bool {
     if op == MIR_OP_CONST_I64() || op == MIR_OP_COPY() ||
        op == MIR_OP_ADD() || op == MIR_OP_SUB() || op == MIR_OP_MUL() ||
        op == MIR_OP_MADD() || op == MIR_OP_MSUB() || op == MIR_OP_UMULH() || op == MIR_OP_SMULH() ||
-       op == MIR_OP_AND() || op == MIR_OP_OR() || op == MIR_OP_XOR() || op == MIR_OP_XOR_LSR() ||
+       op == MIR_OP_AND() || op == MIR_OP_OR() || op == MIR_OP_XOR() ||
        op == MIR_OP_SHL() || op == MIR_OP_LSR() || op == MIR_OP_ASR() ||
        op == MIR_OP_NEG() || op == MIR_OP_NOT() || op == MIR_OP_CMP() ||
        op == MIR_OP_CLZ() || op == MIR_OP_CTZ() || op == MIR_OP_RBIT() ||
@@ -2545,7 +2542,8 @@ pub fn mir_opt_local_cse_fn(mut m: MirModule, fid: i64) -> i64 {
                             if is_heap_idx && sop == MIR_OP_LOAD64() {
                                 let sb = m.inst_a[sid]
                                 if sb >= 0 && (m.inst_op[sb] == MIR_OP_ALLOCA() ||
-                                   (m.inst_op[sb] == MIR_OP_PARAM() && m.inst_ty[sb] == MIR_TY_PTR() && m.inst_b[sid] == 0)) {
+                                   (m.inst_op[sb] == MIR_OP_PARAM() && m.inst_ty[sb] == MIR_TY_PTR() &&
+                                    (m.inst_b[sid] == 0 || (m.inst_flags[sid] & MIR_FL_CONTAINER_LEN()) != 0))) {
                                     keep = true
                                 }
                             }
@@ -2719,7 +2717,7 @@ pub fn mir_opt_unroll4_fn(mut m: MirModule, fid: i64) -> i64 {
                         let op = m.inst_op[cur]
                         if (op == MIR_OP_STORE8_IDX() || op == MIR_OP_STORE32_IDX() || op == MIR_OP_STORE64_IDX()) && st_id == -1 {
                             st_id = cur
-                        } else if op == MIR_OP_ADD() && add_id == -1 {
+                        } else if op == MIR_OP_ADD() && add_id == -1 && (m.inst_flags[cur] & MIR_FL_WORD()) == 0 {
                             add_id = cur
                         } else {
                             body_ok = false
@@ -2954,6 +2952,125 @@ pub fn mir_opt_inline_leaves_fn(mut m: MirModule, fid: i64, can_inline: Vec[i64]
     inlined
 }
 
+// After LICM and CSE, identical SSA lengths prove that no intervening
+// mutation could change the bound. Require the guard and the increment
+// to be dominated by the strict signed comparison's true edge. Starting
+// nonnegative and adding exactly 1 below INT64_MAX cannot wrap.
+fn mir_counted_bounds(mut m: MirModule, fid: i64) {
+    let start = m.fn_blk_start[fid]
+    let count = m.fn_blk_count[fid]
+    if count < 3 { return }
+    var preds = Vec.zeroed(count)
+    for b in start..(start + count) {
+        let t = m.blk_succ0[b]
+        let f = m.blk_succ1[b]
+        if t >= 0 { preds[t - start] = preds[t - start] + 1 }
+        if f >= 0 { preds[f - start] = preds[f - start] + 1 }
+    }
+    for hdr in start..(start + count) {
+        let term = m.blk_tail[hdr]
+        if term < 0 || m.inst_op[term] != MIR_OP_BR_CMP() || m.extra[m.inst_c[term]] != MIR_CMP_SLT() { continue }
+        let iv = m.inst_a[term]
+        let length = m.inst_b[term]
+        let body = m.blk_succ0[hdr]
+        if body <= hdr || preds[body - start] != 1 || m.inst_op[length] != MIR_OP_LOAD64() ||
+           m.inst_op[iv] != MIR_OP_PHI() || m.inst_blk[iv] != hdr { continue }
+        let off = m.inst_a[iv]
+        if m.extra[off] != 2 || preds[hdr - start] != 2 { continue }
+        var init = m.extra[off + 2]
+        var next = m.extra[off + 4]
+        if !mir_is_const(m, init) {
+            init = m.extra[off + 4]
+            next = m.extra[off + 2]
+        }
+        if !mir_is_const(m, init) || m.inst_a[init] < 0 || next < 0 || m.inst_op[next] != MIR_OP_ADD() ||
+           m.inst_a[next] != iv || !mir_is_const(m, m.inst_b[next]) || m.inst_a[m.inst_b[next]] != 1 { continue }
+        let step = m.inst_blk[next]
+        if step != body && (step <= body || m.blk_succ0[body] != step || preds[step - start] != 1) { continue }
+        var id = m.blk_head[body]
+        while id >= 0 {
+            let following = m.inst_next[id]
+            if m.inst_op[id] == MIR_OP_BOUNDS() && m.inst_a[id] == iv && m.inst_b[id] == length {
+                mir_unlink(mut m, id)
+            }
+            id = following
+        }
+    }
+}
+
+fn mir_const_shift(m: MirModule, v: i64) -> bool {
+    if v < 0 { return false }
+    let op = m.inst_op[v]
+    (op == MIR_OP_SHL() || op == MIR_OP_ASR() || op == MIR_OP_LSR()) && mir_is_const(m, m.inst_b[v])
+}
+
+fn mir_zero_extended_word(m: MirModule, v: i64) -> bool {
+    let op = m.inst_op[v]
+    if (m.inst_flags[v] & MIR_FL_WORD()) != 0 { return true }
+    if op == MIR_OP_AND() && mir_is_const(m, m.inst_b[v]) { return ushr(m.inst_a[m.inst_b[v]], 32) == 0 }
+    op == MIR_OP_LOAD8_U() || op == MIR_OP_LOAD16_U() || op == MIR_OP_LOAD32_U() ||
+    op == MIR_OP_LOAD8_IDX() || op == MIR_OP_LOAD32_IDX()
+}
+
+// Rewrite the consumer, leaving shared full-width producers intact for DCE.
+// Run after CSE / address folding so word and full-width adds cannot alias.
+fn mir_fold_word(mut m: MirModule, id: i64, src: i64) {
+    let op = m.inst_op[src]
+    let rhs = m.inst_b[src]
+    let c = m.inst_c[src]
+    if op == MIR_OP_LSR() {
+        // A W shift discards input bits 32..63 and masks the count to five
+        // bits. Only use it when both changes are proven harmless.
+        if !mir_is_const(m, rhs) { return }
+    } else if op == MIR_OP_ALU_SHIFT() {
+        if (c & 63) >= 32 || ((c & 192) != 0 && !mir_zero_extended_word(m, rhs)) { return }
+    } else if op == MIR_OP_AND() {
+        if mir_is_const(m, rhs) && (m.inst_a[rhs] & (m.inst_a[rhs] + 1)) == 0 { return }
+    } else if op != MIR_OP_ADD() && op != MIR_OP_SUB() && op != MIR_OP_MUL() &&
+              op != MIR_OP_XOR() && op != MIR_OP_OR() && op != MIR_OP_MADD() && op != MIR_OP_MSUB() {
+        return
+    }
+    m.inst_op[id] = op
+    m.inst_a[id] = m.inst_a[src]
+    m.inst_b[id] = rhs
+    m.inst_c[id] = c
+    // ASR of a zero-extended input becomes LSR in W mode.
+    if op == MIR_OP_ALU_SHIFT() && (c & 192) == 128 { m.inst_c[id] = c - 64 }
+    m.inst_flags[id] = m.inst_flags[id] | MIR_FL_WORD()
+}
+
+fn mir_fold_alu_fn(mut m: MirModule, fid: i64) {
+    let start = m.fn_blk_start[fid]
+    for block in start..(start + m.fn_blk_count[fid]) {
+        var id = m.blk_head[block]
+        while id >= 0 {
+            let op = m.inst_op[id]
+            let a = m.inst_a[id]
+            let b = m.inst_b[id]
+            if op == MIR_OP_ADD() || op == MIR_OP_SUB() || op == MIR_OP_XOR() {
+                var shift = b
+                var other = a
+                if op != MIR_OP_SUB() && !mir_const_shift(m, b) && mir_const_shift(m, a) {
+                    shift = a
+                    other = b
+                }
+                if mir_const_shift(m, shift) && m.inst_blk[shift] == block && (m.inst_flags[shift] & MIR_FL_WORD()) == 0 {
+                    var kind: i64 = 0
+                    if m.inst_op[shift] == MIR_OP_LSR() { kind = 1 }
+                    if m.inst_op[shift] == MIR_OP_ASR() { kind = 2 }
+                    m.inst_op[id] = MIR_OP_ALU_SHIFT()
+                    m.inst_a[id] = other
+                    m.inst_b[id] = m.inst_a[shift]
+                    m.inst_c[id] = (op << 8) | (kind << 6) | (m.inst_a[m.inst_b[shift]] & 63)
+                }
+            } else if op == MIR_OP_AND() && mir_is_const(m, b) && m.inst_a[b] == 4294967295 && m.inst_blk[a] == block {
+                mir_fold_word(mut m, id, a)
+            }
+            id = m.inst_next[id]
+        }
+    }
+}
+
 // Run the full MIR optimization pipeline on all defined functions.
 // Under `glitchless == true`, FP contraction (`FMADD`/`FMSUB`) is disabled for strict IEEE-754 parity.
 pub fn mir_optimize_module_opts(mut m: MirModule, glitchless: bool) {
@@ -3005,6 +3122,8 @@ pub fn mir_optimize_module_opts(mut m: MirModule, glitchless: bool) {
             let _h = mir_analyze_loops_and_licm_fn(mut m, fid)
             let _md = mir_opt_magic_div_fn(mut m, fid)
             let _cse = mir_opt_local_cse_fn(mut m, fid)
+            mir_counted_bounds(mut m, fid)
+            mir_fold_alu_fn(mut m, fid)
             let _d1 = mir_opt_dce_fn(mut m, fid)
             let u4 = mir_opt_unroll4_fn(mut m, fid)
             if u4 > 0 {
@@ -3023,6 +3142,7 @@ pub fn mir_optimize_module_opts(mut m: MirModule, glitchless: bool) {
             let _p = mir_opt_peephole_fn(mut m, fid, allow_fma)
             let _md = mir_opt_magic_div_fn(mut m, fid)
             let _cse = mir_opt_local_cse_fn(mut m, fid)
+            mir_fold_alu_fn(mut m, fid)
             let _d1 = mir_opt_dce_fn(mut m, fid)
         }
         fid += 1

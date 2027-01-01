@@ -70,8 +70,6 @@ run_native_tests() {
     TMPDIR="$(mktemp -d /tmp/tas_native_tests_XXXXXX)"
     trap 'rm -rf "$TMPDIR"' EXIT
 
-    echo "=== Running all 6 native test suites + backend smoke test under PATH=/nonexistent ==="
-
     local suites=(
         "tests/core_tests.tas"
         "tests/perturbed_tests.tas"
@@ -79,15 +77,22 @@ run_native_tests() {
         "tests/stdlib_tests.tas"
         "tests/stage0_ext_tests.tas"
         "tests/native_f64_tests.tas"
+        "tests/test_io_fmt_date_csv.tas"
+        "tests/test_regex_bigint_json.tas"
     )
 
+    echo "=== Running all ${#suites[@]} native test suites + backend smoke test under PATH=/nonexistent ==="
     for suite in "${suites[@]}"; do
         local base
         base="$(basename "$suite" .tas)"
         local bin="$TMPDIR/${base}_native"
         echo "--- Native test suite: $suite ---"
         env PATH=/nonexistent "$STAGE2" test "$suite" -o "$bin"
-        env PATH=/nonexistent "$bin"
+        if [[ "$suite" == tests/test_io_fmt_date_csv.tas ]]; then
+            (cd "$TMPDIR" && env PATH=/nonexistent "$bin")
+        else
+            env PATH=/nonexistent "$bin"
+        fi
     done
 
     echo "--- Native backend smoke test: compiler/backend_smoke_test.tas ---"

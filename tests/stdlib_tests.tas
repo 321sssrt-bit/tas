@@ -70,16 +70,22 @@ test "crc32c RFC 3720 & boundary length vectors (0..8192)" {
 
 test "sha256_bytes matches every hex digit including padding boundaries" {
     let digits = "0123456789abcdef"
+    var dst = Bytes.zeroed(32)
     for n in 0..=128 {
         let input = make_pat_bytes(n)
         let raw = std.crypto.sha256_bytes(input)
+        std.crypto.sha256_into(input, mut dst)
         let hex = std.crypto.sha256_hex(input)
         assert_eq(raw.len(), 32)
         for i in 0..32 {
+            assert_eq(dst[i], raw[i])
             assert_eq(digits.byte_at(ushr(raw[i], 4)), hex.byte_at(2 * i))
             assert_eq(digits.byte_at(raw[i] & 15), hex.byte_at(2 * i + 1))
         }
     }
+    let expected = std.crypto.sha256_bytes(dst)
+    std.crypto.sha256_into(dst, mut dst)
+    for i in 0..32 { assert_eq(dst[i], expected[i]) }
 }
 
 test "sha256 FIPS 180-4 & boundary length vectors (0..8192)" {

@@ -2324,6 +2324,10 @@ static const char *TAS_C_STD_SHA256_PREAMBLE =
     "    _tas_sha256_blocks(st, tail, pblk);\n"
     "    for (int i = 0; i < 32; i++) out[i] = (uint8_t)(st[i/4] >> (24 - 8*(i%4)));\n"
     "}\n"
+    "static __attribute__((unused)) void tas_sha256_into(TasVecU8 src, TasVecU8 dst) {\n"
+    "    if (dst.len != 32 || !dst.data) { fprintf(stderr, \"tas: index out of bounds\\n\"); exit(1); }\n"
+    "    _tas_sha256_digest(src, dst.data);\n"
+    "}\n"
     "static __attribute__((unused)) TasVecU8 tas_sha256_bytes(TasVecU8 b) {\n"
     "    TasVecU8 out = tas_vec_u8_new(32);\n"
     "    _tas_sha256_digest(b, out.data);\n"
@@ -4199,6 +4203,7 @@ static TasType infer_expr_type(CgCtx *ctx, const TasExpr *e) {
             } else if (is_std_mod_expr(recv, "hash")) {
                 return (TasType){ TAS_TY_I64, NULL };
             } else if (is_std_mod_expr(recv, "crypto")) {
+                if (strcmp(meth, "sha256_into") == 0) return (TasType){ TAS_TY_VOID, NULL };
                 if (strcmp(meth, "sha256_bytes") == 0) return (TasType){ TAS_TY_BYTES, NULL };
                 if (strcmp(meth, "sha256_hex") == 0) return (TasType){ TAS_TY_STR, NULL };
             } else if (is_std_mod_expr(recv, "encoding")) {
@@ -4639,6 +4644,24 @@ static void emit_ast_expr(CgCtx *ctx, const TasExpr *e) {
             }
             if (is_std_mod_expr(recv, "hash") && strcmp(meth, "crc32c") == 0 && e->u.method_call.arg_count > 0) {
                 emit_bytes_arg_call(ctx, "tas_crc32c", "int64_t", e->u.method_call.args[0].expr);
+                break;
+            }
+            if (is_std_mod_expr(recv, "crypto") && strcmp(meth, "sha256_into") == 0 && e->u.method_call.arg_count == 2) {
+                const TasExpr *src = e->u.method_call.args[0].expr;
+                const TasExpr *dst = e->u.method_call.args[1].expr;
+                CgVar *sv = src->kind == TAS_EXPR_VAR ? cg_lookup(ctx, src->u.var_name) : NULL;
+                CgVar *dv = dst->kind == TAS_EXPR_VAR ? cg_lookup(ctx, dst->u.var_name) : NULL;
+                int id = ctx->tmp_id++;
+                sb_printf(sb, "({ TasVecU8 _src_%d = ", id);
+                if (sv && sv->is_mut_param) sb_putc(sb, '*');
+                emit_ast_expr(ctx, src);
+                sb_printf(sb, "; tas_sha256_into(_src_%d, ", id);
+                if (dv && dv->is_mut_param) sb_putc(sb, '*');
+                emit_ast_expr(ctx, dst);
+                sb_puts(sb, "); ");
+                if (src->kind != TAS_EXPR_VAR && src->kind != TAS_EXPR_FIELD)
+                    sb_printf(sb, "tas_vec_u8_free(&_src_%d); ", id);
+                sb_puts(sb, "})");
                 break;
             }
             if (is_std_mod_expr(recv, "crypto") && strcmp(meth, "sha256_bytes") == 0 && e->u.method_call.arg_count > 0) {

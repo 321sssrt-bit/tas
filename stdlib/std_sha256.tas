@@ -1,4 +1,4 @@
-// TAS Route B — std.crypto.sha256_hex / sha256_bytes (FIPS 180-4, Pipelined ARMv8 Crypto SHA-256)
+// TAS Route B — std.crypto.sha256_hex / sha256_bytes / sha256_into (FIPS 180-4, Pipelined ARMv8 Crypto SHA-256)
 //
 // BSS offsets used:
 //   [488]        tables_inited bitmask (bit 0 = SHA256_K initialized)
@@ -272,6 +272,16 @@ fn sha256_digest(b: RtBytes, st: i64) {
         __tas_store_u8(tail + tlen - 1 - i, ushr(bits, i * 8) & 255)
     }
     sha256_blocks(st, tail, pblk, kbase)
+}
+
+// Finalize through stack storage so src and dst may be the same buffer.
+// Validate the logical size before writing either half of the digest.
+pub fn __tas_sha256_into(src: RtBytes, mut dst: RtBytes) {
+    if dst.len != 32 || dst.data == 0 { __tas_trap_bounds() }
+    let state = __tas_alloca(32)
+    sha256_digest(src, state)
+    __tas_vstore(dst.data, __tas_vrev32_16b(__tas_vload(state)))
+    __tas_vstore(dst.data + 16, __tas_vrev32_16b(__tas_vload(state + 16)))
 }
 
 pub fn __tas_sha256_bytes(b: RtBytes) -> RtBytes {

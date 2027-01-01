@@ -1,0 +1,203 @@
+// TAS v5 Standard Library — std.fmt (integer/float/hex formatting & string parsing/splitting)
+
+fn std_fmt_is_ws(c: i64) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+pub fn std_fmt_parse_i64_bytes(b: Bytes, start: i64, end: i64) -> i64 {
+    let n = b.len()
+    var hi = end
+    if hi > n { hi = n }
+    var i = start
+    if i < 0 { i = 0 }
+    while i < hi && std_fmt_is_ws(b[i]) {
+        i += 1
+    }
+    var neg = false
+    if i < hi && b[i] == 45 {
+        neg = true
+        i += 1
+    } else if i < hi && b[i] == 43 {
+        i += 1
+    }
+    var acc: i64 = 0
+    while i < hi {
+        let c = b[i]
+        if c < 48 || c > 57 { break }
+        acc = acc * 10 + (c - 48)
+        i += 1
+    }
+    if neg { return 0 - acc }
+    acc
+}
+
+pub fn std_fmt_parse_i64(s: str) -> i64 {
+    let n = s.len()
+    var i: i64 = 0
+    while i < n && std_fmt_is_ws(s.byte_at(i)) {
+        i += 1
+    }
+    var neg = false
+    if i < n && s.byte_at(i) == 45 {
+        neg = true
+        i += 1
+    } else if i < n && s.byte_at(i) == 43 {
+        i += 1
+    }
+    var acc: i64 = 0
+    while i < n {
+        let c = s.byte_at(i)
+        if c < 48 || c > 57 { break }
+        acc = acc * 10 + (c - 48)
+        i += 1
+    }
+    if neg { return 0 - acc }
+    acc
+}
+
+pub fn std_fmt_push_i64(mut out: Bytes, x: i64) {
+    let tmp = __tas_alloca(32)
+    var neg = false
+    var u: i64 = x
+    if x < 0 {
+        neg = true
+        u = 0 - x
+    }
+    var n: i64 = 0
+    if u == 0 {
+        __tas_store_u8(tmp, 48)
+        n = 1
+    } else {
+        while u != 0 {
+            let q = udiv(u, 10)
+            let r = u - q * 10
+            __tas_store_u8(tmp + n, 48 + r)
+            n += 1
+            u = q
+        }
+    }
+    if neg { out.push(45) }
+    var i = n - 1
+    while i >= 0 {
+        out.push(__tas_load_u8(tmp + i))
+        i -= 1
+    }
+}
+
+pub fn std_fmt_push_hex(mut out: Bytes, x: i64, width: i64) {
+    var w = width
+    if w < 1 { w = 1 }
+    if w > 16 { w = 16 }
+    let digits = "0123456789abcdef"
+    var shift = (w - 1) * 4
+    while shift >= 0 {
+        let nib = ushr(x, shift) & 15
+        out.push(digits.byte_at(nib))
+        shift -= 4
+    }
+}
+
+pub fn std_fmt_hex(x: i64, width: i64) -> str {
+    var w = width
+    if w < 1 { w = 1 }
+    if w > 16 { w = 16 }
+    var b = Bytes.with_capacity(w)
+    std_fmt_push_hex(mut b, x, w)
+    str.from_bytes(b)
+}
+
+pub fn std_fmt_push_f64_fixed(mut out: Bytes, x0: f64, digits: i64) {
+    var d = digits
+    if d < 0 { d = 0 }
+    if d > 15 { d = 15 }
+    var x = x0
+    if x < 0.0 {
+        out.push(45)
+        x = -x
+    }
+    var scale: i64 = 1
+    var k: i64 = 0
+    while k < d {
+        scale *= 10
+        k += 1
+    }
+    var ipart = x as i64
+    let frac = x - (ipart as f64)
+    var fpart = (frac * (scale as f64) + 0.5) as i64
+    if fpart >= scale {
+        fpart -= scale
+        ipart += 1
+    }
+    std_fmt_push_i64(mut out, ipart)
+    if d > 0 {
+        out.push(46)
+        let tmp = __tas_alloca(24)
+        var u = fpart
+        var i = d - 1
+        while i >= 0 {
+            let q = u / 10
+            let r = u - q * 10
+            __tas_store_u8(tmp + i, 48 + r)
+            u = q
+            i -= 1
+        }
+        var j: i64 = 0
+        while j < d {
+            out.push(__tas_load_u8(tmp + j))
+            j += 1
+        }
+    }
+}
+
+pub fn std_fmt_f64_fixed(x: f64, digits: i64) -> str {
+    var b = Bytes.with_capacity(32)
+    std_fmt_push_f64_fixed(mut b, x, digits)
+    str.from_bytes(b)
+}
+
+pub fn std_fmt_trim(s: str) -> str {
+    let n = s.len()
+    var lo: i64 = 0
+    while lo < n && std_fmt_is_ws(s.byte_at(lo)) {
+        lo += 1
+    }
+    var hi = n
+    while hi > lo && std_fmt_is_ws(s.byte_at(hi - 1)) {
+        hi -= 1
+    }
+    str.slice(s, lo, hi)
+}
+
+pub fn std_fmt_split_ws(s: str) -> StrVec {
+    var out = StrVec.new()
+    let n = s.len()
+    var i: i64 = 0
+    while i < n {
+        while i < n && std_fmt_is_ws(s.byte_at(i)) {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !std_fmt_is_ws(s.byte_at(i)) {
+            i += 1
+        }
+        out.push(str.slice(s, start, i))
+    }
+    out
+}
+
+pub fn std_fmt_split_byte(s: str, sep: i64) -> StrVec {
+    var out = StrVec.new()
+    let n = s.len()
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        if s.byte_at(i) == sep {
+            out.push(str.slice(s, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(str.slice(s, start, n))
+    out
+}

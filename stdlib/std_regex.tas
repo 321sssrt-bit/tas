@@ -1,0 +1,563 @@
+// TAS stdlib — General-purpose compiled regular expression engine (Glushkov NFA)
+//
+// Supported syntax:
+//   literals, escapes (\. \+ \* \? \\ \( \) \[ \] \| \- \n \r \t \d \D \w \W \s \S),
+//   wildcard (.), char classes ([a-zA-Z0-9._%+-], [^...]),
+//   quantifiers (*, +, ?), alternation (|), grouping ((...), (?:...)).
+//
+// Compiled representation is a single flat Vec[i64] (auto-dropped, zero leaks):
+//   prog[0]         = 1 (valid) or 0 (invalid / >63 consuming atoms)
+//   prog[1]         = first bitmask
+//   prog[2]         = last bitmask
+//   prog[3]         = (num_atoms << 1) | nullable
+//   prog[4..260]    = accept[0..256] (64-bit bitmask of atoms accepting each byte)
+//   prog[260..260+m]= follow[0..m]   (64-bit bitmask of atoms following atom p)
+
+use "std_map.tas"
+
+struct StdRegexFrag {
+    first: i64,
+    last: i64,
+    nullable: bool,
+}
+
+struct StdRegexParser {
+    pat: str,
+    pos: i64,
+    len: i64,
+    atoms: i64,
+    err: bool,
+}
+
+fn std_regex_is_word(c: i64) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn std_regex_is_space(c: i64) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11
+}
+
+fn std_regex_add_follow(mut follow: Vec[i64], from_mask: i64, to_mask: i64) {
+    var m = from_mask
+    while m != 0 {
+        let p = ctz(m)
+        m = m & (m - 1)
+        follow[p] = follow[p] | to_mask
+    }
+}
+
+fn std_regex_alloc_atom(mut rp: StdRegexParser, mut follow: Vec[i64]) -> i64 {
+    if rp.atoms >= 63 {
+        rp.err = true
+        return -1
+    }
+    let id = rp.atoms
+    rp.atoms += 1
+    follow.push(0)
+    id
+}
+
+fn std_regex_mark_shorthand(mut mask: Bytes, code: i64) {
+    if code == 100 { // \d
+        for c in 48..58 { mask[c] = 1 }
+    } else if code == 68 { // \D
+        for c in 0..256 {
+            if c < 48 || c > 57 { mask[c] = 1 }
+        }
+    } else if code == 119 { // \w
+        for c in 0..256 {
+            if std_regex_is_word(c) { mask[c] = 1 }
+        }
+    } else if code == 87 { // \W
+        for c in 0..256 {
+            if !std_regex_is_word(c) { mask[c] = 1 }
+        }
+    } else if code == 115 { // \s
+        for c in 0..256 {
+            if std_regex_is_space(c) { mask[c] = 1 }
+        }
+    } else if code == 83 { // \S
+        for c in 0..256 {
+            if !std_regex_is_space(c) { mask[c] = 1 }
+        }
+    }
+}
+
+fn std_regex_is_shorthand(c: i64) -> bool {
+    c == 100 || c == 68 || c == 119 || c == 87 || c == 115 || c == 83
+}
+
+fn std_regex_decode_esc(c: i64) -> i64 {
+    if c == 110 { return 10 } // \n
+    if c == 114 { return 13 } // \r
+    if c == 116 { return 9 }  // \t
+    c
+}
+
+fn std_regex_parse_class(mut rp: StdRegexParser, mut accept: Vec[i64], mut follow: Vec[i64]) -> StdRegexFrag {
+    rp.pos += 1 // skip '['
+    var neg = false
+    if rp.pos < rp.len && rp.pat.byte_at(rp.pos) == 94 {
+        neg = true
+        rp.pos += 1
+    }
+    var mask = Bytes.zeroed(256)
+    var first_item = true
+    var closed = false
+    while rp.pos < rp.len {
+        let ch = rp.pat.byte_at(rp.pos)
+        if ch == 93 && !first_item {
+            closed = true
+            rp.pos += 1
+            break
+        }
+        first_item = false
+        if ch == 92 && rp.pos + 1 < rp.len {
+            rp.pos += 1
+            let esc = rp.pat.byte_at(rp.pos)
+            rp.pos += 1
+            if std_regex_is_shorthand(esc) {
+                std_regex_mark_shorthand(mut mask, esc)
+                continue
+            }
+            let c1 = std_regex_decode_esc(esc)
+            if rp.pos + 1 < rp.len && rp.pat.byte_at(rp.pos) == 45 && rp.pat.byte_at(rp.pos + 1) != 93 {
+                rp.pos += 1
+                var c2 = rp.pat.byte_at(rp.pos)
+                rp.pos += 1
+                if c2 == 92 && rp.pos < rp.len {
+                    c2 = std_regex_decode_esc(rp.pat.byte_at(rp.pos))
+                    rp.pos += 1
+                }
+                if c1 <= c2 {
+                    for k in c1..=c2 { mask[k] = 1 }
+                }
+            } else {
+                mask[c1] = 1
+            }
+        } else {
+            let c1 = ch
+            rp.pos += 1
+            if rp.pos + 1 < rp.len && rp.pat.byte_at(rp.pos) == 45 && rp.pat.byte_at(rp.pos + 1) != 93 {
+                rp.pos += 1
+                var c2 = rp.pat.byte_at(rp.pos)
+                rp.pos += 1
+                if c2 == 92 && rp.pos < rp.len {
+                    c2 = std_regex_decode_esc(rp.pat.byte_at(rp.pos))
+                    rp.pos += 1
+                }
+                if c1 <= c2 {
+                    for k in c1..=c2 { mask[k] = 1 }
+                }
+            } else {
+                mask[c1] = 1
+            }
+        }
+    }
+    if !closed { rp.err = true }
+    let id = std_regex_alloc_atom(mut rp, mut follow)
+    if id < 0 { return StdRegexFrag { first: 0, last: 0, nullable: false } }
+    let bit = 1 << id
+    for c in 0..256 {
+        let on = mask[c] != 0
+        if (!neg && on) || (neg && !on) {
+            accept[c] = accept[c] | bit
+        }
+    }
+    StdRegexFrag { first: bit, last: bit, nullable: false }
+}
+
+fn std_regex_parse_atom(mut rp: StdRegexParser, mut accept: Vec[i64], mut follow: Vec[i64]) -> StdRegexFrag {
+    let c = rp.pat.byte_at(rp.pos)
+    if c == 40 { // '('
+        rp.pos += 1
+        if rp.pos + 1 < rp.len && rp.pat.byte_at(rp.pos) == 63 && rp.pat.byte_at(rp.pos + 1) == 58 {
+            rp.pos += 2
+        }
+        let inner = std_regex_parse_alt(mut rp, mut accept, mut follow)
+        if rp.pos < rp.len && rp.pat.byte_at(rp.pos) == 41 {
+            rp.pos += 1
+        } else {
+            rp.err = true
+        }
+        return inner
+    }
+    if c == 91 { // '['
+        return std_regex_parse_class(mut rp, mut accept, mut follow)
+    }
+    if c == 46 { // '.'
+        rp.pos += 1
+        let id = std_regex_alloc_atom(mut rp, mut follow)
+        if id < 0 { return StdRegexFrag { first: 0, last: 0, nullable: false } }
+        let bit = 1 << id
+        for ch in 0..256 {
+            if ch != 10 { accept[ch] = accept[ch] | bit }
+        }
+        return StdRegexFrag { first: bit, last: bit, nullable: false }
+    }
+    if c == 92 && rp.pos + 1 < rp.len { // '\'
+        rp.pos += 1
+        let esc = rp.pat.byte_at(rp.pos)
+        rp.pos += 1
+        let id = std_regex_alloc_atom(mut rp, mut follow)
+        if id < 0 { return StdRegexFrag { first: 0, last: 0, nullable: false } }
+        let bit = 1 << id
+        if std_regex_is_shorthand(esc) {
+            var mask = Bytes.zeroed(256)
+            std_regex_mark_shorthand(mut mask, esc)
+            for ch in 0..256 {
+                if mask[ch] != 0 { accept[ch] = accept[ch] | bit }
+            }
+        } else {
+            let lit = std_regex_decode_esc(esc)
+            accept[lit] = accept[lit] | bit
+        }
+        return StdRegexFrag { first: bit, last: bit, nullable: false }
+    }
+    rp.pos += 1
+    let id = std_regex_alloc_atom(mut rp, mut follow)
+    if id < 0 { return StdRegexFrag { first: 0, last: 0, nullable: false } }
+    let bit = 1 << id
+    accept[c] = accept[c] | bit
+    StdRegexFrag { first: bit, last: bit, nullable: false }
+}
+
+fn std_regex_parse_quant(mut rp: StdRegexParser, mut accept: Vec[i64], mut follow: Vec[i64]) -> StdRegexFrag {
+    var frag = std_regex_parse_atom(mut rp, mut accept, mut follow)
+    while rp.pos < rp.len && !rp.err {
+        let q = rp.pat.byte_at(rp.pos)
+        if q == 43 { // '+'
+            rp.pos += 1
+            std_regex_add_follow(mut follow, frag.last, frag.first)
+        } else if q == 42 { // '*'
+            rp.pos += 1
+            std_regex_add_follow(mut follow, frag.last, frag.first)
+            frag.nullable = true
+        } else if q == 63 { // '?'
+            rp.pos += 1
+            frag.nullable = true
+        } else {
+            break
+        }
+    }
+    frag
+}
+
+fn std_regex_parse_seq(mut rp: StdRegexParser, mut accept: Vec[i64], mut follow: Vec[i64]) -> StdRegexFrag {
+    var has = false
+    var acc = StdRegexFrag { first: 0, last: 0, nullable: true }
+    while rp.pos < rp.len && !rp.err {
+        let c = rp.pat.byte_at(rp.pos)
+        if c == 124 || c == 41 { break }
+        let part = std_regex_parse_quant(mut rp, mut accept, mut follow)
+        if !has {
+            acc = part
+            has = true
+        } else {
+            std_regex_add_follow(mut follow, acc.last, part.first)
+            var nf = acc.first
+            if acc.nullable { nf = nf | part.first }
+            var nl = part.last
+            if part.nullable { nl = nl | acc.last }
+            acc = StdRegexFrag {
+                first: nf,
+                last: nl,
+                nullable: acc.nullable && part.nullable,
+            }
+        }
+    }
+    acc
+}
+
+fn std_regex_parse_alt(mut rp: StdRegexParser, mut accept: Vec[i64], mut follow: Vec[i64]) -> StdRegexFrag {
+    var acc = std_regex_parse_seq(mut rp, mut accept, mut follow)
+    while rp.pos < rp.len && !rp.err && rp.pat.byte_at(rp.pos) == 124 {
+        rp.pos += 1
+        let rhs = std_regex_parse_seq(mut rp, mut accept, mut follow)
+        acc = StdRegexFrag {
+            first: acc.first | rhs.first,
+            last: acc.last | rhs.last,
+            nullable: acc.nullable || rhs.nullable,
+        }
+    }
+    acc
+}
+
+pub fn std_regex_compile(pattern: str) -> Vec[i64] {
+    var accept = Vec.zeroed(256)
+    var follow = Vec.with_capacity(64)
+    var rp = StdRegexParser { pat: pattern, pos: 0, len: pattern.len(), atoms: 0, err: false }
+    let root = std_regex_parse_alt(mut rp, mut accept, mut follow)
+    if rp.err || rp.pos != rp.len {
+        var bad = Vec.with_capacity(4)
+        bad.push(0)
+        return bad
+    }
+    let m = rp.atoms
+    var prog = Vec.with_capacity(260 + m + 512)
+    prog.push(1)
+    prog.push(root.first)
+    prog.push(root.last)
+    var meta = m << 1
+    if root.nullable { meta = meta | 1 }
+    prog.push(meta)
+    for c in 0..256 { prog.push(accept[c]) }
+    for p in 0..m { prog.push(follow[p]) }
+
+    // Attempt bounded unanchored Search DFA construction for non-nullable patterns.
+    // Falls back seamlessly to Glushkov bitmask NFA (prog[0] == 1) if >64 classes or >256 states.
+    if !root.nullable && root.first != 0 {
+        var cls = Vec.zeroed(256)
+        var rep_acc = Vec.with_capacity(64)
+        var acc_to_cls = HashMap.with_capacity(64)
+        var k: i64 = 0
+        var ok = true
+        for c in 0..256 {
+            let a = accept[c]
+            if acc_to_cls.has(a) {
+                cls[c] = acc_to_cls.get(a)
+            } else {
+                if k >= 64 {
+                    ok = false
+                    break
+                }
+                acc_to_cls.insert(a, k)
+                rep_acc.push(a)
+                cls[c] = k
+                k += 1
+            }
+        }
+        if ok && k > 0 {
+            var masks = Vec.with_capacity(64)
+            var mask_to_id = HashMap.with_capacity(128)
+            var trans = Vec.with_capacity(64 * k)
+            masks.push(0)
+            mask_to_id.insert(0, 0)
+            var s: i64 = 0
+            while s < masks.len() && ok {
+                let sm = masks[s]
+                let base_m = sm | root.first
+                for c in 0..k {
+                    let hit = base_m & rep_acc[c]
+                    if (hit & root.last) != 0 {
+                        trans.push(-1)
+                    } else if hit == 0 {
+                        trans.push(0)
+                    } else {
+                        var nm: i64 = 0
+                        var hm = hit
+                        while hm != 0 {
+                            nm = nm | follow[ctz(hm)]
+                            hm = hm & (hm - 1)
+                        }
+                        if mask_to_id.has(nm) {
+                            trans.push(mask_to_id.get(nm))
+                        } else if masks.len() < 256 {
+                            let nid = masks.len()
+                            masks.push(nm)
+                            mask_to_id.insert(nm, nid)
+                            trans.push(nid)
+                        } else {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                s += 1
+            }
+            if ok {
+                prog[0] = 2
+                let dfa_off = prog.len()
+                let tbl_base = dfa_off + 257
+                prog.push(k)
+                for c in 0..256 { prog.push(cls[c]) }
+                for t in 0..trans.len() {
+                    let tr = trans[t]
+                    if tr < 0 {
+                        prog.push(-1)
+                    } else if tr == 0 {
+                        prog.push(0)
+                    } else {
+                        prog.push(tbl_base + tr * k)
+                    }
+                }
+            }
+        }
+    }
+    prog
+}
+
+pub fn std_regex_is_valid(prog: Vec[i64]) -> bool {
+    prog.len() >= 260 && (prog[0] == 1 || prog[0] == 2)
+}
+
+pub fn std_regex_match_start(packed: i64) -> i64 {
+    ushr(packed, 32)
+}
+
+pub fn std_regex_match_end(packed: i64) -> i64 {
+    packed & 4294967295
+}
+
+fn std_regex_match_at(prog: Vec[i64], text: Bytes, pos: i64, n: i64) -> i64 {
+    let first = prog[1]
+    let last = prog[2]
+    let nullable = (prog[3] & 1) != 0
+    var best: i64 = -1
+    if nullable { best = pos }
+    if pos >= n { return best }
+    var hit = first & prog[4 + text[pos]]
+    if hit == 0 { return best }
+    if (hit & last) != 0 { best = pos + 1 }
+    var j = pos + 1
+    while j < n {
+        var next: i64 = 0
+        var m = hit
+        while m != 0 {
+            next = next | prog[260 + ctz(m)]
+            m = m & (m - 1)
+        }
+        if next == 0 { break }
+        hit = next & prog[4 + text[j]]
+        if hit == 0 { break }
+        if (hit & last) != 0 { best = j + 1 }
+        j += 1
+    }
+    best
+}
+
+pub fn std_regex_find_from(prog: Vec[i64], text: Bytes, start: i64) -> i64 {
+    if !std_regex_is_valid(prog) { return -1 }
+    let n = text.len()
+    if start < 0 || start > n { return -1 }
+    let first = prog[1]
+    let last = prog[2]
+    let nullable = (prog[3] & 1) != 0
+    if nullable {
+        let end = std_regex_match_at(prog, text, start, n)
+        return (start << 32) | end
+    }
+    if first == 0 || start == n { return -1 }
+
+    // Fast path: Search DFA (direct table-offset states: 1 add + 2 loads/byte, 0 multiplies!)
+    if prog[0] == 2 {
+        let m = ushr(prog[3], 1)
+        let dfa_off = 260 + m
+        let cls_off = dfa_off + 1
+        let tbl = dfa_off + 257
+        var i = start
+        while i < n {
+            var st: i64 = 0
+            while i < n {
+                st = prog[tbl + prog[cls_off + text[i]]]
+                if st != 0 { break }
+                i += 1
+            }
+            if i >= n { return -1 }
+            let cand_start = i
+            if st < 0 {
+                let end = std_regex_match_at(prog, text, cand_start, n)
+                return (cand_start << 32) | end
+            }
+            i += 1
+            while i < n {
+                st = prog[st + prog[cls_off + text[i]]]
+                if st <= 0 {
+                    if st < 0 {
+                        var s = cand_start
+                        while s <= i {
+                            if (first & prog[4 + text[s]]) != 0 {
+                                let end = std_regex_match_at(prog, text, s, n)
+                                if end >= 0 { return (s << 32) | end }
+                            }
+                            s += 1
+                        }
+                        return -1
+                    }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+        }
+        return -1
+    }
+
+    var i = start
+    while i < n {
+        // Fast-skip bytes that cannot start any match
+        while i < n && (first & prog[4 + text[i]]) == 0 {
+            i += 1
+        }
+        if i >= n { return -1 }
+
+        let cand_start = i
+        var hit = first & prog[4 + text[i]]
+        if (hit & last) != 0 {
+            let end = std_regex_match_at(prog, text, cand_start, n)
+            return (cand_start << 32) | end
+        }
+        var active: i64 = 0
+        var m0 = hit
+        while m0 != 0 {
+            active = active | prog[260 + ctz(m0)]
+            m0 = m0 & (m0 - 1)
+        }
+        i += 1
+        while i < n && active != 0 {
+            hit = (active | first) & prog[4 + text[i]]
+            if hit == 0 {
+                active = 0
+                i += 1
+                break
+            }
+            if (hit & last) != 0 {
+                // Confirmed a match exists starting in [cand_start, i]; find leftmost-longest
+                var s = cand_start
+                while s <= i {
+                    if (first & prog[4 + text[s]]) != 0 {
+                        let end = std_regex_match_at(prog, text, s, n)
+                        if end >= 0 {
+                            return (s << 32) | end
+                        }
+                    }
+                    s += 1
+                }
+                return -1
+            }
+            var nxt: i64 = 0
+            var m = hit
+            while m != 0 {
+                nxt = nxt | prog[260 + ctz(m)]
+                m = m & (m - 1)
+            }
+            active = nxt
+            i += 1
+        }
+    }
+    -1
+}
+
+pub fn std_regex_is_match(prog: Vec[i64], text: Bytes) -> bool {
+    std_regex_find_from(prog, text, 0) >= 0
+}
+
+pub fn std_regex_find_all(prog: Vec[i64], text: Bytes) -> Vec[i64] {
+    var out = Vec.new()
+    if !std_regex_is_valid(prog) { return out }
+    let n = text.len()
+    var pos: i64 = 0
+    while pos <= n {
+        let hit = std_regex_find_from(prog, text, pos)
+        if hit < 0 { break }
+        out.push(hit)
+        let s = ushr(hit, 32)
+        let e = hit & 4294967295
+        if e > s {
+            pos = e
+        } else {
+            pos = e + 1
+        }
+    }
+    out
+}

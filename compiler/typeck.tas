@@ -165,6 +165,7 @@ fn tc_register(mut t: TypeChecker) {
     tc_sig(mut t, "str.from_bytes", "sB")
     tc_sig(mut t, "std.crypto.sha256_hex", "sB")
     tc_sig(mut t, "std.crypto.sha256_bytes", "BB")
+    tc_sig(mut t, "std.crypto.sha256_into", "vBB")
     tc_sig(mut t, "str.from_i64", "si")
     tc_sig(mut t, "args.str", "si")
     tc_sig(mut t, "args.count", "i")
@@ -324,8 +325,13 @@ fn tc_call(p: AstProgram, mut t: TypeChecker, name: str, off: i64, ln: i64) -> i
     for i in 0..n {
         let arg = p.pool[off + 1 + i * 2]
         let by_ref = p.pool[off + 2 + i * 2] != 0
-        let need_ref = str.eq(name, "std.sort.i64") || (i > 0 && str.starts_with(name, "__tas_vld"))
+        let need_ref = str.eq(name, "std.sort.i64") || (i > 0 && str.starts_with(name, "__tas_vld")) ||
+                       (i == 1 && str.eq(name, "std.crypto.sha256_into"))
         if by_ref != need_ref { return tc_error(mut t, ln, str.concat("mut argument mismatch in ", name)) }
+        if by_ref && str.eq(name, "std.crypto.sha256_into") &&
+           p.expr_kind[arg] != AST_EXPR_VAR() && p.expr_kind[arg] != AST_EXPR_FIELD() {
+            return tc_error(mut t, ln, "sha256_into requires a mutable destination")
+        }
         let got = tc_expr(p, mut t, arg)
         tc_expect(p, mut t, ln, tc_code(sig.byte_at(i + 1)), got, name)
     }
@@ -364,6 +370,8 @@ fn tc_method(p: AstProgram, mut t: TypeChecker, recv: i64, name: str, off: i64, 
         let base = p.expr_a[recv]
         if p.expr_kind[base] == AST_EXPR_VAR() && str.eq(p.str_pool[p.expr_a[base]], "std") {
             let sub = p.str_pool[p.expr_b[recv]]
+            let fid = ast_std_fn(p, sub, name)
+            if fid >= 0 { return tc_call(p, mut t, p.fn_names[fid], off, ln) }
             return tc_call(p, mut t, str.concat("std.", str.concat(sub, str.concat(".", name))), off, ln)
         }
     }

@@ -172,16 +172,19 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
     if str.eq(name, "void") { return ParsedType { kind: AST_TY_VOID(), id: -1 } }
     if str.eq(name, "Bytes") { return ParsedType { kind: AST_TY_BYTES(), id: -1 } }
     if str.eq(name, "StrVec") { return ParsedType { kind: AST_TY_STRVEC(), id: -1 } }
-    if str.eq(name, "HashMap") { return ParsedType { kind: AST_TY_HASHMAP(), id: -1 } }
+    if str.eq(name, "HashMap") { prog.std_modules.insert("map", 1); return ParsedType { kind: AST_TY_HASHMAP(), id: -1 } }
     if str.eq(name, "StrMap") { return ParsedType { kind: AST_TY_STRMAP(), id: -1 } }
-    if str.eq(name, "BinaryHeap") { return ParsedType { kind: AST_TY_BINARY_HEAP(), id: -1 } }
-    if str.eq(name, "JsonDoc") { return ParsedType { kind: AST_TY_JSON_DOC(), id: -1 } }
+    if str.eq(name, "BinaryHeap") { prog.std_modules.insert("heap", 1); return ParsedType { kind: AST_TY_BINARY_HEAP(), id: -1 } }
+    if str.eq(name, "JsonDoc") { prog.std_modules.insert("json", 1); return ParsedType { kind: AST_TY_JSON_DOC(), id: -1 } }
     if str.eq(name, "v128") { return ParsedType { kind: AST_TY_V128(), id: -1 } }
     if str.eq(name, "Vec") {
         if elem_kind == AST_TY_STR() { return ParsedType { kind: AST_TY_STRVEC(), id: -1 } }
         if elem_kind == AST_TY_F64() { return ParsedType { kind: AST_TY_VEC_F64(), id: -1 } }
         return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
     }
+    if str.eq(name, "RtHashMap") { prog.std_modules.insert("map", 1) }
+    if str.eq(name, "RtBinaryHeap") { prog.std_modules.insert("heap", 1) }
+    if str.eq(name, "Date") { prog.std_modules.insert("date_type", 1) }
     let sid = ast_find_struct(prog, name)
     if sid >= 0 { return ParsedType { kind: AST_TY_STRUCT(), id: sid } }
     let eid = ast_find_enum(prog, name)
@@ -316,6 +319,8 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
     }
     if k == TOK_IDENT() {
         let name = par_text(p)
+        if str.eq(name, "HashMap") || str.eq(name, "RtHashMap") { prog.std_modules.insert("map", 1) }
+        if str.eq(name, "BinaryHeap") || str.eq(name, "RtBinaryHeap") { prog.std_modules.insert("heap", 1) }
         // Generic static constructor type: `Vec[f64].zeroed(5)`, `Vec[i64].with_capacity(n)`, `Vec[str].new()`
         if str.eq(name, "Vec") && par_peek_kind(p, 1) == TOK_LBRACKET() {
             par_advance(mut p) // consume 'Vec'
@@ -346,6 +351,7 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
             }
         }
         if looks_like_struct {
+            if str.eq(name, "Date") { prog.std_modules.insert("date_type", 1) }
             let sid = ast_find_struct(prog, name)
             par_advance(mut p) // consume '{'
             var fnames = Vec.new()
@@ -391,6 +397,22 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
         // Direct function call `foo(...)`
         if par_kind(p) == TOK_LPAREN() {
             let aoff = par_parse_arg_list(mut p, mut prog)
+            // Runtime entry points are also callable directly.
+            if str.starts_with(name, "__tas_") {
+                if str.starts_with(name, "__tas_map_") { prog.std_modules.insert("map", 1) }
+                if str.starts_with(name, "__tas_heap_") { prog.std_modules.insert("heap", 1) }
+                if str.starts_with(name, "__tas_sha256_") { prog.std_modules.insert("crypto", 1) }
+                if str.starts_with(name, "__tas_base64_") { prog.std_modules.insert("encoding", 1) }
+                if str.starts_with(name, "__tas_json_") { prog.std_modules.insert("json", 1) }
+                if str.eq(name, "__tas_crc32c") { prog.std_modules.insert("hash", 1) }
+                if str.eq(name, "__tas_sort_i64") { prog.std_modules.insert("sort", 1) }
+            } else if str.starts_with(name, "std_") {
+                var i: i64 = 4
+                while i < name.len() && name.byte_at(i) != 95 { i += 1 }
+                if i < name.len() {
+                    par_note_std_call(mut prog, str.slice(name, 4, i), str.slice(name, i + 1, name.len()))
+                }
+            }
             return ast_new_expr(mut prog, AST_EXPR_CALL(), ln, name_id, aoff, 0, 0)
         }
 
@@ -400,6 +422,21 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
     par_fail(mut p, "expression")
     par_advance(mut p)
     ast_new_expr(mut prog, AST_EXPR_INT(), ln, 0, 0, 0, 0)
+}
+
+// Existing file I/O is in the runtime. Keep the JSON document parser
+// independent of its cursor helpers, including for direct std_* calls.
+fn par_note_std_call(mut prog: AstProgram, sub: str, name: str) {
+    if str.eq(sub, "io") {
+        if str.eq(name, "read_line") || str.eq(name, "read_line_bytes") ||
+           str.eq(name, "read_stdin") || str.eq(name, "remove_file") {
+            prog.std_modules.insert("io_extra", 1)
+        }
+    } else if str.eq(sub, "json") && !str.eq(name, "parse") {
+        prog.std_modules.insert("json_extra", 1)
+    } else {
+        prog.std_modules.insert(sub, 1)
+    }
 }
 
 pub fn par_parse_postfix(mut p: Parser, mut prog: AstProgram) -> i64 {
@@ -438,6 +475,12 @@ pub fn par_parse_postfix(mut p: Parser, mut prog: AstProgram) -> i64 {
                     continue
                 }
                 let aoff = par_parse_arg_list(mut p, mut prog)
+                if prog.expr_kind[expr] == AST_EXPR_FIELD() {
+                    let base = prog.expr_a[expr]
+                    if prog.expr_kind[base] == AST_EXPR_VAR() && str.eq(prog.str_pool[prog.expr_a[base]], "std") {
+                        par_note_std_call(mut prog, prog.str_pool[prog.expr_b[expr]], mname)
+                    }
+                }
                 expr = ast_new_expr(mut prog, AST_EXPR_METHOD(), ln, expr, mid, aoff, 0)
             } else {
                 expr = ast_new_expr(mut prog, AST_EXPR_FIELD(), ln, expr, mid, 0, 0)
@@ -1075,9 +1118,36 @@ pub fn par_parse_fn_decl(mut p: Parser, mut prog: AstProgram, is_pub: i64) {
     prog.fn_line.push(ln)
 }
 
+// Only the umbrella's own imports are optional. Explicit file imports
+// (including dependencies of an optional module) always load normally.
+fn par_stdlib_required(prog: AstProgram, rel: str) -> bool {
+    if str.eq(rel, "std_map.tas") { return prog.std_modules.has("map") }
+    if str.eq(rel, "std_heap.tas") { return prog.std_modules.has("heap") }
+    if str.eq(rel, "std_sha256.tas") { return prog.std_modules.has("crypto") }
+    if str.eq(rel, "std_base64.tas") { return prog.std_modules.has("encoding") }
+    if str.eq(rel, "std_crc32c.tas") { return prog.std_modules.has("hash") }
+    if str.eq(rel, "std_sort.tas") { return prog.std_modules.has("sort") }
+    if str.eq(rel, "std_json.tas") { return prog.std_modules.has("json") }
+    if str.eq(rel, "std_io_extra.tas") { return prog.std_modules.has("io_extra") }
+    if str.eq(rel, "std_json_extra.tas") { return prog.std_modules.has("json_extra") }
+    if str.eq(rel, "std_regex.tas") { return prog.std_modules.has("regex") }
+    if str.eq(rel, "std_bigint.tas") { return prog.std_modules.has("bigint") }
+    if str.eq(rel, "std_csv.tas") { return prog.std_modules.has("csv") }
+    if str.eq(rel, "std_fmt.tas") { return prog.std_modules.has("fmt") }
+    if str.eq(rel, "std_date.tas") {
+        return prog.std_modules.has("date") || (prog.std_modules.has("date_type") &&
+               !prog.struct_map.has("Date") && !prog.enum_map.has("Date"))
+    }
+    true
+}
+
 // Parse source string into `prog`, recursively loading `use "rel/path.tas"` imports
 // with deterministic deduplication in `loaded_files`.
 pub fn parse_source_into(src: str, file_path: str, mut prog: AstProgram, mut loaded_files: StrMap) -> str {
+    par_parse_source(src, file_path, mut prog, mut loaded_files, false)
+}
+
+fn par_parse_source(src: str, file_path: str, mut prog: AstProgram, mut loaded_files: StrMap, umbrella: bool) -> str {
     let toks = lex_source(src)
     if toks.has_error != 0 {
         return toks.error_msg
@@ -1105,7 +1175,11 @@ pub fn parse_source_into(src: str, file_path: str, mut prog: AstProgram, mut loa
                 let rel = par_text(p)
                 par_advance(mut p)
                 let full = par_join_path(p.cur_dir, rel)
-                if !loaded_files.has(full) {
+                if (!umbrella || par_stdlib_required(prog, rel)) && !loaded_files.has(full) {
+                    if umbrella && str.eq(rel, "std_date.tas") &&
+                       (prog.struct_map.has("Date") || prog.enum_map.has("Date")) {
+                        return "std.date conflicts with an existing Date type"
+                    }
                     loaded_files.insert(full, 1)
                     if !std.io.file_exists(full) {
                         return str.concat("cannot find imported file: ", full)
@@ -1116,6 +1190,11 @@ pub fn parse_source_into(src: str, file_path: str, mut prog: AstProgram, mut loa
                 }
             } else {
                 // Module import like `use std.hash`
+                if str.eq(par_text(p), "std") && par_peek_kind(p, 1) == TOK_DOT() && par_peek_kind(p, 2) == TOK_IDENT() {
+                    par_advance(mut p)
+                    par_advance(mut p)
+                    prog.std_modules.insert(par_text(p), 1)
+                }
                 while par_kind(p) == TOK_IDENT() || par_kind(p) == TOK_DOT() {
                     par_advance(mut p)
                 }
@@ -1249,13 +1328,17 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
 }
 
 pub fn parse_file(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap) -> str {
+    par_load_file(file_path, mut prog, mut loaded_files, false)
+}
+
+pub fn par_load_file(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap, umbrella: bool) -> str {
     if loaded_files.has(file_path) { return "" }
     loaded_files.insert(file_path, 1)
     if !std.io.file_exists(file_path) {
         return str.concat("cannot open file: ", file_path)
     }
     let src = std.io.read_file_str(file_path)
-    let err = parse_source_into(src, file_path, mut prog, mut loaded_files)
+    let err = par_parse_source(src, file_path, mut prog, mut loaded_files, umbrella)
     if err.len() == 0 {
         par_resolve_forward_types(mut prog)
     }

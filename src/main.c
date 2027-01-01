@@ -10,6 +10,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define TAS_BANNER "TAS " TAS_VERSION
+
 typedef enum {
     TARGET_DEFAULT = 0,
     TARGET_ARM64,
@@ -31,15 +33,14 @@ static void default_out_path(const char *in_path, char *out_buf, size_t cap) {
 
 static void print_usage(void) {
     fprintf(stderr,
-            "TAS %s — Tool-Assisted Speedrun Systems Language\n"
+            TAS_BANNER " — Tool-Assisted Speedrun Systems Language\n"
             "Usage:\n"
             "  tas build <file.tas> [-o <output>] [--emit-c <out.c>] [--no-pe] [--glitchless|--no-deforest] [--target arm64|x64|c] [--elf-mode compact|clean|golf]\n"
             "  tas run   <file.tas> [--no-pe] [--glitchless|--no-deforest] [--unopt] [--target arm64|x64|c] [--elf-mode compact|clean|golf] [-- <args...>]\n"
             "  tas inspect <file.tas> [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf]\n"
             "  tas diff  <file.tas> [--elf-mode compact|clean|golf]\n"
             "  tas test  <file.tas>\n"
-            "  tas --version\n",
-            TAS_VERSION);
+            "  tas --version\n");
 }
 
 static TasTarget resolve_target(TasTarget t) {
@@ -184,7 +185,7 @@ static int cmd_inspect(const char *in_path, bool no_pe, bool glitchless, TasElfM
         tas_supercompile_stage12(prog, &trace);
     }
 
-    printf("TAS %s Supercompiler Inspection: %s\n", TAS_VERSION, in_path);
+    printf(TAS_BANNER " Supercompiler Inspection: %s\n", in_path);
     printf("  AST      : %zu struct(s), %zu enum(s), %zu fn(s), %zu test(s)%s%s\n",
            prog->struct_count, prog->enum_count, prog->fn_count, prog->test_count,
            prog->uses_args ? " [dynamic CLI args]" : "",
@@ -507,7 +508,7 @@ int main(int argc, char **argv) {
             extra_argv = &argv[i + 1];
             break;
         } else if (strcmp(arg, "--version") == 0 || strcmp(arg, "-V") == 0) {
-            printf("TAS %s (aarch64-linux-elf / x86_64-linux-elf / c11)\n", TAS_VERSION);
+            puts(TAS_BANNER " (aarch64-linux-elf / x86_64-linux-elf / c11)");
             return 0;
         } else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             print_usage();

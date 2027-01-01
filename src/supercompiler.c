@@ -4474,6 +4474,18 @@ static PeVal pe_eval_expr(PeCtx *ctx, const TasExpr *e, size_t frame_base) {
                     res.u.i64 = pe_ref_crc32c(bv.u.bytes->data, bv.u.bytes->len);
                     return res;
                 }
+                if (strcmp(mod, "crypto") == 0 && strcmp(m, "sha256_into") == 0 &&
+                    e->u.method_call.arg_count == 2) {
+                    PeVal src = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);
+                    PeVal dst = pe_eval_expr(ctx, e->u.method_call.args[1].expr, frame_base);
+                    if (ctx->failed || src.kind != VAL_BYTES || dst.kind != VAL_BYTES ||
+                        !e->u.method_call.args[1].is_mut || dst.u.bytes->len != 32) {
+                        pe_fail(ctx, e->line, "sha256_into expects Bytes and a mutable 32-byte buffer");
+                        return res;
+                    }
+                    pe_ref_sha256(src.u.bytes->data, src.u.bytes->len, dst.u.bytes->data);
+                    return res;
+                }
                 if (strcmp(mod, "crypto") == 0 && strcmp(m, "sha256_bytes") == 0 &&
                     e->u.method_call.arg_count == 1) {
                     PeVal bv = pe_eval_expr(ctx, e->u.method_call.args[0].expr, frame_base);

@@ -1,0 +1,247 @@
+fn test_bytes(s: str) -> Bytes {
+    var b = Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+test "std.regex basics, escapes, shorthands, classes, groups, alternation" {
+    // Email pattern with non-capturing alternation
+    let re_email = std.regex.compile("[a-z]+[0-9]+@[a-z]+\\.(?:com|org|net)")
+    assert(std.regex.is_valid(re_email))
+    assert(std.regex.is_match(re_email, test_bytes("contact foo42@bar.org today")))
+    assert(!std.regex.is_match(re_email, test_bytes("foo@bar.org")))
+    assert(!std.regex.is_match(re_email, test_bytes("foo42@bar.xyz")))
+
+    // Leftmost-longest with tricky prefix overlap ("foo12" fails at 'b', match starts at "bar34")
+    let t1 = test_bytes("foo12bar34@baz.com tail a1@b.net")
+    let hits = std.regex.find_all(re_email, t1)
+    assert_eq(hits.len(), 2)
+    assert_eq(std.regex.match_start(hits[0]), 5)
+    assert_eq(std.regex.match_end(hits[0]), 18)
+    assert_eq(std.regex.match_start(hits[1]), 24)
+    assert_eq(std.regex.match_end(hits[1]), 32)
+
+    // Shorthand classes \d, \w, \s, \D and negated class [^...]
+    let re_kv = std.regex.compile("\\w+\\s*=\\s*[^;,\\s]+")
+    assert(std.regex.is_valid(re_kv))
+    let kv_hits = std.regex.find_all(re_kv, test_bytes("  a_1 = 42; b2=hello, c3 = -9.5 "))
+    assert_eq(kv_hits.len(), 3)
+    assert_eq(std.regex.match_start(kv_hits[0]), 2)
+    assert_eq(std.regex.match_end(kv_hits[0]), 10)
+    assert_eq(std.regex.match_start(kv_hits[1]), 12)
+    assert_eq(std.regex.match_end(kv_hits[1]), 20)
+    assert_eq(std.regex.match_start(kv_hits[2]), 22)
+    assert_eq(std.regex.match_end(kv_hits[2]), 31)
+
+    // Complex nested groups + *, +, ? + dot wildcard (dot does not match \n)
+    let re_dot = std.regex.compile("a.+b")
+    assert(std.regex.is_match(re_dot, test_bytes("axxxb")))
+    assert(!std.regex.is_match(re_dot, test_bytes("ax\nxb")))
+
+    let re_nested = std.regex.compile("(ab|cd)+e?f*")
+    assert(std.regex.is_valid(re_nested))
+    let nh = std.regex.find_from(re_nested, test_bytes("zzabcdabefxx"), 0)
+    assert_eq(std.regex.match_start(nh), 2)
+    assert_eq(std.regex.match_end(nh), 10)
+
+    // Escaped special chars & nullable pattern (must not infinite loop)
+    let re_esc = std.regex.compile("\\+\\*\\?\\(\\)\\[\\]\\\\")
+    assert(std.regex.is_match(re_esc, test_bytes("x+*?()[]\\y")))
+
+    let re_null = std.regex.compile("a*")
+    let null_hits = std.regex.find_all(re_null, test_bytes("baab"))
+    assert_eq(null_hits.len(), 4)
+    assert_eq(std.regex.match_start(null_hits[0]), 0)
+    assert_eq(std.regex.match_end(null_hits[0]), 0)
+    assert_eq(std.regex.match_start(null_hits[1]), 1)
+    assert_eq(std.regex.match_end(null_hits[1]), 3)
+
+    // Invalid regex rejected cleanly
+    let re_bad = std.regex.compile("(abc")
+    assert(!std.regex.is_valid(re_bad))
+    assert(!std.regex.is_valid(std.regex.compile("[abc")))
+    assert_eq(std.regex.find_from(re_email, t1, t1.len()), -1)
+}
+
+test "std.bigint arithmetic, signs, INT64_MIN, and Karatsuba" {
+    let z = std.bigint.from_i64(0)
+    assert(std.bigint.is_zero(z))
+    assert(std.bigint.to_str(z) == "0")
+    assert(std.bigint.to_str(std.bigint.from_str("  -00000 ")) == "0")
+
+    let imin_val: i64 = -9223372036854775807 - 1
+    let imin = std.bigint.from_i64(imin_val)
+    assert(std.bigint.to_str(imin) == "-9223372036854775808")
+    assert(std.bigint.to_str(std.bigint.from_u64(-1)) == "18446744073709551615")
+    let imax = std.bigint.from_i64(9223372036854775807)
+    assert(std.bigint.to_str(imax) == "9223372036854775807")
+    assert(std.bigint.to_str(std.bigint.add(imin, imax)) == "-1")
+    assert(std.bigint.to_str(std.bigint.sub(imax, imin)) == "18446744073709551615")
+
+    // Multi-limb carry and borrow across 10^8 boundaries
+    let p24 = std.bigint.from_str("1000000000000000000000000")
+    let one = std.bigint.from_i64(1)
+    let sub1 = std.bigint.sub(p24, one)
+    assert(std.bigint.to_str(sub1) == "999999999999999999999999")
+    assert(std.bigint.to_str(std.bigint.add(sub1, one)) == "1000000000000000000000000")
+    assert(std.bigint.to_str(std.bigint.sub(one, p24)) == "-999999999999999999999999")
+    assert(std.bigint.to_str(std.bigint.sub(p24, p24)) == "0")
+
+    // Comparisons across signs
+    let neg5 = std.bigint.from_i64(-5)
+    let pos5 = std.bigint.from_i64(5)
+    assert_eq(std.bigint.cmp(neg5, pos5), -1)
+    assert_eq(std.bigint.cmp(pos5, neg5), 1)
+    assert_eq(std.bigint.cmp(neg5, std.bigint.neg(pos5)), 0)
+    assert_eq(std.bigint.cmp(std.bigint.abs(neg5), pos5), 0)
+
+    // Large Karatsuba test: 10^1400 - 1 squared = (10^1400 - 2)*10^1400 + 1 (175 limbs x 175 limbs, >160 threshold!)
+    var b_nines = Bytes.with_capacity(1400)
+    for i in 0..1400 { b_nines.push(57) }
+    let big_a = std.bigint.from_str(str.from_bytes(b_nines))
+    let big_sq = std.bigint.mul(big_a, big_a)
+    let big_2a = std.bigint.add(big_a, big_a)
+    let big_2a1 = std.bigint.add(big_2a, one)
+    let big_sq_plus = std.bigint.add(big_sq, big_2a1)
+    // (10^1400 - 1)^2 + 2*(10^1400 - 1) + 1 == 10^2800!
+    let s2800 = std.bigint.to_str(big_sq_plus)
+    assert_eq(s2800.len(), 2801)
+    assert_eq(s2800.byte_at(0), 49)
+    var zeros_ok = true
+    for i in 1..2801 {
+        if s2800.byte_at(i) != 48 { zeros_ok = false }
+    }
+    assert(zeros_ok)
+
+    // An exact 900-limb left operand triggers the periodic carry pass.
+    var long_digits = Bytes.with_capacity(7200)
+    for i in 0..7200 { long_digits.push(57) }
+    let wide = std.bigint.from_str(str.from_bytes(long_digits))
+    var encoded = Bytes.new()
+    std.bigint.to_bytes(std.bigint.mul(wide, one), mut encoded)
+    assert(str.from_bytes(encoded) == str.from_bytes(long_digits))
+
+    // Negative x Negative = Positive, Positive x Negative = Negative
+    let neg_big = std.bigint.neg(big_a)
+    assert_eq(std.bigint.cmp(std.bigint.mul(neg_big, neg_big), big_sq), 0)
+    assert_eq(std.bigint.cmp(std.bigint.mul(big_a, neg_big), std.bigint.neg(big_sq)), 0)
+}
+
+test "std.json builder, escaping, unicode escapes, and streaming reader" {
+    var raw = Bytes.with_capacity(256)
+    raw.push(123) // '{'
+    std.json.push_str(mut raw, "msg")
+    raw.push(58)
+    std.json.push_str(mut raw, "hi \"tas\"\n\t\\ok")
+    raw.push(44)
+    std.json.push_str(mut raw, "ctrl")
+    raw.push(58)
+    var ctrl_src = Bytes.with_capacity(4)
+    ctrl_src.push(1)
+    ctrl_src.push(31)
+    ctrl_src.push(65)
+    std.json.push_escaped(mut raw, ctrl_src, 0, ctrl_src.len())
+    raw.push(44)
+    std.json.push_str(mut raw, "min")
+    raw.push(58)
+    let imin_val: i64 = -9223372036854775807 - 1
+    std.json.push_i64(mut raw, imin_val)
+    raw.push(44)
+    std.json.push_str(mut raw, "nested")
+    raw.push(58)
+    raw.push_str("[1, -2.5e+10, true, false, null, {\"skip\":\"a\\\"b\",\"empty\":[]}]")
+    raw.push(44)
+    std.json.push_str(mut raw, "ok")
+    raw.push(58)
+    std.json.push_bool(mut raw, true)
+    raw.push(44)
+    std.json.push_str(mut raw, "nil")
+    raw.push(58)
+    std.json.push_null(mut raw)
+    raw.push(44)
+    std.json.push_str(mut raw, "uni")
+    raw.push(58)
+    raw.push_str("\"\\u0041\\u4e2d\\uD83D\\uDE00\"")
+    raw.push(125) // '}'
+
+    // Validate generated JSON with std.json.parse (strict RFC 8259)
+    let doc = std.json.parse(raw)
+    assert(doc.is_valid())
+    assert_eq(doc.kind(), 6)
+    assert_eq(doc.len(), 7)
+
+    // Stream-parse back with cursor helpers
+    var pos: i64 = 0
+    assert(std.json.consume(raw, mut pos, 123))
+
+    // Verify std.json.str_eq does NOT advance pos on mismatch
+    assert(!std.json.str_eq(raw, mut pos, "wrong"))
+    assert(std.json.str_eq(raw, mut pos, "msg"))
+    assert(std.json.consume(raw, mut pos, 58))
+    var msg_out = Bytes.new()
+    assert(std.json.read_str_bytes(raw, mut pos, mut msg_out))
+    assert(str.from_bytes(msg_out) == "hi \"tas\"\n\t\\ok")
+    assert(std.json.consume(raw, mut pos, 44))
+
+    assert(std.json.str_eq(raw, mut pos, "ctrl"))
+    assert(std.json.consume(raw, mut pos, 58))
+    var ctrl_out = Bytes.new()
+    assert(std.json.read_str_bytes(raw, mut pos, mut ctrl_out))
+    assert_eq(ctrl_out.len(), 3)
+    assert_eq(ctrl_out[0], 1)
+    assert_eq(ctrl_out[1], 31)
+    assert_eq(ctrl_out[2], 65)
+    assert(std.json.consume(raw, mut pos, 44))
+
+    assert(std.json.str_eq(raw, mut pos, "min"))
+    assert(std.json.consume(raw, mut pos, 58))
+    assert_eq(std.json.read_i64(raw, mut pos), imin_val)
+    assert(std.json.consume(raw, mut pos, 44))
+
+    assert(std.json.str_eq(raw, mut pos, "nested"))
+    assert(std.json.consume(raw, mut pos, 58))
+    assert(std.json.skip_value(raw, mut pos))
+    assert(std.json.consume(raw, mut pos, 44))
+
+    assert(std.json.str_eq(raw, mut pos, "ok"))
+    assert(std.json.consume(raw, mut pos, 58))
+    assert(std.json.read_bool(raw, mut pos))
+    assert(std.json.consume(raw, mut pos, 44))
+
+    assert(std.json.str_eq(raw, mut pos, "nil"))
+    assert(std.json.consume(raw, mut pos, 58))
+    assert(std.json.read_null(raw, mut pos))
+    assert(std.json.consume(raw, mut pos, 44))
+
+    assert(std.json.str_eq(raw, mut pos, "uni"))
+    assert(std.json.consume(raw, mut pos, 58))
+    let uni_pos = pos
+    // 'A' (1B) + U+4E2D (3B) + U+1F600 (4B) = 8 UTF-8 bytes
+    assert_eq(std.json.read_str_len(raw, mut pos), 8)
+    pos = uni_pos
+    var uni_out = Bytes.new()
+    assert(std.json.read_str_bytes(raw, mut pos, mut uni_out))
+    assert_eq(uni_out.len(), 8)
+    assert_eq(uni_out[0], 65)
+    assert_eq(uni_out[1], 0xE4)
+    assert_eq(uni_out[2], 0xB8)
+    assert_eq(uni_out[3], 0xAD)
+    assert_eq(uni_out[4], 0xF0)
+    assert_eq(uni_out[5], 0x9F)
+    assert_eq(uni_out[6], 0x98)
+    assert_eq(uni_out[7], 0x80)
+    assert(std.json.consume(raw, mut pos, 125))
+    assert_eq(std.json.peek(raw, mut pos), -1)
+}
+
+test "std.json skip_value at EOF" {
+    let raw = test_bytes("  [1,{}]")
+    var pos = 0
+    std.json.skip_ws(raw, mut pos)
+    assert_eq(pos, 2)
+    assert(std.json.skip_value(raw, mut pos))
+    assert_eq(pos, raw.len())
+    assert(!std.json.skip_value(raw, mut pos))
+    pos = 0
+    assert(!std.json.skip_value(test_bytes("[1,"), mut pos))
+}

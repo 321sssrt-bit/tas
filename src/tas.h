@@ -9,7 +9,7 @@
  * TAS 0.1.0 — Core Compiler Data Structures (AST, Arena, Supercompiler)
  * ========================================================================= */
 
-#define TAS_VERSION "4.114.514"
+#define TAS_VERSION "5.114.514"
 
 /* ---- Bump Arena for AST & Strings ---- */
 

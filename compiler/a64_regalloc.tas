@@ -66,7 +66,7 @@ pub fn ra_alloca(ra: RegAllocResult, vid: i64) -> i64 {
 pub fn ra_can_reuse_dying_src(op: i64) -> bool {
     op == MIR_OP_ADD() || op == MIR_OP_SUB() || op == MIR_OP_MUL() ||
     op == MIR_OP_MADD() || op == MIR_OP_MSUB() || op == MIR_OP_UMULH() || op == MIR_OP_SMULH() ||
-    op == MIR_OP_AND() || op == MIR_OP_OR() || op == MIR_OP_XOR() ||
+    op == MIR_OP_AND() || op == MIR_OP_OR() || op == MIR_OP_XOR() || op == MIR_OP_ALU_SHIFT() ||
     op == MIR_OP_SHL() || op == MIR_OP_LSR() || op == MIR_OP_ASR() ||
     op == MIR_OP_NEG() || op == MIR_OP_NOT() || op == MIR_OP_CMP() || op == MIR_OP_SELECT() ||
     op == MIR_OP_CLZ() || op == MIR_OP_CTZ() || op == MIR_OP_RBIT() ||
