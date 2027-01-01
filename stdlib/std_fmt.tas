@@ -106,14 +106,68 @@ pub fn std_fmt_hex(x: i64, width: i64) -> str {
     str.from_bytes(b)
 }
 
+pub fn std_fmt_push_bool(mut out: Bytes, value: bool) {
+    if value { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn std_fmt_push_f64(mut out: Bytes, value: f64) {
+    std_fmt_push_decimal(mut out, value, 6, true)
+}
+
 pub fn std_fmt_push_f64_fixed(mut out: Bytes, x0: f64, digits: i64) {
+    std_fmt_push_decimal(mut out, x0, digits, false)
+}
+
+// Above 2^63 every finite binary64 is integral. Expand the 53-bit
+// significand in decimal, scaling by powers of two without an i64 cast.
+fn std_fmt_large_integer(mut out: Bytes, bits: i64) {
+    var mantissa = (bits & 0xfffffffffffff) | (1 << 52)
+    var shift = (bits >> 52) - 1023 - 52
+    let buf = __tas_alloca(312) // max finite f64 has 309 decimal digits
+    var n = 0
+    while mantissa > 0 {
+        __tas_store_u8(buf + n, mantissa % 10)
+        mantissa /= 10
+        n += 1
+    }
+    while shift > 0 {
+        var step = shift
+        if step > 56 { step = 56 }
+        var carry = 0
+        for i in 0..n {
+            let v = (__tas_load_u8(buf + i) << step) + carry
+            __tas_store_u8(buf + i, v % 10)
+            carry = v / 10
+        }
+        while carry > 0 {
+            __tas_store_u8(buf + n, carry % 10)
+            carry /= 10
+            n += 1
+        }
+        shift -= step
+    }
+    while n > 0 {
+        n -= 1
+        out.push(48 + __tas_load_u8(buf + n))
+    }
+}
+
+fn std_fmt_push_decimal(mut out: Bytes, x0: f64, digits: i64, trim: bool) {
     var d = digits
     if d < 0 { d = 0 }
     if d > 15 { d = 15 }
+    let bits = __tas_load_i64(__tas_addr_of(x0))
+    let mag = bits & 0x7fffffffffffffff
+    if mag > 0x7ff0000000000000 { out.push_str("NaN"); return }
     var x = x0
-    if x < 0.0 {
-        out.push(45)
-        x = -x
+    if bits < 0 { out.push(45); x = -x }
+    if mag == 0x7ff0000000000000 { out.push_str("Inf"); return }
+    if mag >= 0x43e0000000000000 {
+        std_fmt_large_integer(mut out, mag)
+        if trim { d = 1 }
+        if d > 0 { out.push(46) }
+        for i in 0..d { out.push(48) }
+        return
     }
     var scale: i64 = 1
     var k: i64 = 0
@@ -127,6 +181,9 @@ pub fn std_fmt_push_f64_fixed(mut out: Bytes, x0: f64, digits: i64) {
     if fpart >= scale {
         fpart -= scale
         ipart += 1
+    }
+    if trim {
+        while d > 1 && fpart % 10 == 0 { fpart /= 10; d -= 1 }
     }
     std_fmt_push_i64(mut out, ipart)
     if d > 0 {

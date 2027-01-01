@@ -83,7 +83,6 @@ block           = "{" { stmt } [ expr ] "}" ;
 
 stmt            = let_stmt
                 | assign_stmt
-                | index_assign_stmt
                 | if_stmt
                 | while_stmt
                 | for_stmt
@@ -94,12 +93,13 @@ stmt            = let_stmt
                 | expr_stmt ;
 
 let_stmt        = ( "let" [ "mut" ] | "var" ) ident [ ":" type_expr ] "=" expr [ ";" ] ;
-assign_stmt     = ident ( "=" | "+=" | "-=" | "*=" ) expr [ ";" ] ;
-index_assign_stmt = ident "[" expr "]" "=" expr [ ";" ] ;
+assign_stmt     = ident { "." ident | index_suffix } assign_op expr [ ";" ] ;
+assign_op       = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
+                | "<<=" | ">>=" | ">>>=" ;
 
 if_stmt         = "if" expr block [ "else" ( if_stmt | block ) ] ;
 while_stmt      = "while" expr block ;
-for_stmt        = "for" ident "in" expr ( ".." | "..=" ) expr block ;
+for_stmt        = "for" ident "in" expr [ ( ".." | "..=" ) expr ] block ;
 
 return_stmt     = "return" [ expr ] [ ";" ] ;
 become_stmt     = "become" ident "(" [ arg_list ] ")" [ ";" ] ;
@@ -113,10 +113,14 @@ assert_stmt     = "assert" expr [ ";" ]
 
 expr_stmt       = expr [ ";" ] ;
 
-expr            = match_expr | race_expr | logic_or ;
+expr            = race_expr | logic_or ;
+if_expr         = "if" expr block "else" ( if_expr | block ) ;
 
 match_expr      = "match" expr "{" { match_arm [ "," ] } "}" ;
-match_arm       = [ ident ] "." ident [ "(" [ ident_list ] ")" ] "=>" ( block | expr ) ;
+match_arm       = pattern "=>" ( block | expr ) ;
+pattern         = [ ident ] "." ident [ "(" [ ident_list ] ")" ]
+                | literal { "|" literal } | "_" ;
+literal         = [ "-" ] int_lit | string_lit ;
 
 race_expr       = "task.race" "(" block "," block [ "," ] ")" ;
 
@@ -127,10 +131,10 @@ bit_xor         = bit_and { "^" bit_and } ;
 bit_and         = equality { "&" equality } ;
 equality        = comparison { ( "==" | "!=" ) comparison } ;
 comparison      = shift { ( "<" | "<=" | ">" | ">=" ) shift } ;
-shift           = additive { ( "<<" | ">>" ) additive } ;
+shift           = additive { ( "<<" | ">>" | ">>>" ) additive } ;
 additive        = multiplicative { ( "+" | "-" ) multiplicative } ;
 multiplicative  = unary { ( "*" | "/" | "%" ) unary } ;
-unary           = ( "-" | "!" ) unary | postfix ;
+unary           = ( "-" | "!" | "~" ) unary | postfix ;
 
 postfix         = primary { call_suffix | method_suffix | index_suffix } ;
 call_suffix     = "(" [ arg_list ] ")" ;
@@ -138,12 +142,21 @@ method_suffix   = "." ident [ "(" [ arg_list ] ")" ] ;
 index_suffix    = "[" expr "]" ;
 
 primary         = int_lit | duration_lit | string_lit | "true" | "false"
-                | qual_ident | "(" expr ")" ;
+                | qual_ident | "(" expr ")" | if_expr | match_expr | interpolated_string ;
 
 arg_list        = arg { "," arg } ;
 arg             = [ "mut" ] expr ;
 ident_list      = ident { "," ident } ;
 ```
+
+#### Self-hosted compiler extensions (Stage 1 and later)
+
+- `~x` means `x ^ -1`. Logical shift `x >>> n` is equivalent to `ushr(x, n)`. These operators and `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=` require `i64` operands.
+- A value-producing `if` evaluates only the selected branch. It requires a final `else`, including in `else if` chains. Branch values must agree in type, with numeric promotion to `f64`. Statement `if` still permits an omitted `else`.
+- `for x in xs` evaluates the collection once and visits values by index up to its initial length. It supports vectors, `StrVec`, `Bytes` and `str`. The last two yield unsigned bytes as `i64`. `continue` advances the index and `break` exits.
+- Only two strings concatenate with `+`. In `f"{{{name}}} {n + 1}"`, doubled braces are literal and expressions are evaluated left to right. Supported types are `str`, `i64`, `bool` and `f64` (six fractional digits with trailing zeros trimmed to at least one digit). Plain string braces are literal.
+- Integer and string `match` evaluate the subject once and take the first matching arm. Patterns may combine literals with `|`, including negative integers. A final `_ => ...` is required. Arms may perform statements or yield compatible values. Enum patterns retain their existing syntax.
+- `Vec[Point]` stores records contiguously by value. Fields may contain `i64`, `f64`, `bool`, `str` and nested flat records. Owned container fields are rejected. Use `.new()`, `.with_capacity(n)`, `.len()`, `.push(p)`, `.pop()` and `.clear()`. Indexing reads or replaces a value, while `v[i].x = x` writes in place. Invalid indices and empty pops trap with exit code 1. The owner releases the buffer on scope exit.
 
 ### 2.4 Built-in Types & Intrinsics
 

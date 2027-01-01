@@ -87,7 +87,7 @@ pub fn cli_find_stdlib(target_os: i64) -> str {
 }
 
 pub fn cli_print_usage() {
-    std.io.eprintln("TAS 5.114.514 — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
+    std.io.eprintln("TAS 6.114.514 — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
     std.io.eprintln("Usage:")
     std.io.eprintln("  tas build   <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
     std.io.eprintln("  tas test    <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--glitchless] [--stdlib <path>]")
@@ -185,7 +185,7 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
         has_rt = true
     }
 
-    if !type_check(prog) { return 1 }
+    if !type_check(mut prog) { return 1 }
     if (flags & 32) != 0 { return 0 }
 
     if test_mode {
@@ -280,7 +280,7 @@ pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64, t
         applied = sc_run_stage12(mut prog, user_fns)
     }
 
-    println(str.concat("TAS 5.114.514 Inspection: ", in_path))
+    println(str.concat("TAS 6.114.514 Inspection: ", in_path))
     println(str.concat("  AST      : ", str.concat(str.from_i64(prog.struct_names.len()),
         str.concat(" struct(s), ", str.concat(str.from_i64(prog.enum_names.len()),
         str.concat(" enum(s), ", str.concat(str.from_i64(prog.fn_names.len()), " fn(s)")))))))
@@ -317,9 +317,9 @@ pub fn main() -> i64 {
     let cmd = args.str(0)
     if str.eq(cmd, "--version") || str.eq(cmd, "-V") {
         if host_target == TARGET_MACOS_ARM64() {
-            println("TAS 5.114.514 (aarch64-macos zero-toolchain)")
+            println("TAS 6.114.514 (aarch64-macos zero-toolchain)")
         } else {
-            println("TAS 5.114.514 (aarch64-linux zero-libc)")
+            println("TAS 6.114.514 (aarch64-linux zero-libc)")
         }
         return 0
     }

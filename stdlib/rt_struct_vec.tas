@@ -1,0 +1,23 @@
+// The ordinary 24-byte Vec header counts elements. Stride is a compile-time
+// constant at the call site, needed here only for allocation and copying.
+use "rt_vec_bytes.tas"
+
+pub fn __tas_records_capacity(cap: i64, stride: i64) -> RtVec {
+    if cap < 0 || cap > (1 << 58) / stride { __tas_trap_oom() }
+    RtVec { data: __tas_alloc(cap * stride), len: 0, cap: cap }
+}
+
+pub fn __tas_records_grow(mut v: RtVec, stride: i64) {
+    var cap = v.cap * 2
+    if cap == 0 { cap = 16 }
+    if cap > (1 << 58) / stride { __tas_trap_oom() }
+    v.data = __tas_realloc(v.data, cap * stride)
+    v.cap = cap
+}
+
+pub fn __tas_records_clone(v: RtVec, stride: i64) -> RtVec {
+    var copy = __tas_records_capacity(v.len, stride)
+    if v.len > 0 { __tas_memcpy(copy.data, v.data, v.len * stride) }
+    copy.len = v.len
+    copy
+}

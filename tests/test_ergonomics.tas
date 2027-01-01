@@ -1,0 +1,325 @@
+// The native test runner replaces main. A regular build exercises trap paths.
+fn main() -> i64 {
+    var v = Vec[Item].with_capacity(4)
+    v.push(item(1))
+    let idx = args.i64(0)
+    match args.str(1) {
+        "load" => { let unused = v[idx] },
+        "store" => { v[idx] = item(2) },
+        "field" => { v[idx].pos.x = 10 },
+        "pop" => { v.clear(); let unused = v.pop() },
+        _ => { println(v[idx].name) },
+    }
+    0
+}
+
+fn append(mut v: Vec[Item], x: i64) { v.push(item(x)) }
+fn grow(mut v: Vec[Item]) -> i64 {
+    append(mut v, 22)
+    42
+}
+
+fn records() -> Vec[Item] {
+    var v: Vec[Item] = Vec[Item].new()
+    append(mut v, 3)
+    append(mut v, 4)
+    v
+}
+
+struct Item { name: str, pos: Position, active: bool }
+struct Position { x: i64, y: f64 }
+fn item(x: i64) -> Item {
+    Item { name: "test", pos: Position { x: x, y: 1.25 }, active: true }
+}
+
+test "i64 operators and compound assignments on variables, fields and indices" {
+    var x = -8
+    x >>= 1
+    assert_eq(x, -4)
+    x >>>= 62
+    assert_eq(x, 3)
+    x <<= 4
+    x |= 15
+    x &= 55
+    x ^= 7
+    x %= 10
+    assert_eq(x, 8)
+    assert_eq(~x, -9)
+    assert_eq(-1 >>> 63, 1)
+    assert_eq(-8 >>> 65, ushr(-8, 1))
+    var v = Vec.zeroed(1)
+    v[0] |= 11
+    v[0] %= 6
+    v[0] <<= 3
+    assert_eq(v[0], 40)
+    var b = Bytes.zeroed(1)
+    b[0] ^= 255
+    b[0] &= 7
+    assert_eq(b[0], 7)
+    var p = item(7)
+    p.pos.x ^= 4
+    p.pos.x <<= 2
+    assert_eq(p.pos.x, 12)
+}
+
+fn classify(n: i64) -> str {
+    if n < 0 { "minus" } else if n == 0 { "zero" } else { "plus" }
+}
+fn choose(ok: bool) -> i64 { return if ok { 7 } else { 4 } }
+fn bump(mut n: i64) -> i64 { n += 1; n }
+
+test "typed if expressions, lazy branches, nested tails and statement if" {
+    var n = 0
+    let a = if true { if false { 10 } else { 20 } } else { bump(mut n) }
+    assert_eq(n, 0)
+    n = if a < 10 { 1 } else if a == 20 { let t = a / 2; t } else { 3 }
+    assert_eq(n, 10)
+    assert_eq(1 + if n == 10 { 2 } else { 3 }, 3)
+    assert_eq(choose(if n == 0 { true } else { false }), 4)
+    assert_eq(classify(-2) + classify(0) + classify(3), "minuszeroplus")
+    assert_eq(ushr(if true { -1 } else { 0 }, 63), 1)
+    let y = if n > 0 { 2 } else { 4.5 }
+    assert y == 2.0
+    if n == 10 { n += 1 }
+    assert_eq(n, 11)
+}
+
+test "element iteration, loop control, ranges and byte values" {
+    var v = Vec[i64].new()
+    for i in 1..=6 { v.push(i) }
+    var total = 0
+    for x in v {
+        if x == 2 { continue }
+        if x == 5 { break }
+        total += x
+    }
+    assert_eq(total, 8)
+    var fs = Vec[f64].new()
+    fs.push(1.25)
+    fs.push(2.5)
+    var sum = 0.0
+    for f in fs { sum += f }
+    assert sum == 3.75
+    var words = StrVec.new()
+    words.push("ab")
+    words.push("cd")
+    var out = ""
+    for word in words { out = out + word }
+    assert_eq(out, "abcd")
+    var b = Bytes.new()
+    b.push(0)
+    b.push(255)
+    var bytes = 0
+    for x in b { bytes += x }
+    for x in "\x80\xff" { bytes += x }
+    assert_eq(bytes, 638)
+    for x in Vec.new() { assert false }
+    for obj in records() { total += obj.pos.x }
+    assert_eq(total, 15)
+}
+
+test "interpolation, plain braces, nested expressions and concatenation" {
+    let name = "mix"
+    let x = -3
+    assert_eq(f"{{}} {{{name}}} {x * 2} {x < 0} {1.25}", "{} {mix} -6 true 1.25")
+    assert_eq(f"{false} {2.0} {if true { "ok" } else { "bad" }}", "false 2.0 ok")
+    assert_eq(f"outer {f"inner {x}"}!", "outer inner -3!")
+    assert_eq(f"" + "{a}" + "}" + "{{", "{a}}{{")
+    assert_eq(f"\n{item(8).pos.x}\t", "\n8\t")
+    var calls = 0
+    assert_eq(f"{bump(mut calls)}{bump(mut calls)}", "12")
+    assert_eq(calls, 2)
+}
+
+enum Mark { None, Some(i64) }
+test "integer and string match, alternatives, wildcard, statements and enum" {
+    var calls = 0
+    let label = match bump(mut calls) { -1 => "negative", 1 | 2 => "small", _ => "other" }
+    assert_eq(calls, 1)
+    assert_eq(label, "small")
+    assert_eq(match -7 { -8 | -7 => 42, _ => 0 }, 42)
+    let key = "m" + "ix"
+    let code = match key { "mix" => 1, "sort" => 2, _ => 3 }
+    assert_eq(code, 1)
+    match "none" { "mix" | "sort" => { calls = 0 }, _ => { calls += 2 } }
+    assert_eq(calls, 3)
+    with Arena.new() {
+        let mark = Mark.Some(9)
+        assert_eq(match mark { .None => 0, .Some(x) => x }, 9)
+    }
+    let score = match code { 0 => 0, _ => 1.5 }
+    assert score == 1.5
+}
+
+test "contiguous record layout, growth, value copies and direct nested writes" {
+    var small = Vec[Item].with_capacity(1)
+    small.push(item(0))
+    small[0].pos.x = grow(mut small)
+    assert_eq(small[0].pos.x, 42)
+    assert_eq(small[1].pos.x, 22)
+    var v = Vec[Item].with_capacity(1)
+    v.push(item(1))
+    v.push(v[0])
+    for i in 2..70 { append(mut v, i) }
+    assert_eq(v.len(), 70)
+    assert_eq(__tas_addr_of(v[1].name) - __tas_addr_of(v[0].name), 40)
+    let old = v[1]
+    v[1] = item(12)
+    v[1].pos.x ^= 3
+    v[1].pos.y += 1.0
+    v[1].name = "changed"
+    v[1].active = false
+    assert_eq(v[1].pos.x, 15)
+    assert v[1].pos.y == 2.25
+    assert_eq(v[1].name, "changed")
+    assert !v[1].active
+    assert_eq(old.pos.x, 1)
+    assert_eq(old.name, "test")
+    let popped = v.pop()
+    v.push(item(99))
+    assert_eq(popped.pos.x, 69)
+    var copy = v
+    copy[1].name = "copy"
+    assert_eq(v[1].name, "changed")
+    assert_eq(copy[1].name, "copy")
+    var total = 0
+    for obj in v {
+        if !obj.active { continue }
+        if obj.pos.x == 4 { break }
+        total += obj.pos.x
+    }
+    assert_eq(total, 6)
+    v.clear()
+    assert_eq(v.len(), 0)
+    v.push(old)
+    assert_eq(v[0].name, "test")
+}
+
+// The native slab allocator reuses the last freed block of a given size.
+// No other allocations occur between the drop and the next reservation.
+test "200 struct vector scope exits return the buffer to the allocator" {
+    var first = 0
+    for i in 0..200 {
+        var v = Vec[Item].with_capacity(128)
+        v.push(item(i))
+        let addr = __tas_addr_of(v[0].name)
+        if i == 0 { first = addr }
+        assert_eq(addr, first)
+        assert_eq(v[0].pos.x, i)
+        if i % 2 == 0 { continue }
+    }
+    // A return transfers ownership. Both indexing and pop must dispose of
+    // the temporary receiver once the element is safe to use.
+    var temp = 0
+    for i in 0..200 {
+        {
+            let v = records()
+            let addr = __tas_addr_of(v[0].name)
+            if i == 0 { temp = addr }
+            assert_eq(addr, temp)
+        }
+        assert_eq(records()[0].pos.x, 3)
+        assert_eq(records().pop().pos.x, 4)
+    }
+    var again = Vec[Item].with_capacity(128)
+    again.push(item(0))
+    assert_eq(__tas_addr_of(again[0].name), first)
+}
+
+test "loop exits diverge in value branches" {
+    var total = 0
+    for i in 0..10 {
+        let a = if i == 1 { continue } else { i }
+        let b = if i < 4 { 1 } else { break }
+        total += a + b
+    }
+    assert_eq(total, 8)
+}
+
+test "float formatting preserves signed zero, specials and large finite integers" {
+    let inf = 1.0 / 0.0
+    let nan = inf - inf
+    assert_eq(f"{nan} {inf} {-inf} {-0.0}", "NaN Inf -Inf -0.0")
+    assert_eq(std.fmt.f64_fixed(-0.0, 3), "-0.000")
+    assert_eq(std.fmt.f64_fixed(nan, 2), "NaN")
+    assert_eq(std.fmt.f64_fixed(-inf, 2), "-Inf")
+    let large = (1 << 62) as f64 * 2.0
+    assert_eq(f"{large}", "9223372036854775808.0")
+    assert_eq(std.fmt.f64_fixed(-large, 2), "-9223372036854775808.00")
+    assert_eq(std.fmt.f64_fixed(large * large, 0), "85070591730234615865843651857942052864")
+}
+
+fn dense(n: i64) -> i64 {
+    match n { -3 => 6, -1 | 1 => 9, 0 => 3, 2 => 42, 3 => 5, 4 => 77, _ => 23 }
+}
+fn high_dense(n: i64) -> i64 {
+    match n {
+        50000 => 1, 50001 => 50001, 50002 => 3, 50003 => 4, 50004 => 5, _ => 6,
+    }
+}
+
+test "dense match handles holes, alternatives, negative and large bases" {
+    assert_eq(dense(-4), 23)
+    assert_eq(dense(-3), 6)
+    assert_eq(dense(-2), 23)
+    assert_eq(dense(-1), 9)
+    assert_eq(dense(0), 3)
+    assert_eq(dense(1), 9)
+    assert_eq(dense(4), 77)
+    assert_eq(dense(5), 23)
+    assert_eq(dense(1 << 63), 23)
+    assert_eq(high_dense(50001), 50001)
+    assert_eq(high_dense(50004), 5)
+    assert_eq(high_dense(49999), 6)
+}
+
+test "element snapshots survive mutation and reallocation" {
+    var v = Vec[Item].with_capacity(1)
+    v.push(item(7))
+    for obj in v {
+        v[0].pos.x = 12
+        append(mut v, 36)
+        assert_eq(obj.pos.x, 7)
+        obj.pos.x += 1
+        assert_eq(v[0].pos.x, 12)
+    }
+    var sum = 0
+    for obj in v { if obj.active { sum += obj.pos.x } }
+    assert_eq(sum, 48)
+}
+
+test "multiple guarded blocks and nested induction variables" {
+    var v = Vec.zeroed(7)
+    for i in 0..v.len() {
+        if i == 3 { continue }
+        if i < 3 { v[i] = 1 } else { v[i] = 2 }
+        for j in (i + 1)..v.len() { v[i] += 1 }
+    }
+    assert_eq(v[0], 7)
+    assert_eq(v[3], 0)
+    assert_eq(v[4], 4)
+    assert_eq(v[6], 2)
+}
+
+fn pair_dot(a: Vec[f64], b: Vec[f64], n: i64, offset: i64) -> f64 {
+    var x = 1.0
+    var y = 2.0
+    var p = offset
+    for i in 0..n {
+        let t = a[i]
+        x += t * b[p]
+        y += t * b[p + 1]
+        p += 3
+    }
+    x * 100.0 + y + p as f64
+}
+
+test "independent dot products preserve initial lanes, stride and empty ranges" {
+    var a = Vec[f64].new()
+    a.push(2.0)
+    a.push(3.0)
+    var b = Vec[f64].new()
+    for i in 0..6 { b.push(i as f64) }
+    assert pair_dot(a, b, 0, 1) == 103.0
+    assert pair_dot(a, b, 2, 1) == 1528.0
+}

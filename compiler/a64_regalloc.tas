@@ -494,7 +494,8 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                         phi_coalesce[pvi] = pid
                         // Check if `pv` can safely reuse `pid`'s live register in-place on pure backedge `pred_b -> pb_scan`!
                         if pv >= 0 && m.inst_blk[pv] == pred_b && m.inst_ty[pv] == m.inst_ty[pid] &&
-                           ra_can_reuse_dying_src(m.inst_op[pv]) &&
+                           (ra_can_reuse_dying_src(m.inst_op[pv]) ||
+                            (m.inst_op[pv] == MIR_OP_VFMLA_2D() && m.inst_a[pv] == pid)) &&
                            m.blk_succ0[pred_b] == pb_scan && m.blk_succ1[pred_b] == -1 &&
                            iv_end[pvi] == pred_end {
                             // Verify `pid` is NOT read after `pv` in `pred_b` AND no call/syscall occurs after `pv` in `pred_b`

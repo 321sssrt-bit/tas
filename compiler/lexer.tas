@@ -81,6 +81,11 @@ pub fn TOK_GT() -> i64        { 73 }
 pub fn TOK_GE() -> i64        { 74 }
 pub fn TOK_ANDAND() -> i64    { 75 }
 pub fn TOK_OROR() -> i64      { 76 }
+pub fn TOK_USHR() -> i64      { 78 }
+pub fn TOK_TILDE() -> i64     { 79 }
+pub fn TOK_COMPOUND() -> i64  { 80 } // int_val = underlying operator token
+pub fn TOK_FPART() -> i64     { 81 } // literal prefix followed by an expression
+pub fn TOK_FEND() -> i64      { 82 }
 pub fn TOK_ERROR() -> i64     { 99 }
 
 pub struct TokenList {
@@ -417,6 +422,10 @@ pub fn lex_source(src: str) -> TokenList {
     let n = src.len()
     var pos: i64 = 0
     var line: i64 = 1
+    // Brace depth at each interpolation boundary. Strings and comments inside
+    // an expression are handled by the ordinary lexer, including nested f"...".
+    var depth: i64 = 0
+    var holes = Vec.new()
 
     while pos < n {
         let c = src.byte_at(pos)
@@ -468,8 +477,10 @@ pub fn lex_source(src: str) -> TokenList {
             }
         }
 
+        let fmt_start = c == 102 && pos + 1 < n && src.byte_at(pos + 1) == 34
+        let fmt_resume = c == 125 && holes.len() > 0 && holes[holes.len() - 1] == depth
         // Identifier or keyword
-        if lex_is_alpha(c) {
+        if !fmt_start && lex_is_alpha(c) {
             let start = pos
             pos += 1
             while pos < n && (lex_is_alpha(src.byte_at(pos)) || lex_is_digit(src.byte_at(pos))) {
@@ -548,12 +559,36 @@ pub fn lex_source(src: str) -> TokenList {
         }
 
         // String literal "..."
-        if c == 34 {
+        if c == 34 || fmt_start || fmt_resume {
+            var kind = TOK_STR()
+            if fmt_start { pos += 1; kind = TOK_FEND() }
+            if fmt_resume {
+                let _hole = holes.pop()
+                lex_push(mut out, TOK_RBRACE(), 0, "}", line)
+                kind = TOK_FEND()
+            }
             pos += 1
             var sb = Bytes.new()
             var closed = false
             while pos < n {
                 let sc = src.byte_at(pos)
+                if kind == TOK_FEND() && (sc == 123 || sc == 125) {
+                    if pos + 1 < n && src.byte_at(pos + 1) == sc {
+                        sb.push(sc)
+                        pos += 2
+                        continue
+                    }
+                    if sc == 125 {
+                        out.has_error = 1
+                        out.error_msg = "unmatched } in interpolated string"
+                        return out
+                    }
+                    holes.push(depth)
+                    kind = TOK_FPART()
+                    pos += 1
+                    closed = true
+                    break
+                }
                 if sc == 34 {
                     pos += 1
                     closed = true
@@ -593,7 +628,7 @@ pub fn lex_source(src: str) -> TokenList {
                 out.error_msg = "unterminated string literal"
                 return out
             }
-            lex_push(mut out, TOK_STR(), 0, str.from_bytes(sb), line)
+            lex_push(mut out, kind, 0, str.from_bytes(sb), line)
             continue
         }
 
@@ -603,13 +638,20 @@ pub fn lex_source(src: str) -> TokenList {
 
         if c == 40 { lex_push(mut out, TOK_LPAREN(), 0, "(", line); pos += 1; continue }
         if c == 41 { lex_push(mut out, TOK_RPAREN(), 0, ")", line); pos += 1; continue }
-        if c == 123 { lex_push(mut out, TOK_LBRACE(), 0, "{", line); pos += 1; continue }
-        if c == 125 { lex_push(mut out, TOK_RBRACE(), 0, "}", line); pos += 1; continue }
+        if c == 123 { depth += 1; lex_push(mut out, TOK_LBRACE(), 0, "{", line); pos += 1; continue }
+        if c == 125 { depth -= 1; lex_push(mut out, TOK_RBRACE(), 0, "}", line); pos += 1; continue }
         if c == 91 { lex_push(mut out, TOK_LBRACKET(), 0, "[", line); pos += 1; continue }
         if c == 93 { lex_push(mut out, TOK_RBRACKET(), 0, "]", line); pos += 1; continue }
         if c == 44 { lex_push(mut out, TOK_COMMA(), 0, ",", line); pos += 1; continue }
         if c == 58 { lex_push(mut out, TOK_COLON(), 0, ":", line); pos += 1; continue }
         if c == 59 { lex_push(mut out, TOK_SEMI(), 0, ";", line); pos += 1; continue }
+        if c == 126 { lex_push(mut out, TOK_TILDE(), 0, "~", line); pos += 1; continue }
+        if nx == 61 {
+            if c == 37 { lex_push(mut out, TOK_COMPOUND(), TOK_PERCENT(), "%=", line); pos += 2; continue }
+            if c == 94 { lex_push(mut out, TOK_COMPOUND(), TOK_CARET(), "^=", line); pos += 2; continue }
+            if c == 38 { lex_push(mut out, TOK_COMPOUND(), TOK_AMP(), "&=", line); pos += 2; continue }
+            if c == 124 { lex_push(mut out, TOK_COMPOUND(), TOK_PIPE(), "|=", line); pos += 2; continue }
+        }
         if c == 37 { lex_push(mut out, TOK_PERCENT(), 0, "%", line); pos += 1; continue }
         if c == 94 { lex_push(mut out, TOK_CARET(), 0, "^", line); pos += 1; continue }
         if c == 47 {
@@ -660,15 +702,29 @@ pub fn lex_source(src: str) -> TokenList {
             else { lex_push(mut out, TOK_BANG(), 0, "!", line); pos += 1 }
             continue
         }
+        if (c == 60 || c == 62) && nx == c {
+            let start = pos
+            var op = TOK_SHL()
+            pos += 2
+            if c == 62 {
+                op = TOK_SHR()
+                if pos < n && src.byte_at(pos) == 62 { pos += 1; op = TOK_USHR() }
+            }
+            if pos < n && src.byte_at(pos) == 61 {
+                pos += 1
+                lex_push(mut out, TOK_COMPOUND(), op, str.slice(src, start, pos), line)
+            } else {
+                lex_push(mut out, op, 0, str.slice(src, start, pos), line)
+            }
+            continue
+        }
         if c == 60 {
-            if nx == 60 { lex_push(mut out, TOK_SHL(), 0, "<<", line); pos += 2 }
-            else if nx == 61 { lex_push(mut out, TOK_LE(), 0, "<=", line); pos += 2 }
+            if nx == 61 { lex_push(mut out, TOK_LE(), 0, "<=", line); pos += 2 }
             else { lex_push(mut out, TOK_LT(), 0, "<", line); pos += 1 }
             continue
         }
         if c == 62 {
-            if nx == 62 { lex_push(mut out, TOK_SHR(), 0, ">>", line); pos += 2 }
-            else if nx == 61 { lex_push(mut out, TOK_GE(), 0, ">=", line); pos += 2 }
+            if nx == 61 { lex_push(mut out, TOK_GE(), 0, ">=", line); pos += 2 }
             else { lex_push(mut out, TOK_GT(), 0, ">", line); pos += 1 }
             continue
         }
@@ -688,6 +744,10 @@ pub fn lex_source(src: str) -> TokenList {
         return out
     }
 
+    if holes.len() > 0 {
+        out.has_error = 1
+        out.error_msg = "unterminated interpolation"
+    }
     lex_push(mut out, TOK_EOF(), 0, "", line)
     out
 }

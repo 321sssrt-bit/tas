@@ -118,19 +118,25 @@ pub struct ParsedType {
     id: i64,
 }
 
+// Negative ids keep forward references distinct from resolved struct ids.
+fn par_vec_type(mut prog: AstProgram, elem: ParsedType) -> ParsedType {
+    if elem.kind == AST_TY_STR() { return ParsedType { kind: AST_TY_STRVEC(), id: -1 } }
+    if elem.kind == AST_TY_F64() { return ParsedType { kind: AST_TY_VEC_F64(), id: -1 } }
+    if elem.kind == AST_TY_I64() { return ParsedType { kind: AST_TY_VEC_I64(), id: -1 } }
+    prog.std_modules.insert("struct_vec", 1)
+    var id: i64 = -1
+    if elem.kind == AST_TY_STRUCT() { id = elem.id }
+    if elem.kind == AST_TY_UNKNOWN() && elem.id >= 0 { id = -2 - elem.id }
+    ParsedType { kind: AST_TY_VEC_STRUCT(), id: id }
+}
+
 pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
     // `[i64]` slice/vec shorthand
     if par_kind(p) == TOK_LBRACKET() {
         par_advance(mut p)
         let inner = par_parse_type_fwd(mut p, mut prog)
         let _ok = par_expect(mut p, TOK_RBRACKET(), "]")
-        if inner.kind == AST_TY_STR() {
-            return ParsedType { kind: AST_TY_STRVEC(), id: -1 }
-        }
-        if inner.kind == AST_TY_F64() {
-            return ParsedType { kind: AST_TY_VEC_F64(), id: -1 }
-        }
-        return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
+        return par_vec_type(mut prog, inner)
     }
     if par_kind(p) != TOK_IDENT() {
         par_fail(mut p, "type name")
@@ -145,11 +151,11 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
             par_advance(mut p)
         }
     }
-    var elem_kind: i64 = AST_TY_UNKNOWN()
+    var element = ParsedType { kind: AST_TY_I64(), id: -1 }
     if par_kind(p) == TOK_LBRACKET() {
         par_advance(mut p)
         let elem = par_parse_type_fwd(mut p, mut prog)
-        elem_kind = elem.kind
+        element = elem
         while par_kind(p) == TOK_COMMA() {
             par_advance(mut p)
             let _e2 = par_parse_type_fwd(mut p, mut prog)
@@ -158,7 +164,7 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
     } else if par_kind(p) == TOK_LT() {
         par_advance(mut p)
         let elem = par_parse_type_fwd(mut p, mut prog)
-        elem_kind = elem.kind
+        element = elem
         while par_kind(p) == TOK_COMMA() {
             par_advance(mut p)
             let _e2 = par_parse_type_fwd(mut p, mut prog)
@@ -178,9 +184,7 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
     if str.eq(name, "JsonDoc") { prog.std_modules.insert("json", 1); return ParsedType { kind: AST_TY_JSON_DOC(), id: -1 } }
     if str.eq(name, "v128") { return ParsedType { kind: AST_TY_V128(), id: -1 } }
     if str.eq(name, "Vec") {
-        if elem_kind == AST_TY_STR() { return ParsedType { kind: AST_TY_STRVEC(), id: -1 } }
-        if elem_kind == AST_TY_F64() { return ParsedType { kind: AST_TY_VEC_F64(), id: -1 } }
-        return ParsedType { kind: AST_TY_VEC_I64(), id: -1 }
+        return par_vec_type(mut prog, element)
     }
     if str.eq(name, "RtHashMap") { prog.std_modules.insert("map", 1) }
     if str.eq(name, "RtBinaryHeap") { prog.std_modules.insert("heap", 1) }
@@ -244,7 +248,7 @@ pub fn par_binop_prec(tok_k: i64) -> i64 {
     if tok_k == TOK_AMP() { return 5 }
     if tok_k == TOK_EQEQ() || tok_k == TOK_NE() { return 6 }
     if tok_k == TOK_LT() || tok_k == TOK_LE() || tok_k == TOK_GT() || tok_k == TOK_GE() { return 7 }
-    if tok_k == TOK_SHL() || tok_k == TOK_SHR() { return 8 }
+    if tok_k == TOK_SHL() || tok_k == TOK_SHR() || tok_k == TOK_USHR() { return 8 }
     if tok_k == TOK_PLUS() || tok_k == TOK_MINUS() { return 9 }
     if tok_k == TOK_STAR() || tok_k == TOK_SLASH() || tok_k == TOK_PERCENT() { return 10 }
     0
@@ -261,6 +265,7 @@ pub fn par_tok_to_binop(tok_k: i64) -> i64 {
     if tok_k == TOK_CARET() { return AST_OP_BITXOR() }
     if tok_k == TOK_SHL() { return AST_OP_SHL() }
     if tok_k == TOK_SHR() { return AST_OP_SHR() }
+    if tok_k == TOK_USHR() { return AST_OP_USHR() }
     if tok_k == TOK_EQEQ() { return AST_OP_EQ() }
     if tok_k == TOK_NE() { return AST_OP_NE() }
     if tok_k == TOK_LT() { return AST_OP_LT() }
@@ -295,6 +300,34 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
         par_advance(mut p)
         return ast_new_expr(mut prog, AST_EXPR_BOOL(), ln, 0, 0, 0, 0)
     }
+    if k == TOK_IF() {
+        let st = par_parse_if_stmt(mut p, mut prog)
+        return par_if_value(mut prog, st)
+    }
+    if k == TOK_FPART() || k == TOK_FEND() {
+        prog.std_modules.insert("fmt", 1)
+        var parts = Vec.new()
+        let saved = p.allow_struct_lit
+        p.allow_struct_lit = 1
+        while p.has_error == 0 {
+            let piece = par_kind(p)
+            if piece != TOK_FPART() && piece != TOK_FEND() { par_fail(mut p, "string continuation"); break }
+            if par_text(p).len() > 0 {
+                let sid = ast_add_str(mut prog, par_text(p))
+                parts.push(ast_new_expr(mut prog, AST_EXPR_STR(), par_line(p), sid, 0, 0, 0))
+            }
+            par_advance(mut p)
+            if piece == TOK_FEND() { break }
+            par_skip_nl(mut p)
+            parts.push(par_parse_expr(mut p, mut prog))
+            par_skip_nl(mut p)
+            let _end = par_expect(mut p, TOK_RBRACE(), "}")
+        }
+        p.allow_struct_lit = saved
+        let off = prog.pool.len()
+        for i in 0..parts.len() { prog.pool.push(parts[i]) }
+        return ast_new_expr(mut prog, AST_EXPR_FORMAT(), ln, off, parts.len(), 0, 0)
+    }
     if k == TOK_STR() {
         let sid = ast_add_str(mut prog, par_text(p))
         par_advance(mut p)
@@ -313,6 +346,7 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
     }
     if k == TOK_LBRACE() {
         let blk = par_parse_block(mut p, mut prog)
+        par_value_tail(mut prog, blk)
         return ast_new_expr(mut prog, AST_EXPR_BLOCK(), ln, blk, 0, 0, 0)
     }
     if k == TOK_MATCH() {
@@ -328,6 +362,10 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
             par_advance(mut p) // consume '['
             let elem = par_parse_type_fwd(mut p, mut prog)
             let _rb = par_expect(mut p, TOK_RBRACKET(), "]")
+            let vt = par_vec_type(mut prog, elem)
+            if vt.kind == AST_TY_VEC_STRUCT() {
+                return ast_new_expr(mut prog, AST_EXPR_VEC_TYPE(), ln, vt.id, 0, 0, 0)
+            }
             var gname = "Vec"
             if elem.kind == AST_TY_F64() { gname = "Vec[f64]" }
             else if elem.kind == AST_TY_STR() { gname = "StrVec" }
@@ -533,6 +571,12 @@ pub fn par_parse_unary(mut p: Parser, mut prog: AstProgram) -> i64 {
         let sub = par_parse_unary(mut p, mut prog)
         return ast_new_expr(mut prog, AST_EXPR_UNOP(), ln, AST_UNOP_NEG(), sub, 0, 0)
     }
+    if k == TOK_TILDE() {
+        par_advance(mut p)
+        let sub = par_parse_unary(mut p, mut prog)
+        let mask = ast_new_expr(mut prog, AST_EXPR_INT(), ln, -1, 0, 0, 0)
+        return ast_new_expr(mut prog, AST_EXPR_BINOP(), ln, AST_OP_BITXOR(), sub, mask, 0)
+    }
     if k == TOK_BANG() {
         par_advance(mut p)
         let sub = par_parse_unary(mut p, mut prog)
@@ -583,38 +627,61 @@ pub fn par_parse_match(mut p: Parser, mut prog: AstProgram) -> i64 {
     par_skip_nl(mut p)
     while par_kind(p) != TOK_RBRACE() && par_kind(p) != TOK_EOF() && p.has_error == 0 {
         var en_id: i64 = -1
-        if par_kind(p) == TOK_IDENT() && par_peek_kind(p, 1) == TOK_DOT() {
-            en_id = ast_add_str(mut prog, par_text(p))
-            par_advance(mut p)
-        }
-        if par_kind(p) == TOK_DOT() {
-            par_advance(mut p)
-        }
         var vn_id: i64 = -1
-        if par_kind(p) == TOK_IDENT() {
-            vn_id = ast_add_str(mut prog, par_text(p))
+        var binds = Vec.new()
+        if par_kind(p) == TOK_INT() || par_kind(p) == TOK_MINUS() || par_kind(p) == TOK_STR() {
+            en_id = AST_ARM_LITERAL()
+            while p.has_error == 0 {
+                if par_kind(p) != TOK_INT() && par_kind(p) != TOK_STR() &&
+                   !(par_kind(p) == TOK_MINUS() && par_peek_kind(p, 1) == TOK_INT()) {
+                    par_fail(mut p, "integer or string literal")
+                    break
+                }
+                let neg = par_kind(p) == TOK_MINUS()
+                if neg { par_advance(mut p) }
+                let pat = par_parse_primary(mut p, mut prog)
+                if neg { prog.expr_a[pat] = 0 - prog.expr_a[pat] }
+                binds.push(pat)
+                if par_kind(p) != TOK_PIPE() { break }
+                par_advance(mut p)
+                par_skip_nl(mut p)
+            }
+        } else if par_kind(p) == TOK_IDENT() && str.eq(par_text(p), "_") && par_peek_kind(p, 1) == TOK_FATARROW() {
+            en_id = AST_ARM_DEFAULT()
             par_advance(mut p)
         } else {
-            par_fail(mut p, "match variant name")
-            break
-        }
-        var binds = Vec.new()
-        if par_kind(p) == TOK_LPAREN() {
-            par_advance(mut p)
-            while par_kind(p) != TOK_RPAREN() && par_kind(p) != TOK_EOF() {
-                if par_kind(p) == TOK_IDENT() {
-                    binds.push(ast_add_str(mut prog, par_text(p)))
-                    par_advance(mut p)
-                }
-                if par_kind(p) == TOK_COMMA() { par_advance(mut p) } else { break }
+            if par_kind(p) == TOK_IDENT() && par_peek_kind(p, 1) == TOK_DOT() {
+                en_id = ast_add_str(mut prog, par_text(p))
+                par_advance(mut p)
             }
-            let _rp = par_expect(mut p, TOK_RPAREN(), ")")
+            if par_kind(p) == TOK_DOT() {
+                par_advance(mut p)
+            }
+            if par_kind(p) == TOK_IDENT() {
+                vn_id = ast_add_str(mut prog, par_text(p))
+                par_advance(mut p)
+            } else {
+                par_fail(mut p, "match variant name")
+                break
+            }
+            if par_kind(p) == TOK_LPAREN() {
+                par_advance(mut p)
+                while par_kind(p) != TOK_RPAREN() && par_kind(p) != TOK_EOF() {
+                    if par_kind(p) == TOK_IDENT() {
+                        binds.push(ast_add_str(mut prog, par_text(p)))
+                        par_advance(mut p)
+                    }
+                    if par_kind(p) == TOK_COMMA() { par_advance(mut p) } else { break }
+                }
+                let _rp = par_expect(mut p, TOK_RPAREN(), ")")
+            }
         }
         let _fa = par_expect(mut p, TOK_FATARROW(), "=>")
         par_skip_nl(mut p)
         var blk: i64 = -1
         if par_kind(p) == TOK_LBRACE() {
             blk = par_parse_block(mut p, mut prog)
+            par_value_tail(mut prog, blk)
         } else {
             let saved2 = p.allow_struct_lit
             p.allow_struct_lit = 1
@@ -655,6 +722,27 @@ pub fn par_parse_match(mut p: Parser, mut prog: AstProgram) -> i64 {
         i += 1
     }
     ast_new_expr(mut prog, AST_EXPR_MATCH(), ln, scrut, off, 0, 0)
+}
+
+// Only reinterpret a trailing statement in a value context. In particular
+// a procedure ending in an ordinary if keeps its statement semantics.
+fn par_value_tail(mut prog: AstProgram, blk: i64) {
+    if blk < 0 || prog.blk_tail[blk] >= 0 || prog.blk_stmt_cnt[blk] == 0 { return }
+    let n = prog.blk_stmt_cnt[blk]
+    let st = prog.pool[prog.blk_stmt_off[blk] + n - 1]
+    if prog.stmt_kind[st] == AST_STMT_IF() && prog.stmt_c[st] >= 0 {
+        let e = par_if_value(mut prog, st)
+        prog.blk_stmt_cnt[blk] = n - 1
+        prog.blk_tail[blk] = e
+    }
+}
+
+fn par_if_value(mut prog: AstProgram, st: i64) -> i64 {
+    let yes = prog.stmt_b[st]
+    let no = prog.stmt_c[st]
+    par_value_tail(mut prog, yes)
+    par_value_tail(mut prog, no)
+    ast_new_expr(mut prog, AST_EXPR_IF(), prog.stmt_line[st], prog.stmt_a[st], yes, no, 0)
 }
 
 // ---- Statement & Block Parsing ----
@@ -746,6 +834,12 @@ pub fn par_parse_stmt(mut p: Parser, mut prog: AstProgram) -> i64 {
         let saved = p.allow_struct_lit
         p.allow_struct_lit = 0
         let start_e = par_parse_expr(mut p, mut prog)
+        if par_kind(p) != TOK_DOTDOT() && par_kind(p) != TOK_DOTDOTEQ() {
+            p.allow_struct_lit = saved
+            par_skip_nl(mut p)
+            let body = par_parse_block(mut p, mut prog)
+            return ast_new_stmt(mut prog, AST_STMT_EACH(), ln, vname, start_e, 0, 0, body)
+        }
         var incl: i64 = 0
         if par_kind(p) == TOK_DOTDOTEQ() {
             incl = 1
@@ -859,9 +953,10 @@ pub fn par_parse_stmt(mut p: Parser, mut prog: AstProgram) -> i64 {
     p.allow_struct_lit = saved
 
     let nk = par_kind(p)
-    if nk == TOK_EQ() || nk == TOK_PLUSEQ() || nk == TOK_MINUSEQ() || nk == TOK_STAREQ() || nk == TOK_SLASHEQ() {
+    if nk == TOK_COMPOUND() || nk == TOK_EQ() || nk == TOK_PLUSEQ() || nk == TOK_MINUSEQ() || nk == TOK_STAREQ() || nk == TOK_SLASHEQ() {
         var aop = AST_ASSIGN_EQ()
-        if nk == TOK_PLUSEQ() { aop = AST_ASSIGN_ADD() }
+        if nk == TOK_COMPOUND() { aop = par_tok_to_binop(par_int(p)) }
+        else if nk == TOK_PLUSEQ() { aop = AST_ASSIGN_ADD() }
         else if nk == TOK_MINUSEQ() { aop = AST_ASSIGN_SUB() }
         else if nk == TOK_STAREQ() { aop = AST_ASSIGN_MUL() }
         else if nk == TOK_SLASHEQ() { aop = AST_ASSIGN_DIV() }
@@ -1099,6 +1194,7 @@ pub fn par_parse_fn_decl(mut p: Parser, mut prog: AstProgram, is_pub: i64) {
 
     par_skip_nl(mut p)
     let body = par_parse_block(mut p, mut prog)
+    if ret_k != AST_TY_VOID() { par_value_tail(mut prog, body) }
     // A final handler may supply the function's value. Use an explicit return
     // so normal return checking and handler cleanup apply to its tail.
     if ret_k != AST_TY_VOID() && prog.blk_tail[body] < 0 && prog.blk_stmt_cnt[body] > 0 {
@@ -1142,6 +1238,7 @@ pub fn par_parse_fn_decl(mut p: Parser, mut prog: AstProgram, is_pub: i64) {
 // Only the umbrella's own imports are optional. Explicit file imports
 // (including dependencies of an optional module) always load normally.
 fn par_stdlib_required(prog: AstProgram, rel: str) -> bool {
+    if str.eq(rel, "rt_struct_vec.tas") { return prog.std_modules.has("struct_vec") }
     if str.eq(rel, "std_map.tas") { return prog.std_modules.has("map") }
     if str.eq(rel, "std_heap.tas") { return prog.std_modules.has("heap") }
     if str.eq(rel, "std_sha256.tas") { return prog.std_modules.has("crypto") }
@@ -1262,6 +1359,13 @@ fn par_parse_source(src: str, file_path: str, mut prog: AstProgram, mut loaded_f
 }
 
 // Resolve forward-referenced struct/enum types across all decls, stmts, and struct literals.
+fn par_vec_id(prog: AstProgram, id: i64) -> i64 {
+    if id >= -1 { return id }
+    let sid = ast_find_struct(prog, prog.str_pool[-2 - id])
+    if sid >= 0 { return sid }
+    id
+}
+
 pub fn par_resolve_forward_types(mut prog: AstProgram) {
     // Enum payload types may refer to the enum being defined or to later types.
     for eid in 0..prog.enum_names.len() {
@@ -1270,6 +1374,7 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
             let off = prog.pool[variant + 1]
             let n = prog.pool[variant + 2]
             for i in 0..n {
+                if prog.pool[off + i] == AST_TY_VEC_STRUCT() { prog.pool[off + n + i] = par_vec_id(prog, prog.pool[off + n + i]) }
                 if prog.pool[off + i] == AST_TY_UNKNOWN() {
                     let nm = prog.str_pool[prog.pool[off + n + i]]
                     let sid = ast_find_struct(prog, nm)
@@ -1280,9 +1385,10 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
             }
         }
     }
-    // 1. Resolve struct field types and recompute struct byte sizes (2 passes for nested fwd structs)
+    // A chain of forward references may require one layout pass per level.
     var pass: i64 = 0
-    while pass < 2 {
+    while pass < prog.struct_names.len() {
+        var changed = false
         var sid: i64 = 0
         while sid < prog.struct_names.len() {
             let foff = prog.struct_field_off[sid]
@@ -1292,6 +1398,7 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
             while i < fcnt {
                 var fk = prog.pool[foff + i * 3 + 1]
                 var fid = prog.pool[foff + i * 3 + 2]
+                if fk == AST_TY_VEC_STRUCT() { prog.pool[foff + i * 3 + 2] = par_vec_id(prog, prog.pool[foff + i * 3 + 2]) }
                 if fk == AST_TY_UNKNOWN() && fid >= 0 {
                     let tnm = prog.str_pool[fid]
                     let s2 = ast_find_struct(prog, tnm)
@@ -1305,15 +1412,18 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
                 i += 1
             }
             if bsz == 0 { bsz = 8 }
+            if prog.struct_byte_size[sid] != bsz { changed = true }
             prog.struct_byte_size[sid] = bsz
             sid += 1
         }
+        if !changed { break }
         pass += 1
     }
 
     // 2. Resolve function param & return types
     var fid: i64 = 0
     while fid < prog.fn_names.len() {
+        if prog.fn_ret_ty_kind[fid] == AST_TY_VEC_STRUCT() { prog.fn_ret_ty_id[fid] = par_vec_id(prog, prog.fn_ret_ty_id[fid]) }
         if prog.fn_ret_ty_kind[fid] == AST_TY_UNKNOWN() && prog.fn_ret_ty_id[fid] >= 0 {
             let tnm = prog.str_pool[prog.fn_ret_ty_id[fid]]
             let s2 = ast_find_struct(prog, tnm)
@@ -1327,6 +1437,7 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
         while pi < pcnt {
             let pk = prog.pool[poff + pi * 4 + 1]
             let pid = prog.pool[poff + pi * 4 + 2]
+            if pk == AST_TY_VEC_STRUCT() { prog.pool[poff + pi * 4 + 2] = par_vec_id(prog, prog.pool[poff + pi * 4 + 2]) }
             if pk == AST_TY_UNKNOWN() && pid >= 0 {
                 let tnm = prog.str_pool[pid]
                 let s2 = ast_find_struct(prog, tnm)
@@ -1342,6 +1453,7 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
     // 3. Resolve `let` explicit type annotations & forward struct literals
     var st_i: i64 = 0
     while st_i < prog.stmt_kind.len() {
+        if prog.stmt_kind[st_i] == AST_STMT_LET() && prog.stmt_b[st_i] == AST_TY_VEC_STRUCT() { prog.stmt_c[st_i] = par_vec_id(prog, prog.stmt_c[st_i]) }
         if prog.stmt_kind[st_i] == AST_STMT_LET() && prog.stmt_b[st_i] == AST_TY_UNKNOWN() && prog.stmt_c[st_i] >= 0 {
             let tnm = prog.str_pool[prog.stmt_c[st_i]]
             let s2 = ast_find_struct(prog, tnm)
@@ -1353,6 +1465,7 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
     }
     var ex_i: i64 = 0
     while ex_i < prog.expr_kind.len() {
+        if prog.expr_kind[ex_i] == AST_EXPR_VEC_TYPE() { prog.expr_a[ex_i] = par_vec_id(prog, prog.expr_a[ex_i]) }
         if prog.expr_kind[ex_i] == AST_EXPR_STRUCT_LIT() && prog.expr_a[ex_i] < 0 {
             let sname = prog.str_pool[prog.expr_c[ex_i]]
             prog.expr_a[ex_i] = ast_find_struct(prog, sname)

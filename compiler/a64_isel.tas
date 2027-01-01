@@ -222,8 +222,14 @@ pub fn isel_emit_prologue(mut code: Bytes, ra: RegAllocResult, fl: FrameLayout) 
     var v: i64 = 8
     while v <= 15 {
         if (ra.callee_vec_mask & (1 << v)) != 0 {
-            isel_emit_store_fp_vec(mut code, v, voff)
-            voff += 16
+            if v < 15 && (ra.callee_vec_mask & (1 << (v + 1))) != 0 {
+                a64_emit(mut code, a64_stp_q_off(v, v + 1, 29, voff))
+                v += 1
+                voff += 32
+            } else {
+                isel_emit_store_fp_vec(mut code, v, voff)
+                voff += 16
+            }
         }
         v += 1
     }
@@ -240,8 +246,14 @@ pub fn isel_emit_epilogue_body(mut code: Bytes, ra: RegAllocResult, fl: FrameLay
     var v: i64 = 8
     while v <= 15 {
         if (ra.callee_vec_mask & (1 << v)) != 0 {
-            isel_emit_load_fp_vec(mut code, v, voff)
-            voff += 16
+            if v < 15 && (ra.callee_vec_mask & (1 << (v + 1))) != 0 {
+                a64_emit(mut code, a64_ldp_q_off(v, v + 1, 29, voff))
+                v += 1
+                voff += 32
+            } else {
+                isel_emit_load_fp_vec(mut code, v, voff)
+                voff += 16
+            }
         }
         v += 1
     }
@@ -592,6 +604,85 @@ fn isel_alu(mut code: Bytes, insn: i64, flags: i64) {
     else { a64_emit(mut code, insn) }
 }
 
+// Keep a normal two-successor CFG through SSA and register allocation.
+// At emission, bypass only single-entry comparisons with no edge moves.
+// This handles literal match arms and equivalent chains of equality tests.
+fn isel_jump_table(mut code: Bytes, m: MirModule, ra: RegAllocResult, fl: FrameLayout,
+                   first: i64, b0: i64, mut preds: Vec[i64], mut fix_off: Vec[i64],
+                   mut fix_kind: Vec[i64], mut fix_blk: Vec[i64]) -> bool {
+    let key = m.inst_a[m.blk_tail[first]]
+    var chain = Vec.new()
+    var lo = 0
+    var hi = 0
+    var b = first
+    while true {
+        let term = m.blk_tail[b]
+        if term < 0 || m.inst_op[term] != MIR_OP_BR_CMP() || m.inst_a[term] != key ||
+           m.extra[m.inst_c[term]] != MIR_CMP_EQ() { break }
+        let rhs = m.inst_b[term]
+        if m.inst_op[rhs] != MIR_OP_CONST_I64() { break }
+        if b != first {
+            let head = m.blk_head[b]
+            if preds[b - b0] != 1 || (head != term && (head != rhs || m.inst_next[head] != term)) { break }
+            // A materialized constant may be live in an arm. Only a
+            // dedicated match pattern is guaranteed to have no other use.
+            if head == rhs && (m.inst_flags[term] & MIR_FL_PATTERN()) == 0 &&
+               (ra_reg(ra, rhs) >= 0 || ra_spill(ra, rhs) >= 0) { break }
+        }
+        let hit = m.blk_succ0[b]
+        let miss = m.blk_succ1[b]
+        if miss <= b || isel_needs_phi_copies(m, ra, b, hit) || isel_needs_phi_copies(m, ra, b, miss) { break }
+        let n = m.inst_a[rhs]
+        if chain.len() == 0 || n < lo { lo = n }
+        if chain.len() == 0 || n > hi { hi = n }
+        chain.push(b)
+        b = miss
+    }
+    let span = hi - lo
+    if chain.len() < 5 || span < 0 || span > 2 * chain.len() { return false }
+    var slots = Vec.zeroed(span + 1)
+    for i in 0..chain.len() {
+        let arm_blk = chain[i]
+        let k = m.inst_a[m.inst_b[m.blk_tail[arm_blk]]] - lo
+        if slots[k] == 0 { slots[k] = m.blk_succ0[arm_blk] + 1 }
+        if i > 0 { preds[arm_blk - b0] = -1 }
+    }
+    let src = isel_read_gpr(mut code, ra, fl, key, 16)
+    var index = src
+    if lo != 0 {
+        if lo > 0 && lo <= 4095 { a64_emit(mut code, a64_sub_imm(16, src, lo, 0)) }
+        else if lo < 0 && lo >= -4095 { a64_emit(mut code, a64_add_imm(16, src, 0 - lo, 0)) }
+        else {
+            a64_emit_mov_imm64(mut code, 17, lo)
+            a64_emit(mut code, a64_sub_reg(16, src, 17, 0, 0))
+        }
+        index = 16
+    }
+    if span <= 4095 { a64_emit(mut code, a64_cmp_imm(index, span)) }
+    else {
+        a64_emit_mov_imm64(mut code, 17, span)
+        a64_emit(mut code, a64_cmp_reg(index, 17))
+    }
+    fix_off.push(code.len())
+    fix_kind.push(2)
+    fix_blk.push(b)
+    a64_emit(mut code, a64_bcond(A64_COND_HI(), 0))
+    a64_emit(mut code, a64_adr(17, 16))
+    a64_emit(mut code, a64_ldrsw_idx_lsl2(16, 17, index))
+    a64_emit(mut code, a64_add_reg(16, 17, 16, 0, 0))
+    a64_emit(mut code, a64_br(16))
+    let table = code.len()
+    for i in 0..slots.len() {
+        var target = slots[i] - 1
+        if target < 0 { target = b }
+        fix_off.push(code.len())
+        fix_kind.push(0 - table)
+        fix_blk.push(target)
+        a64_emit(mut code, 0)
+    }
+    true
+}
+
 // ---- Emit a single MIR function into `ElfImage` for target OS ----
 pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os: i64) {
     let fname = m.fn_names[fid]
@@ -616,9 +707,19 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
     var fix_kind = Vec.new() // 1=B26, 2=B19, 3=TBZ14
     var fix_blk = Vec.new()
     var bounds_branches = Vec.new()
+    var preds = Vec.zeroed(bn)
+    if bn >= 6 {
+        for block in b0..(b0 + bn) {
+            let t = m.blk_succ0[block]
+            let f = m.blk_succ1[block]
+            if t >= 0 { preds[t - b0] = preds[t - b0] + 1 }
+            if f >= 0 { preds[f - b0] = preds[f - b0] + 1 }
+        }
+    }
 
     var b = b0
     while b < b0 + bn {
+        if preds[b - b0] < 0 { b += 1; continue }
         // Align loop headers to 16 bytes for optimal front-end fetch bandwidth
         if m.blk_loop_depth[b] > 0 && b > b0 && m.blk_loop_depth[b - 1] < m.blk_loop_depth[b] {
             while (img.text.len() & 15) != 0 {
@@ -1660,6 +1761,11 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
                 let pred = m.extra[c]
                 let t_blk = m.extra[c + 1]
                 let f_blk = m.extra[c + 2]
+                if bn >= 6 && pred == MIR_CMP_EQ() && m.inst_op[bb] == MIR_OP_CONST_I64() &&
+                   f_blk > b && m.inst_op[m.blk_tail[f_blk]] == MIR_OP_BR_CMP() &&
+                   isel_jump_table(mut img.text, m, ra, fl, b, b0, mut preds, mut fix_off, mut fix_kind, mut fix_blk) {
+                    break
+                }
                 let rn = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
                 let cond = isel_cmp_to_cond(pred)
                 // Fast inverted fallthrough when t_blk == b + 1 and no phi copies on either edge -> 1 branch instead of 2!
@@ -2029,7 +2135,10 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
         let fk = fix_kind[fi]
         let tb = fix_blk[fi]
         let toff = blk_off[tb - b0]
-        if fk == 1 {
+        if fk < 0 {
+            // Signed byte displacement relative to the table base.
+            img.text.set_u32_le(po, toff + fk)
+        } else if fk == 1 {
             a64_patch_b26(mut img.text, po, toff)
         } else if fk == 2 {
             a64_patch_b19(mut img.text, po, toff)

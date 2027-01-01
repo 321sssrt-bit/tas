@@ -71,6 +71,12 @@ pub fn sc_scan_expr(mut prog: AstProgram, eid: i64) {
     } else if k == AST_EXPR_RACE() {
         sc_scan_block(mut prog, a)
         sc_scan_block(mut prog, b)
+    } else if k == AST_EXPR_IF() {
+        sc_scan_expr(mut prog, a)
+        sc_scan_block(mut prog, b)
+        sc_scan_block(mut prog, c)
+    } else if k == AST_EXPR_FORMAT() {
+        for i in 0..b { sc_scan_expr(mut prog, prog.pool[a + i]) }
     } else if k == AST_EXPR_MATCH() {
         sc_scan_expr(mut prog, a)
         let cnt = prog.pool[b]
@@ -103,6 +109,9 @@ pub fn sc_scan_stmt(mut prog: AstProgram, sid: i64) {
     } else if k == AST_STMT_WHILE() {
         sc_scan_expr(mut prog, a)
         sc_scan_block(mut prog, b)
+    } else if k == AST_STMT_EACH() {
+        sc_scan_expr(mut prog, b)
+        sc_scan_block(mut prog, e)
     } else if k == AST_STMT_FOR() {
         sc_scan_expr(mut prog, b)
         sc_scan_expr(mut prog, c)
@@ -525,6 +534,7 @@ pub fn pe_eval_expr(prog: AstProgram, mut env: PeEnv, eid: i64) -> i64 {
         if a == AST_OP_BITXOR() { return lv ^ rv }
         if a == AST_OP_SHL() { return lv << (rv & 63) }
         if a == AST_OP_SHR() { return lv >> (rv & 63) }
+        if a == AST_OP_USHR() { return ushr(lv, rv & 63) }
         if a == AST_OP_EQ() { if lv == rv { return 1 } else { return 0 } }
         if a == AST_OP_NE() { if lv != rv { return 1 } else { return 0 } }
         if a == AST_OP_LT() { if lv < rv { return 1 } else { return 0 } }
@@ -639,6 +649,7 @@ pub fn pe_eval_block(prog: AstProgram, mut env: PeEnv, bid: i64) -> i64 {
             if b == AST_ASSIGN_ADD() { nv = pe_lookup(env, nm) + rv }
             else if b == AST_ASSIGN_SUB() { nv = pe_lookup(env, nm) - rv }
             else if b == AST_ASSIGN_MUL() { nv = pe_lookup(env, nm) * rv }
+            else if b != AST_ASSIGN_EQ() { env.aborted = 1; return 0 }
             pe_set(mut env, nm, nv)
         } else if sk == AST_STMT_IF() {
             let cv = pe_eval_expr(prog, mut env, a)

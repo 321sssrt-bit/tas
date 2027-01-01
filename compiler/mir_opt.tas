@@ -557,6 +557,7 @@ pub fn mir_opt_mem2reg_fn(mut m: MirModule, fid: i64) -> i64 {
                 if li >= 0 {
                     if m.inst_a[id] == 8 { state[li] = 1 }
                     else if m.inst_a[id] == 16 { state[li] = 2 }
+                    else if m.inst_a[id] == 24 && m.inst_c[id] > 0 { state[li] = 4 }
                 }
             }
             id = m.inst_next[id]
@@ -574,7 +575,12 @@ pub fn mir_opt_mem2reg_fn(mut m: MirModule, fid: i64) -> i64 {
             let bb = m.inst_b[id]
             let c = m.inst_c[id]
 
-            if op == MIR_OP_LOAD64() && bb == 0 {
+            // State 4 is a fixed-size zeroed container. Only header
+            // reads and the compiler's own init/drop may use its address.
+            if op == MIR_OP_LOAD64() && (bb == 8 || bb == 16) {
+                let ai = mir_rng_idx(rng, a)
+                if ai >= 0 && state[ai] != 4 { state[ai] = 0 }
+            } else if op == MIR_OP_LOAD64() && bb == 0 {
                 let ai = mir_rng_idx(rng, a)
                 if ai >= 0 {
                     if state[ai] == 2 { state[ai] = 0 }
@@ -583,33 +589,33 @@ pub fn mir_opt_mem2reg_fn(mut m: MirModule, fid: i64) -> i64 {
             } else if op == MIR_OP_STORE64() && c == 0 {
                 let ai = mir_rng_idx(rng, a)
                 if ai >= 0 {
-                    if state[ai] == 2 { state[ai] = 0 }
+                    if state[ai] == 2 || state[ai] == 4 { state[ai] = 0 }
                     else if state[ai] == 1 { seen_i64_use[ai] = 1 }
                 }
                 mir_mark_escaped_off(mut state, rng, bb)
             } else if op == MIR_OP_FLOAD64() && bb == 0 {
                 let ai = mir_rng_idx(rng, a)
                 if ai >= 0 {
-                    if state[ai] == 2 { state[ai] = 0 }
+                    if state[ai] == 2 || state[ai] == 4 { state[ai] = 0 }
                     else if state[ai] == 1 { seen_f64_use[ai] = 1 }
                 }
             } else if op == MIR_OP_FSTORE64() && c == 0 {
                 let ai = mir_rng_idx(rng, a)
                 if ai >= 0 {
-                    if state[ai] == 2 { state[ai] = 0 }
+                    if state[ai] == 2 || state[ai] == 4 { state[ai] = 0 }
                     else if state[ai] == 1 { seen_f64_use[ai] = 1 }
                 }
                 mir_mark_escaped_off(mut state, rng, bb)
             } else if op == MIR_OP_VLOAD128() && bb == 0 {
                 let ai = mir_rng_idx(rng, a)
                 if ai >= 0 {
-                    if state[ai] == 1 { state[ai] = 0 }
+                    if state[ai] == 1 || state[ai] == 4 { state[ai] = 0 }
                     else if state[ai] == 2 { seen_vec_use[ai] = 1 }
                 }
             } else if op == MIR_OP_VSTORE128() && c == 0 {
                 let ai = mir_rng_idx(rng, a)
                 if ai >= 0 {
-                    if state[ai] == 1 { state[ai] = 0 }
+                    if state[ai] == 1 || state[ai] == 4 { state[ai] = 0 }
                     else if state[ai] == 2 { seen_vec_use[ai] = 1 }
                 }
                 mir_mark_escaped_off(mut state, rng, bb)
@@ -625,7 +631,9 @@ pub fn mir_opt_mem2reg_fn(mut m: MirModule, fid: i64) -> i64 {
                 let cnt = m.extra[bb]
                 var k: i64 = 0
                 while k < cnt {
-                    mir_mark_escaped_off(mut state, rng, m.extra[bb + 1 + k])
+                    if k != 0 || (m.inst_flags[id] & MIR_FL_INIT_OR_DROP()) == 0 {
+                        mir_mark_escaped_off(mut state, rng, m.extra[bb + 1 + k])
+                    }
                     k += 1
                 }
             } else if op == MIR_OP_CSEL_GT() {
@@ -703,6 +711,16 @@ pub fn mir_opt_mem2reg_fn(mut m: MirModule, fid: i64) -> i64 {
         while id != -1 && allocas.len() < 64 {
             let li = mir_rng_idx(rng, id)
             var st = state[li]
+            if m.inst_op[id] == MIR_OP_LOAD64() && (m.inst_flags[id] & MIR_FL_CONTAINER_LEN()) != 0 {
+                let slot = m.inst_a[id]
+                let si = mir_rng_idx(rng, slot)
+                if si >= 0 && state[si] == 4 {
+                    m.inst_op[id] = MIR_OP_CONST_I64()
+                    m.inst_a[id] = m.inst_c[slot] - 1
+                    m.inst_b[id] = 0
+                    m.inst_flags[id] = MIR_FL_PURE() | MIR_FL_NO_TRAP()
+                }
+            }
             if st == 1 {
                 if seen_i64_use[li] != 0 && seen_f64_use[li] != 0 {
                     state[li] = 0
@@ -1338,7 +1356,6 @@ pub fn mir_opt_peephole_fn(mut m: MirModule, fid: i64, allow_fma: bool) -> i64 {
                     changed += 1
                 }
             } else if allow_fma && has_fmul && op == MIR_OP_FADD() && bb >= 0 && m.inst_op[bb] == MIR_OP_FMUL() &&
-                      (a < 0 || m.inst_op[a] != MIR_OP_PHI()) &&
                       mir_rng_idx(rng, bb) >= 0 && fmul_uses[mir_rng_idx(rng, bb)] == 1 {
                 m.inst_op[id] = MIR_OP_FMADD()
                 m.inst_a[id] = m.inst_a[bb]
@@ -1346,7 +1363,6 @@ pub fn mir_opt_peephole_fn(mut m: MirModule, fid: i64, allow_fma: bool) -> i64 {
                 m.inst_c[id] = a
                 changed += 1
             } else if allow_fma && has_fmul && op == MIR_OP_FADD() && a >= 0 && m.inst_op[a] == MIR_OP_FMUL() &&
-                      (bb < 0 || m.inst_op[bb] != MIR_OP_PHI()) &&
                       mir_rng_idx(rng, a) >= 0 && fmul_uses[mir_rng_idx(rng, a)] == 1 {
                 m.inst_op[id] = MIR_OP_FMADD()
                 m.inst_a[id] = m.inst_a[a]
@@ -1354,7 +1370,6 @@ pub fn mir_opt_peephole_fn(mut m: MirModule, fid: i64, allow_fma: bool) -> i64 {
                 m.inst_c[id] = bb
                 changed += 1
             } else if allow_fma && has_fmul && op == MIR_OP_FSUB() && bb >= 0 && m.inst_op[bb] == MIR_OP_FMUL() &&
-                      (a < 0 || m.inst_op[a] != MIR_OP_PHI()) &&
                       mir_rng_idx(rng, bb) >= 0 && fmul_uses[mir_rng_idx(rng, bb)] == 1 {
                 m.inst_op[id] = MIR_OP_FMSUB()
                 m.inst_a[id] = m.inst_a[bb]
@@ -2191,7 +2206,7 @@ pub fn mir_opt_if_convert_fn(mut m: MirModule, fid: i64) -> i64 {
             if top == MIR_OP_BR() {
                 t_blk = m.inst_b[term]
                 f_blk = m.inst_c[term]
-            } else if top == MIR_OP_BR_CMP() {
+            } else if top == MIR_OP_BR_CMP() && (m.inst_flags[term] & MIR_FL_PATTERN()) == 0 {
                 let off = m.inst_c[term]
                 t_blk = m.extra[off + 1]
                 f_blk = m.extra[off + 2]
@@ -2491,12 +2506,23 @@ pub fn mir_opt_local_cse_fn(mut m: MirModule, fid: i64) -> i64 {
     let rng = mir_fn_inst_range(m, fid)
     if rng.span < 4 { return 0 }
 
+    // A fallthrough with one predecessor inherits the exact same
+    // available loads and guards, including across short-circuit tests.
+    var preds = Vec.zeroed(bn)
+    for block in b0..(b0 + bn) {
+        let t = m.blk_succ0[block]
+        let f = m.blk_succ1[block]
+        if t >= 0 { preds[t - b0] = preds[t - b0] + 1 }
+        if f >= 0 { preds[f - b0] = preds[f - b0] + 1 }
+    }
     var alias = Vec.new()
     var seen = Vec.new()
     var changed: i64 = 0
     var b = b0
     while b < b0 + bn {
-        seen.clear()
+        if b == b0 || preds[b - b0] != 1 || (m.blk_succ0[b - 1] != b && m.blk_succ1[b - 1] != b) {
+            seen.clear()
+        }
         var id = m.blk_head[b]
         while id != -1 {
             let nxt = m.inst_next[id]
@@ -2552,11 +2578,23 @@ pub fn mir_opt_local_cse_fn(mut m: MirModule, fid: i64) -> i64 {
                     }
                     k += 1
                 }
+            } else if op == MIR_OP_BOUNDS() {
+                // Identical SSA operands imply an identical unsigned test,
+                // even across stores. A changed length has a new SSA id.
+                var proven = mir_is_const(m, a) && mir_is_const(m, bb) && ult(m.inst_a[a], m.inst_a[bb])
+                var k = seen.len() - 1
+                while !proven && k >= 0 {
+                    let prev = seen[k]
+                    if prev >= 0 && m.inst_op[prev] == op && m.inst_a[prev] == a && m.inst_b[prev] == bb { proven = true }
+                    k -= 1
+                }
+                if proven { mir_unlink(mut m, id) } else { seen.push(id) }
             } else if op == MIR_OP_ADD() || op == MIR_OP_LOAD64() || op == MIR_OP_LOAD64_IDX() ||
                       op == MIR_OP_LOAD32_IDX() || op == MIR_OP_LOAD8_IDX() ||
                       op == MIR_OP_FLOAD64() || op == MIR_OP_FLOAD64_IDX() ||
                       op == MIR_OP_CONST_F64() ||
-                      (op == MIR_OP_CONST_I64() && (a < -4095 || a > 4095)) {
+                      (op == MIR_OP_CONST_I64() && (m.inst_flags[id] & MIR_FL_PATTERN()) == 0 &&
+                       (a < -4095 || a > 4095)) {
                 var found: i64 = -1
                 var k = seen.len() - 1
                 while k >= 0 {
@@ -2703,30 +2741,33 @@ pub fn mir_opt_unroll4_fn(mut m: MirModule, fid: i64) -> i64 {
                 let pred = m.extra[toff]
                 let body = m.extra[toff + 1]
                 let limit = m.inst_b[term]
-                if pred == MIR_CMP_SLT() && m.inst_a[term] == iv &&
+                if (pred == MIR_CMP_SLT() || pred == MIR_CMP_SLE()) && m.inst_a[term] == iv &&
                    body >= b0 && body < b0 + bn && body != b &&
                    m.blk_succ0[body] == b && m.blk_succ1[body] == -1 &&
                    limit >= 0 && m.inst_blk[limit] != b && m.inst_blk[limit] != body {
                     let i0 = m.blk_head[body]
                     var st_id: i64 = -1
                     var add_id: i64 = -1
+                    var checked_len = -1
                     var body_ok = true
-                    var cnt: i64 = 0
                     var cur = i0
                     while cur != -1 && cur != m.blk_tail[body] {
                         let op = m.inst_op[cur]
                         if (op == MIR_OP_STORE8_IDX() || op == MIR_OP_STORE32_IDX() || op == MIR_OP_STORE64_IDX()) && st_id == -1 {
                             st_id = cur
+                        } else if op == MIR_OP_BOUNDS() && st_id == -1 && checked_len < 0 &&
+                                  m.inst_a[cur] == iv && m.inst_blk[m.inst_b[cur]] < b {
+                            checked_len = m.inst_b[cur]
                         } else if op == MIR_OP_ADD() && add_id == -1 && (m.inst_flags[cur] & MIR_FL_WORD()) == 0 {
                             add_id = cur
                         } else {
                             body_ok = false
                             break
                         }
-                        cnt += 1
                         cur = m.inst_next[cur]
                     }
-                    if body_ok && cnt == 2 && st_id != -1 && add_id != -1 &&
+                    if body_ok && st_id != -1 && add_id != -1 &&
+                       (pred == MIR_CMP_SLT() || checked_len >= 0) &&
                        m.blk_tail[body] != -1 && m.inst_op[m.blk_tail[body]] == MIR_OP_JMP() {
                         let st_op = m.inst_op[st_id]
                         let base = m.inst_a[st_id]
@@ -2783,9 +2824,18 @@ pub fn mir_opt_unroll4_fn(mut m: MirModule, fid: i64) -> i64 {
                                 let step3 = mir_binop(mut m, b_chk, MIR_OP_ADD(), step2, step)
                                 let stride4 = mir_binop(mut m, b_chk, MIR_OP_SHL(), step, c2)
                                 let ok_rem = mir_cmp(mut m, b_chk, MIR_CMP_SGE(), rem, stride4)
-                                let ok_all = mir_binop(mut m, b_chk, MIR_OP_AND(),
+                                var ok_all = mir_binop(mut m, b_chk, MIR_OP_AND(),
                                     mir_binop(mut m, b_chk, MIR_OP_AND(), ok_s1, ok_s2),
                                     mir_binop(mut m, b_chk, MIR_OP_AND(), ok_lt, ok_rem))
+                                if checked_len >= 0 {
+                                    // Unrolled body stores only at init <= i < limit.
+                                    // The original checked loop handles the tail,
+                                    // inclusive endpoint, and every failed proof.
+                                    let lo_ok = mir_cmp(mut m, b_chk, MIR_CMP_SGE(), iv_init, c0)
+                                    let hi_ok = mir_cmp(mut m, b_chk, MIR_CMP_SLE(), limit, checked_len)
+                                    ok_all = mir_binop(mut m, b_chk, MIR_OP_AND(), ok_all,
+                                        mir_binop(mut m, b_chk, MIR_OP_AND(), lo_ok, hi_ok))
+                                }
                                 let limit4 = mir_binop(mut m, b_chk, MIR_OP_SUB(), limit, stride4)
                                 let _brc = mir_br(mut m, b_chk, ok_all, b_u4, hdr_n)
 
@@ -2952,10 +3002,23 @@ pub fn mir_opt_inline_leaves_fn(mut m: MirModule, fid: i64, can_inline: Vec[i64]
     inlined
 }
 
-// After LICM and CSE, identical SSA lengths prove that no intervening
-// mutation could change the bound. Require the guard and the increment
-// to be dominated by the strict signed comparison's true edge. Starting
-// nonnegative and adding exactly 1 below INT64_MAX cannot wrap.
+// Compare SSA lengths after LICM/CSE. A reloaded or stale length cannot
+// match. Subtracting a nonnegative constant from a length cannot underflow.
+fn mir_limit_fits(m: MirModule, limit: i64, length: i64) -> bool {
+    if limit == length { return true }
+    if mir_is_const(m, length) && mir_is_const(m, limit) {
+        return m.inst_a[limit] <= m.inst_a[length]
+    }
+    if m.inst_op[limit] != MIR_OP_SUB() || m.inst_a[limit] != length { return false }
+    let delta = m.inst_b[limit]
+    (m.inst_flags[length] & MIR_FL_CONTAINER_LEN()) != 0 && mir_is_const(m, delta) && m.inst_a[delta] >= 0
+}
+
+fn mir_unit_step(m: MirModule, id: i64, iv: i64) -> bool {
+    id >= 0 && m.inst_op[id] == MIR_OP_ADD() && m.inst_a[id] == iv &&
+    mir_is_const(m, m.inst_b[id]) && m.inst_a[m.inst_b[id]] == 1
+}
+
 fn mir_counted_bounds(mut m: MirModule, fid: i64) {
     let start = m.fn_blk_start[fid]
     let count = m.fn_blk_count[fid]
@@ -2967,33 +3030,50 @@ fn mir_counted_bounds(mut m: MirModule, fid: i64) {
         if t >= 0 { preds[t - start] = preds[t - start] + 1 }
         if f >= 0 { preds[f - start] = preds[f - start] + 1 }
     }
+    var post = Vec.new()
     for hdr in start..(start + count) {
         let term = m.blk_tail[hdr]
         if term < 0 || m.inst_op[term] != MIR_OP_BR_CMP() || m.extra[m.inst_c[term]] != MIR_CMP_SLT() { continue }
         let iv = m.inst_a[term]
-        let length = m.inst_b[term]
+        let limit = m.inst_b[term]
         let body = m.blk_succ0[hdr]
-        if body <= hdr || preds[body - start] != 1 || m.inst_op[length] != MIR_OP_LOAD64() ||
-           m.inst_op[iv] != MIR_OP_PHI() || m.inst_blk[iv] != hdr { continue }
+        if body <= hdr || preds[body - start] != 1 || m.inst_op[iv] != MIR_OP_PHI() || m.inst_blk[iv] != hdr { continue }
         let off = m.inst_a[iv]
         if m.extra[off] != 2 || preds[hdr - start] != 2 { continue }
-        var init = m.extra[off + 2]
-        var next = m.extra[off + 4]
-        if !mir_is_const(m, init) {
-            init = m.extra[off + 4]
-            next = m.extra[off + 2]
-        }
-        if !mir_is_const(m, init) || m.inst_a[init] < 0 || next < 0 || m.inst_op[next] != MIR_OP_ADD() ||
-           m.inst_a[next] != iv || !mir_is_const(m, m.inst_b[next]) || m.inst_a[m.inst_b[next]] != 1 { continue }
-        let step = m.inst_blk[next]
-        if step != body && (step <= body || m.blk_succ0[body] != step || preds[step - start] != 1) { continue }
-        var id = m.blk_head[body]
-        while id >= 0 {
-            let following = m.inst_next[id]
-            if m.inst_op[id] == MIR_OP_BOUNDS() && m.inst_a[id] == iv && m.inst_b[id] == length {
-                mir_unlink(mut m, id)
+        var entry = off + 1
+        var back = off + 3
+        if m.extra[entry] >= hdr { entry = off + 3; back = off + 1 }
+        let init = m.extra[entry + 1]
+        let next = m.extra[back + 1]
+        let latch = m.extra[back]
+        if m.extra[entry] < start || m.extra[entry] >= hdr || latch <= hdr ||
+           !mir_unit_step(m, next, iv) || m.inst_blk[next] != latch ||
+           m.blk_succ0[latch] != hdr || m.blk_succ1[latch] >= 0 { continue }
+        if init < 0 || !((mir_is_const(m, init) && m.inst_a[init] >= 0) || (m.inst_flags[init] & MIR_FL_NONNEG()) != 0) { continue }
+
+        // All blocks are reachable in RPO. Cut the guard's unique true
+        // edge. Exactly the blocks left unreachable are dominated by it.
+        var bypass = Vec.zeroed(count)
+        bypass[body - start] = 1
+        post.clear()
+        mir_rpo_dfs(m, start, count, start, mut bypass, mut post)
+        bypass[body - start] = 0
+        if bypass[latch - start] != 0 { continue }
+        m.inst_flags[iv] = m.inst_flags[iv] | MIR_FL_NONNEG()
+        for b in body..(start + count) {
+            if bypass[b - start] != 0 { continue }
+            var id = m.blk_head[b]
+            while id >= 0 {
+                let following = m.inst_next[id]
+                if m.inst_op[id] == MIR_OP_BOUNDS() && m.inst_a[id] == iv && mir_limit_fits(m, limit, m.inst_b[id]) {
+                    mir_unlink(mut m, id)
+                } else if mir_unit_step(m, id, iv) {
+                    // iv < limit <= INT64_MAX, so iv+1 is a valid start
+                    // for nested loops, even when the outer bound is dynamic.
+                    m.inst_flags[id] = m.inst_flags[id] | MIR_FL_NONNEG()
+                }
+                id = following
             }
-            id = following
         }
     }
 }
@@ -3115,10 +3195,10 @@ pub fn mir_optimize_module_opts(mut m: MirModule, glitchless: bool) {
             let _c1 = mir_opt_const_fold_fn(mut m, fid)
             let _p = mir_opt_peephole_fn(mut m, fid, allow_fma)
             let ic = mir_opt_if_convert_fn(mut m, fid)
-            if ic > 0 {
-                let _mg = mir_merge_linear_blks_fn(mut m, fid)
-                mir_sort_rpo_fn(mut m, fid)
-            }
+            // Merge straight-line latches so backedge values can reuse
+            // their PHI registers even in loops with no converted branch.
+            let mg = mir_merge_linear_blks_fn(mut m, fid)
+            if ic > 0 || mg > 0 { mir_sort_rpo_fn(mut m, fid) }
             let _h = mir_analyze_loops_and_licm_fn(mut m, fid)
             let _md = mir_opt_magic_div_fn(mut m, fid)
             let _cse = mir_opt_local_cse_fn(mut m, fid)

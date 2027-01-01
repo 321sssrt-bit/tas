@@ -4,17 +4,19 @@ use "ast.tas"
 // Primitive types use AST_TY_* directly. Nominal types keep their declaration
 // index above the low byte, so distinct struct/enum declarations never unify.
 fn tc_type(k: i64, id: i64) -> i64 {
-    if k == AST_TY_STRUCT() || k == AST_TY_ENUM() { return (id << 8) | k }
+    if k == AST_TY_STRUCT() || k == AST_TY_ENUM() || k == AST_TY_VEC_STRUCT() { return (id << 8) | k }
     k
 }
 
 struct TypeChecker {
     names: StrVec,
     types: Vec[i64],
+    branches: Vec[i64], // (expr, result type) pairs for typed MIR joins
     builtins: StrMap,
     signatures: StrVec,
     owner: str,
     result: i64,
+    loop_depth: i64,
     failed: bool,
 }
 
@@ -33,6 +35,9 @@ fn tc_name(p: AstProgram, t: i64) -> str {
     if t == AST_TY_BINARY_HEAP() { return "BinaryHeap" }
     if t == AST_TY_JSON_DOC() { return "JsonDoc" }
     if t == AST_TY_V128() { return "v128" }
+    if (t & 255) == AST_TY_VEC_STRUCT() && t >= 0 {
+        return str.concat("Vec[", str.concat(p.struct_names[t >> 8], "]"))
+    }
     if (t & 255) == AST_TY_STRUCT() { return p.struct_names[t >> 8] }
     if (t & 255) == AST_TY_ENUM() { return p.enum_names[t >> 8] }
     "unknown"
@@ -359,7 +364,54 @@ fn tc_variant(p: AstProgram, mut t: TypeChecker, id: i64, name: str, off: i64, l
     tc_type(AST_TY_ENUM(), id)
 }
 
+// Only records with a fixed, trivially copyable layout may be stored inline.
+fn tc_flat_struct(p: AstProgram, sid: i64, depth: i64) -> bool {
+    if sid < 0 || depth >= p.struct_names.len() { return false }
+    for i in 0..p.struct_field_cnt[sid] {
+        let off = p.struct_field_off[sid] + i * 3
+        let k = p.pool[off + 1]
+        if k == AST_TY_STRUCT() {
+            if !tc_flat_struct(p, p.pool[off + 2], depth + 1) { return false }
+        } else if !tc_numeric(k) && k != AST_TY_BOOL() && k != AST_TY_STR() {
+            return false
+        }
+    }
+    true
+}
+
+fn tc_valid_type(p: AstProgram, k: i64, id: i64) -> bool {
+    if k == AST_TY_VEC_STRUCT() { return tc_flat_struct(p, id, 0) }
+    k != AST_TY_UNKNOWN() && k != AST_TY_VOID()
+}
+
+fn tc_vec_method(p: AstProgram, mut t: TypeChecker, sid: i64, ctor: bool, name: str, off: i64, ln: i64) -> i64 {
+    let elem = tc_type(AST_TY_STRUCT(), sid)
+    var arg = AST_TY_VOID()
+    var result = AST_TY_VOID()
+    if ctor {
+        if !tc_flat_struct(p, sid, 0) { return tc_error(mut t, ln, "Vec requires a flat value struct") }
+        if str.eq(name, "with_capacity") { arg = AST_TY_I64() }
+        else if !str.eq(name, "new") { return tc_error(mut t, ln, "unknown struct vector constructor") }
+        result = tc_type(AST_TY_VEC_STRUCT(), sid)
+    } else if str.eq(name, "push") { arg = elem }
+    else if str.eq(name, "pop") { result = elem }
+    else if str.eq(name, "len") { result = AST_TY_I64() }
+    else if !str.eq(name, "clear") { return tc_error(mut t, ln, "unknown struct vector method") }
+    var n: i64 = 0
+    if arg != AST_TY_VOID() { n = 1 }
+    if p.pool[off] != n { return tc_arity(mut t, ln, name, n, p.pool[off]) }
+    if n == 1 {
+        if p.pool[off + 2] != 0 { return tc_error(mut t, ln, "unexpected mut argument") }
+        let got = tc_expr(p, mut t, p.pool[off + 1])
+        tc_expect(p, mut t, ln, arg, got, name)
+    }
+    result
+}
+
 fn tc_method(p: AstProgram, mut t: TypeChecker, recv: i64, name: str, off: i64, ln: i64) -> i64 {
+    if p.expr_kind[recv] == AST_EXPR_VEC_TYPE() {
+        return tc_vec_method(p, mut t, p.expr_a[recv], true, name, off, ln)
+    }
     if p.expr_kind[recv] == AST_EXPR_VAR() {
         let r = p.str_pool[p.expr_a[recv]]
         let en = p.enum_map.get_or(r, -1)
@@ -380,6 +432,9 @@ fn tc_method(p: AstProgram, mut t: TypeChecker, recv: i64, name: str, off: i64, 
         }
     }
     let ty = tc_expr(p, mut t, recv)
+    if (ty & 255) == AST_TY_VEC_STRUCT() {
+        return tc_vec_method(p, mut t, ty >> 8, false, name, off, ln)
+    }
     if str.eq(name, "len") && ((ty >= AST_TY_STR() && ty <= AST_TY_JSON_DOC()) || ty == AST_TY_VEC_F64()) {
         if p.pool[off] != 0 { return tc_arity(mut t, ln, name, 0, p.pool[off]) }
         return AST_TY_I64()
@@ -401,6 +456,11 @@ fn tc_index(p: AstProgram, mut t: TypeChecker, a: i64, b: i64, ln: i64) -> i64 {
     let ty = tc_expr(p, mut t, a)
     let idx = tc_expr(p, mut t, b)
     tc_expect(p, mut t, ln, AST_TY_I64(), idx, "index")
+    tc_element(p, mut t, ty, ln)
+}
+
+fn tc_element(p: AstProgram, mut t: TypeChecker, ty: i64, ln: i64) -> i64 {
+    if (ty & 255) == AST_TY_VEC_STRUCT() { return tc_type(AST_TY_STRUCT(), ty >> 8) }
     if ty == AST_TY_VEC_I64() || ty == AST_TY_BYTES() { return AST_TY_I64() }
     if ty == AST_TY_VEC_F64() { return AST_TY_F64() }
     if ty == AST_TY_STRVEC() { return AST_TY_STR() }
@@ -408,9 +468,10 @@ fn tc_index(p: AstProgram, mut t: TypeChecker, a: i64, b: i64, ln: i64) -> i64 {
 }
 
 fn tc_binary(p: AstProgram, mut t: TypeChecker, op: i64, l: i64, r: i64, ln: i64) -> i64 {
+    if op == AST_OP_ADD() && l == AST_TY_STR() && r == l { return l }
     if op == AST_OP_AND() || op == AST_OP_OR() {
         if l == AST_TY_BOOL() && l == r { return AST_TY_BOOL() }
-    } else if op >= AST_OP_EQ() {
+    } else if op >= AST_OP_EQ() && op <= AST_OP_GE() {
         if tc_numeric(l) && tc_numeric(r) { return AST_TY_BOOL() }
         if op <= AST_OP_NE() && l == r && (l == AST_TY_STR() || l == AST_TY_BOOL()) { return AST_TY_BOOL() }
     } else if l == AST_TY_I64() && r == AST_TY_I64() {
@@ -422,14 +483,39 @@ fn tc_binary(p: AstProgram, mut t: TypeChecker, op: i64, l: i64, r: i64, ln: i64
         str.concat(" and ", tc_name(p, r)))))
 }
 
+fn tc_join(p: AstProgram, mut t: TypeChecker, ln: i64, left: i64, right: i64) -> i64 {
+    if left == -1 || left == AST_TY_UNKNOWN() { return right }
+    if right == -1 || left == right { return left }
+    if tc_numeric(left) && tc_numeric(right) { return AST_TY_F64() }
+    tc_error(mut t, ln, str.concat("incompatible branches: ", str.concat(tc_name(p, left),
+        str.concat(" and ", tc_name(p, right)))))
+}
+
 fn tc_match(p: AstProgram, mut t: TypeChecker, scrut: i64, off: i64, ln: i64) -> i64 {
     let ty = tc_expr(p, mut t, scrut)
-    if (ty & 255) != AST_TY_ENUM() { return tc_error(mut t, ln, "match requires an enum") }
+    let literal = ty == AST_TY_I64() || ty == AST_TY_STR()
+    if !literal && (ty & 255) != AST_TY_ENUM() { return tc_error(mut t, ln, "match requires enum, i64 or str") }
+    var fallback = false
     let id = ty >> 8
     var result = AST_TY_UNKNOWN()
     for i in 0..p.pool[off] {
         let arm = off + 1 + i * 5
         let en = p.pool[arm]
+        if literal {
+            if en == AST_ARM_DEFAULT() {
+                if i + 1 != p.pool[off] { return tc_error(mut t, ln, "wildcard must be last") }
+                fallback = true
+            } else if en == AST_ARM_LITERAL() {
+                for j in 0..p.pool[arm + 3] {
+                    let pat = tc_expr(p, mut t, p.pool[p.pool[arm + 2] + j])
+                    tc_expect(p, mut t, ln, ty, pat, "match pattern")
+                }
+            } else { return tc_error(mut t, ln, "expected literal pattern or _") }
+            let got = tc_block(p, mut t, p.pool[arm + 4])
+            result = tc_join(p, mut t, ln, result, got)
+            continue
+        }
+        if en < -1 { return tc_error(mut t, ln, "expected enum variant") }
         if en >= 0 && !str.eq(p.str_pool[en], p.enum_names[id]) { return tc_error(mut t, ln, "wrong enum in match arm") }
         let name = p.str_pool[p.pool[arm + 1]]
         let tag = ast_enum_variant_tag(p, id, name)
@@ -445,9 +531,9 @@ fn tc_match(p: AstProgram, mut t: TypeChecker, scrut: i64, off: i64, ln: i64) ->
         }
         let got = tc_block(p, mut t, p.pool[arm + 4])
         tc_restore(mut t, saved)
-        if result == AST_TY_UNKNOWN() { result = got }
-        else { tc_expect(p, mut t, ln, result, got, "match arm") }
+        result = tc_join(p, mut t, ln, result, got)
     }
+    if literal && !fallback { return tc_error(mut t, ln, "literal match requires a final _ arm") }
     result
 }
 
@@ -504,7 +590,29 @@ fn tc_expr(p: AstProgram, mut t: TypeChecker, e: i64) -> i64 {
         return tc_error(mut t, ln, "invalid cast")
     }
     if k == AST_EXPR_BLOCK() { return tc_block(p, mut t, a) }
-    if k == AST_EXPR_MATCH() { return tc_match(p, mut t, a, b, ln) }
+    if k == AST_EXPR_FORMAT() {
+        for i in 0..b {
+            let ty = tc_expr(p, mut t, p.pool[a + i])
+            if ty != AST_TY_STR() && ty != AST_TY_BOOL() && !tc_numeric(ty) {
+                return tc_error(mut t, ln, "unsupported interpolation type")
+            }
+        }
+        return AST_TY_STR()
+    }
+    if k == AST_EXPR_IF() || k == AST_EXPR_MATCH() {
+        var result = AST_TY_UNKNOWN()
+        if k == AST_EXPR_IF() {
+            if c < 0 { return tc_error(mut t, ln, "if expression requires else") }
+            let cond = tc_expr(p, mut t, a)
+            tc_expect(p, mut t, ln, AST_TY_BOOL(), cond, "condition")
+            let yes = tc_block(p, mut t, b)
+            let no = tc_block(p, mut t, c)
+            result = tc_join(p, mut t, ln, yes, no)
+        } else { result = tc_match(p, mut t, a, b, ln) }
+        t.branches.push(e)
+        t.branches.push(result)
+        return result
+    }
     if k == AST_EXPR_RACE() {
         let left = tc_block(p, mut t, a)
         let right = tc_block(p, mut t, b)
@@ -527,7 +635,7 @@ fn tc_stmt(p: AstProgram, mut t: TypeChecker, s: i64) -> bool {
         let got = tc_expr(p, mut t, d)
         var ty = tc_type(b, c)
         if ty == AST_TY_UNKNOWN() && c < 0 { ty = got }
-        if ty == AST_TY_VOID() || ty == AST_TY_UNKNOWN() {
+        if ty <= AST_TY_VOID() || !tc_valid_type(p, ty & 255, ty >> 8) {
             let _err = tc_error(mut t, ln, str.concat("invalid type for ", p.str_pool[a]))
         }
         tc_expect(p, mut t, ln, ty, got, p.str_pool[a])
@@ -547,6 +655,9 @@ fn tc_stmt(p: AstProgram, mut t: TypeChecker, s: i64) -> bool {
             ty = tc_index(p, mut t, a, b, ln)
         }
         let got = tc_expr(p, mut t, rhs)
+        if op > AST_ASSIGN_DIV() && (ty != AST_TY_I64() || got != AST_TY_I64()) {
+            let _err = tc_error(mut t, ln, "compound assignment requires i64 operands")
+        }
         if op != AST_ASSIGN_EQ() && !tc_numeric(ty) {
             let _err = tc_error(mut t, ln, "compound assignment requires numbers")
         }
@@ -554,11 +665,23 @@ fn tc_stmt(p: AstProgram, mut t: TypeChecker, s: i64) -> bool {
     } else if k == AST_STMT_IF() || k == AST_STMT_WHILE() {
         let cond = tc_expr(p, mut t, a)
         tc_expect(p, mut t, ln, AST_TY_BOOL(), cond, "condition")
+        if k == AST_STMT_WHILE() { t.loop_depth += 1 }
         let then_ty = tc_block(p, mut t, b)
+        if k == AST_STMT_WHILE() { t.loop_depth -= 1 }
         if k == AST_STMT_IF() && c >= 0 {
             let else_ty = tc_block(p, mut t, c)
             return then_ty == -1 && else_ty == -1
         }
+    } else if k == AST_STMT_EACH() {
+        let container = tc_expr(p, mut t, b)
+        var elem = AST_TY_I64()
+        if container != AST_TY_STR() { elem = tc_element(p, mut t, container, ln) }
+        let saved = t.names.len()
+        tc_bind(mut t, p.str_pool[a], elem)
+        t.loop_depth += 1
+        let _body = tc_block(p, mut t, p.stmt_e[s])
+        t.loop_depth -= 1
+        tc_restore(mut t, saved)
     } else if k == AST_STMT_FOR() {
         let lo = tc_expr(p, mut t, b)
         let hi = tc_expr(p, mut t, c)
@@ -566,8 +689,13 @@ fn tc_stmt(p: AstProgram, mut t: TypeChecker, s: i64) -> bool {
         tc_expect(p, mut t, ln, AST_TY_I64(), hi, "range end")
         let saved = t.names.len()
         tc_bind(mut t, p.str_pool[a], AST_TY_I64())
+        t.loop_depth += 1
         let _body = tc_block(p, mut t, p.stmt_e[s])
+        t.loop_depth -= 1
         tc_restore(mut t, saved)
+    } else if k == AST_STMT_BREAK() || k == AST_STMT_CONTINUE() {
+        if t.loop_depth == 0 { let _err = tc_error(mut t, ln, "break or continue outside loop") }
+        return true
     } else if k == AST_STMT_RETURN() || k == AST_STMT_BECOME() {
         var got = AST_TY_VOID()
         if k == AST_STMT_RETURN() { got = tc_expr(p, mut t, a) }
@@ -606,16 +734,16 @@ fn tc_block(p: AstProgram, mut t: TypeChecker, blk: i64) -> i64 {
     tail
 }
 
-pub fn type_check(p: AstProgram) -> bool {
+pub fn type_check(mut p: AstProgram) -> bool {
     var t = TypeChecker {
-        names: StrVec.new(), types: Vec.new(), builtins: StrMap.new(), signatures: StrVec.new(),
-        owner: "", result: AST_TY_VOID(), failed: false,
+        names: StrVec.new(), types: Vec.new(), branches: Vec.new(), builtins: StrMap.new(), signatures: StrVec.new(),
+        owner: "", result: AST_TY_VOID(), loop_depth: 0, failed: false,
     }
     tc_register(mut t)
     for sid in 0..p.struct_names.len() {
         for j in 0..p.struct_field_cnt[sid] {
             let off = p.struct_field_off[sid] + j * 3
-            if p.pool[off + 1] == AST_TY_UNKNOWN() || p.pool[off + 1] == AST_TY_VOID() {
+            if !tc_valid_type(p, p.pool[off + 1], p.pool[off + 2]) {
                 std.io.eprintln(str.concat("tas: type error: invalid field type in ", p.struct_names[sid]))
                 return false
             }
@@ -626,7 +754,7 @@ pub fn type_check(p: AstProgram) -> bool {
             let off = p.enum_var_off[id] + j * 3
             for i in 0..p.pool[off + 2] {
                 let ty = p.pool[p.pool[off + 1] + i]
-                if ty == AST_TY_UNKNOWN() || ty == AST_TY_VOID() {
+                if !tc_valid_type(p, ty, p.pool[p.pool[off + 1] + p.pool[off + 2] + i]) {
                     std.io.eprintln(str.concat("tas: type error: invalid payload type in ", p.enum_names[id]))
                     return false
                 }
@@ -636,13 +764,13 @@ pub fn type_check(p: AstProgram) -> bool {
     for fid in 0..p.fn_names.len() {
         t.owner = p.fn_names[fid]
         t.result = tc_type(p.fn_ret_ty_kind[fid], p.fn_ret_ty_id[fid])
-        if t.result == AST_TY_UNKNOWN() {
+        if t.result != AST_TY_VOID() && !tc_valid_type(p, p.fn_ret_ty_kind[fid], p.fn_ret_ty_id[fid]) {
             let _err = tc_error(mut t, p.fn_line[fid], "unknown return type")
             return false
         }
         for i in 0..p.fn_param_cnt[fid] {
             let off = p.fn_param_off[fid] + i * 4
-            if p.pool[off + 1] == AST_TY_UNKNOWN() || p.pool[off + 1] == AST_TY_VOID() {
+            if !tc_valid_type(p, p.pool[off + 1], p.pool[off + 2]) {
                 let _err = tc_error(mut t, p.fn_line[fid], "invalid parameter type")
                 return false
             }
@@ -667,6 +795,16 @@ pub fn type_check(p: AstProgram) -> bool {
         t.owner = p.test_names[i]
         let _body = tc_block(p, mut t, p.test_body_blk[i])
         if t.failed { return false }
+    }
+    var i: i64 = 0
+    while i < t.branches.len() {
+        let e = t.branches[i]
+        let ty = t.branches[i + 1]
+        if ty > 0 {
+            p.expr_ty_kind[e] = ty & 255
+            p.expr_ty_id[e] = ty >> 8
+        } else { p.expr_ty_kind[e] = AST_TY_VOID() }
+        i += 2
     }
     true
 }

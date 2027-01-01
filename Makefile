@@ -42,6 +42,7 @@ selfhost: $(BIN)
 
 test-native: $(BIN)
 	@bash bootstrap/verify_selfhost.sh test-native
+	@bash tests/run_ergonomics.sh ./$(BUILD)/tas-stage2 tests/test_ergonomics.tas
 
 bench: $(BIN)
 	@bash bench/run_bench.sh

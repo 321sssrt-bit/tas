@@ -509,6 +509,10 @@ pub fn a64_ldr_w_idx_lsl2(rt: i64, rn: i64, rm: i64) -> i64 {
     0xB8607800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
 }
 
+pub fn a64_ldrsw_idx_lsl2(rt: i64, rn: i64, rm: i64) -> i64 {
+    0xB8A07800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
 pub fn a64_str_w_idx_lsl2(rt: i64, rn: i64, rm: i64) -> i64 {
     0xB8207800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
 }
