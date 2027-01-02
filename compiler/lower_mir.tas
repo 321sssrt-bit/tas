@@ -1611,7 +1611,7 @@ fn low_method_inner(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, recv_
             }
         }
         // Enum variant constructor with payload: `EnumName.Variant(a0, a1, ...)`
-        if prog.enum_names.len() > 0 && r0 >= 65 && r0 <= 90 {
+        if prog.enum_names.len() > 0 && low_var_find(ctx, rnm) < 0 {
             let eid_e = ast_find_enum(prog, rnm)
             if eid_e >= 0 {
                 let tag = ast_enum_variant_tag(prog, eid_e, mname)
