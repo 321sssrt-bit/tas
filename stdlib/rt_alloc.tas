@@ -179,15 +179,8 @@ fn rt_slab_class(bytes: i64) -> i64 {
     bits - 4
 }
 
-fn rt_slab_alloc_class(cls: i64) -> i64 {
+fn rt_slab_refill(cls: i64) -> i64 {
     let bss = __tas_rt_bss()
-    let head_addr = bss + 64 + cls * 8
-    let head = __tas_load_i64(head_addr)
-    if head != 0 {
-        let next = __tas_load_i64(head - 8)
-        __tas_store_i64(head_addr, next)
-        return head
-    }
     let payload: i64 = 16 << cls
     let stride = payload + 16
     var cur = __tas_load_i64(bss + 40)
@@ -294,13 +287,8 @@ pub fn __tas_alloc_aligned(bytes: i64, align: i64) -> i64 {
     p
 }
 
-pub fn __tas_alloc(bytes: i64) -> i64 {
-    if bytes == 0 { return 0 }
-    if bytes < 0 || bytes > (1 << 58) { rt_alloc_trap() }
-    if bytes <= 32768 {
-        let cls = rt_slab_class(bytes)
-        return rt_slab_alloc_class(cls)
-    }
+fn rt_alloc_large(bytes: i64) -> i64 {
+    if bytes > (1 << 58) { rt_alloc_trap() }
     // Check 8-slot large-buffer reuse cache first (zero faults, zero syscalls!)
     let cached = rt_large_cache_try_pop(bytes)
     if cached != 0 { return cached }
@@ -319,6 +307,26 @@ pub fn __tas_alloc(bytes: i64) -> i64 {
     p
 }
 
+// Pure zero-frame leaf fast path on slab free-list hit (tail-calls refill/large on cold path)
+pub fn __tas_alloc(bytes: i64) -> i64 {
+    if bytes <= 0 {
+        if bytes == 0 { return 0 }
+        rt_alloc_trap()
+    }
+    if bytes <= 32768 {
+        var cls: i64 = 0
+        if bytes > 16 { cls = 60 - clz(bytes - 1) }
+        let head_addr = __tas_rt_bss() + 64 + (cls << 3)
+        let head = __tas_load_i64(head_addr)
+        if head != 0 {
+            __tas_store_i64(head_addr, __tas_load_i64(head - 8))
+            return head
+        }
+        return rt_slab_refill(cls)
+    }
+    rt_alloc_large(bytes)
+}
+
 pub fn __tas_alloc_zeroed(bytes: i64) -> i64 {
     if bytes == 0 { return 0 }
     if bytes < 0 || bytes > (1 << 58) { rt_alloc_trap() }
@@ -332,20 +340,7 @@ pub fn __tas_alloc_zeroed(bytes: i64) -> i64 {
     p
 }
 
-pub fn __tas_free(p: i64) {
-    if p == 0 { return }
-    let meta = __tas_load_i64(p - 16)
-    let kind = ushr(meta, 60)
-    let cap = meta & 0x0FFFFFFFFFFFFFFF
-    if kind == 0 {
-        let cls = rt_slab_class(cap)
-        let bss = __tas_rt_bss()
-        let head_addr = bss + 64 + cls * 8
-        let old_head = __tas_load_i64(head_addr)
-        __tas_store_i64(p - 8, old_head)
-        __tas_store_i64(head_addr, p)
-        return
-    }
+fn rt_free_large(p: i64, kind: i64, cap: i64) {
     if kind == 1 {
         let raw_base = p - 16
         let raw_bytes = __tas_load_i64(p - 8)
@@ -361,6 +356,22 @@ pub fn __tas_free(p: i64) {
             rt_sys_munmap(raw_base, raw_bytes)
         }
     }
+}
+
+// Pure zero-frame leaf fast path on slab free-list push
+pub fn __tas_free(p: i64) {
+    if p == 0 { return }
+    let meta = __tas_load_i64(p - 16)
+    let kind = ushr(meta, 60)
+    if kind == 0 {
+        var cls: i64 = 0
+        if meta > 16 { cls = 60 - clz(meta - 1) }
+        let head_addr = __tas_rt_bss() + 64 + (cls << 3)
+        __tas_store_i64(p - 8, __tas_load_i64(head_addr))
+        __tas_store_i64(head_addr, p)
+        return
+    }
+    rt_free_large(p, kind, meta & 0x0FFFFFFFFFFFFFFF)
 }
 
 pub fn __tas_realloc(p: i64, new_bytes: i64) -> i64 {

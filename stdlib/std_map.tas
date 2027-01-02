@@ -248,10 +248,12 @@ pub fn __tas_map_get_or(m: RtHashMap, k: i64, def: i64) -> i64 {
     let ctrl = m.ctrl
     let slots = m.slots
     let vh2 = __tas_vdup_16b(h2)
+    let v80 = __tas_vdup_16b(0x80)
     while true {
         let gv = __tas_vload(ctrl + (g << 4))
         let gslots = slots + (g << 8)
         var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
+        let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
         while eq != 0 {
             let tz = ctz(eq)
             let sp = gslots + (tz << 2)
@@ -260,7 +262,7 @@ pub fn __tas_map_get_or(m: RtHashMap, k: i64, def: i64) -> i64 {
             }
             eq = eq ^ (15 << tz)
         }
-        if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(0x80))) != 0 { return def }
+        if em != 0 { return def }
         g += 1
         if g == ng { g = 0 }
     }
@@ -281,10 +283,12 @@ pub fn __tas_map_contains(m: RtHashMap, k: i64) -> bool {
     let ctrl = m.ctrl
     let slots = m.slots
     let vh2 = __tas_vdup_16b(h2)
+    let v80 = __tas_vdup_16b(0x80)
     while true {
         let gv = __tas_vload(ctrl + (g << 4))
         let gslots = slots + (g << 8)
         var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
+        let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
         while eq != 0 {
             let tz = ctz(eq)
             if __tas_load_i64(gslots + (tz << 2)) == k {
@@ -292,7 +296,7 @@ pub fn __tas_map_contains(m: RtHashMap, k: i64) -> bool {
             }
             eq = eq ^ (15 << tz)
         }
-        if __tas_vshrn4_u64(__tas_vcmeq_16b(gv, __tas_vdup_16b(0x80))) != 0 { return false }
+        if em != 0 { return false }
         g += 1
         if g == ng { g = 0 }
     }

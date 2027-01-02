@@ -61,6 +61,28 @@ test "std.regex basics, escapes, shorthands, classes, groups, alternation" {
     assert(!std.regex.is_valid(re_bad))
     assert(!std.regex.is_valid(std.regex.compile("[abc")))
     assert_eq(std.regex.find_from(re_email, t1, t1.len()), -1)
+
+    // Prefilter & compact-DFA boundary tests: p_in_first=1, cyclic (non-prefilter DFA), 16B/64B memchr borders
+    let re_at0 = std.regex.compile("@[a-z]+")
+    let h_at0 = std.regex.find_all(re_at0, test_bytes("@ab x @cd"))
+    assert_eq(h_at0.len(), 2)
+    assert_eq(std.regex.match_start(h_at0[0]), 0)
+    assert_eq(std.regex.match_end(h_at0[0]), 3)
+    assert_eq(std.regex.match_start(h_at0[1]), 6)
+    assert_eq(std.regex.match_end(h_at0[1]), 9)
+
+    let re_cyc = std.regex.compile("(a@b)+")
+    let h_cyc = std.regex.find_from(re_cyc, test_bytes("zzza@ba@b!"), 0)
+    assert_eq(std.regex.match_start(h_cyc), 3)
+    assert_eq(std.regex.match_end(h_cyc), 9)
+
+    var pad = Bytes.zeroed(90)
+    for pi in 0..90 { pad[pi] = 32 }
+    pad[79] = 64 // '@' at offset 79 (past 16B + 64B NEON loop)
+    pad[80] = 120 // 'x'
+    let h_far = std.regex.find_from(re_at0, pad, 0)
+    assert_eq(std.regex.match_start(h_far), 79)
+    assert_eq(std.regex.match_end(h_far), 81)
 }
 
 test "std.bigint arithmetic, signs, INT64_MIN, and Karatsuba" {
@@ -125,6 +147,21 @@ test "std.bigint arithmetic, signs, INT64_MIN, and Karatsuba" {
     let neg_big = std.bigint.neg(big_a)
     assert_eq(std.bigint.cmp(std.bigint.mul(neg_big, neg_big), big_sq), 0)
     assert_eq(std.bigint.cmp(std.bigint.mul(big_a, neg_big), std.bigint.neg(big_sq)), 0)
+
+    // Base-10^9 zero-padding in middle limbs & unbalanced Karatsuba (na <= half / nb <= half)
+    let p18_7 = std.bigint.add(std.bigint.from_str("1000000000000000000"), std.bigint.from_i64(7))
+    assert(std.bigint.to_str(p18_7) == "1000000000000000007")
+    var d320 = Bytes.with_capacity(320)
+    for i in 0..320 { d320.push(48 + ((i * 7 + 3) % 10)) }
+    d320[0] = 57
+    let m320 = std.bigint.from_str(str.from_bytes(d320)) // ~36 limbs (>= 32 threshold)
+    let u1 = std.bigint.mul(big_a, m320) // ~156 x 36 limbs (nb <= half)
+    let u2 = std.bigint.mul(m320, big_a) // ~36 x 156 limbs (na <= half)
+    assert_eq(std.bigint.cmp(u1, u2), 0)
+    // Verify (10^1400 - 1) * m320 + m320 == m320 * 10^1400
+    let check_s = std.bigint.to_str(std.bigint.add(u1, m320))
+    assert_eq(check_s.len(), 320 + 1400)
+    assert(str.starts_with(check_s, str.from_bytes(d320)))
 }
 
 test "std.json builder, escaping, unicode escapes, and streaming reader" {

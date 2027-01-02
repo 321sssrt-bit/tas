@@ -2,9 +2,17 @@
 //
 // Representation: single flat Vec[i64] (auto-dropped, zero memory leaks)
 //   a[0]       = sign: 0 (zero, always length 1), 1 (positive), -1 (negative)
-//   a[1..len]  = little-endian base-10^8 magnitude limbs (0 <= limb < 10^8), no leading zeros
+//   a[1..len]  = little-endian base-10^9 magnitude limbs (0 <= limb < 10^9), no leading zeros
 
-fn std_bigint_base() -> i64 { 100000000 }
+use "rt_alloc.tas"
+
+fn std_bigint_base() -> i64 { 1000000000 }
+
+// Exact unsigned/non-negative division by 10^9: ceil(2^93 / 10^9) = 0x89705F4136B4A598
+// Valid for all 0 <= v <= 1.227e19 (covers entire non-negative signed i64 range).
+fn bigint_div_base(v: i64) -> i64 {
+    ushr(umulh(v, 0x89705F4136B4A598), 29)
+}
 
 fn std_bigint_zero() -> Vec[i64] {
     var z = Vec.with_capacity(1)
@@ -13,11 +21,15 @@ fn std_bigint_zero() -> Vec[i64] {
 }
 
 fn std_bigint_norm(mut a: Vec[i64]) {
-    while a.len() > 1 && a[a.len() - 1] == 0 {
-        let _ = a.pop()
+    let hdr = __tas_addr_of(a)
+    let p = __tas_load_i64(hdr)
+    var n = __tas_load_i64(hdr + 8)
+    while n > 1 && __tas_load_i64(p + ((n - 1) << 3)) == 0 {
+        n -= 1
     }
-    if a.len() <= 1 {
-        if a.len() == 0 { a.push(0) } else { a[0] = 0 }
+    __tas_store_i64(hdr + 8, n)
+    if n <= 1 {
+        if n == 0 { a.push(0) } else { __tas_store_i64(p, 0) }
     }
 }
 
@@ -56,37 +68,41 @@ pub fn std_bigint_from_i64(v: i64) -> Vec[i64] {
 
 pub fn std_bigint_from_str(s: str) -> Vec[i64] {
     let n = s.len()
+    let sp = __tas_str_data(s)
     var lo: i64 = 0
-    while lo < n && (s.byte_at(lo) == 32 || s.byte_at(lo) == 9 || s.byte_at(lo) == 10 || s.byte_at(lo) == 13) {
-        lo += 1
+    while lo < n {
+        let c = __tas_load_u8(sp + lo)
+        if c == 32 || c == 9 || c == 10 || c == 13 { lo += 1 } else { break }
     }
     var hi = n
-    while hi > lo && (s.byte_at(hi - 1) == 32 || s.byte_at(hi - 1) == 9 || s.byte_at(hi - 1) == 10 || s.byte_at(hi - 1) == 13) {
-        hi -= 1
+    while hi > lo {
+        let c = __tas_load_u8(sp + hi - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 { hi -= 1 } else { break }
     }
     if lo >= hi { return std_bigint_zero() }
     var sign: i64 = 1
-    if s.byte_at(lo) == 45 {
+    let c0 = __tas_load_u8(sp + lo)
+    if c0 == 45 {
         sign = -1
         lo += 1
-    } else if s.byte_at(lo) == 43 {
+    } else if c0 == 43 {
         lo += 1
     }
-    while lo < hi && s.byte_at(lo) == 48 { lo += 1 }
+    while lo < hi && __tas_load_u8(sp + lo) == 48 { lo += 1 }
     if lo >= hi { return std_bigint_zero() }
 
     let digits = hi - lo
-    let nlimbs = (digits + 7) / 8
+    let nlimbs = (digits + 8) / 9
     var out = Vec.with_capacity(nlimbs + 1)
     out.push(sign)
     var end = hi
     while end > lo {
-        var start = end - 8
+        var start = end - 9
         if start < lo { start = lo }
         var limb: i64 = 0
         var i = start
         while i < end {
-            let c = s.byte_at(i)
+            let c = __tas_load_u8(sp + i)
             if c < 48 || c > 57 { return std_bigint_zero() }
             limb = limb * 10 + (c - 48)
             i += 1
@@ -103,24 +119,28 @@ pub fn std_bigint_is_zero(a: Vec[i64]) -> bool {
 }
 
 pub fn std_bigint_neg(a: Vec[i64]) -> Vec[i64] {
-    var out = Vec.with_capacity(a.len())
-    if a.len() <= 1 || a[0] == 0 {
-        out.push(0)
-        return out
-    }
-    out.push(0 - a[0])
-    for i in 1..a.len() { out.push(a[i]) }
+    let n = a.len()
+    if n <= 1 || a[0] == 0 { return std_bigint_zero() }
+    var out = Vec.with_capacity(n)
+    let ohdr = __tas_addr_of(out)
+    let op = __tas_load_i64(ohdr)
+    let ap = __tas_load_i64(__tas_addr_of(a))
+    __tas_store_i64(op, 0 - __tas_load_i64(ap))
+    if n > 1 { __tas_memcpy(op + 8, ap + 8, (n - 1) << 3) }
+    __tas_store_i64(ohdr + 8, n)
     out
 }
 
 pub fn std_bigint_abs(a: Vec[i64]) -> Vec[i64] {
-    var out = Vec.with_capacity(a.len())
-    if a.len() <= 1 || a[0] == 0 {
-        out.push(0)
-        return out
-    }
-    out.push(1)
-    for i in 1..a.len() { out.push(a[i]) }
+    let n = a.len()
+    if n <= 1 || a[0] == 0 { return std_bigint_zero() }
+    var out = Vec.with_capacity(n)
+    let ohdr = __tas_addr_of(out)
+    let op = __tas_load_i64(ohdr)
+    let ap = __tas_load_i64(__tas_addr_of(a))
+    __tas_store_i64(op, 1)
+    if n > 1 { __tas_memcpy(op + 8, ap + 8, (n - 1) << 3) }
+    __tas_store_i64(ohdr + 8, n)
     out
 }
 
@@ -129,10 +149,14 @@ fn std_bigint_cmp_mag(a: Vec[i64], b: Vec[i64]) -> i64 {
     let lb = b.len()
     if la < lb { return -1 }
     if la > lb { return 1 }
+    let ap = __tas_load_i64(__tas_addr_of(a))
+    let bp = __tas_load_i64(__tas_addr_of(b))
     var i = la - 1
     while i >= 1 {
-        if a[i] < b[i] { return -1 }
-        if a[i] > b[i] { return 1 }
+        let av = __tas_load_i64(ap + (i << 3))
+        let bv = __tas_load_i64(bp + (i << 3))
+        if av < bv { return -1 }
+        if av > bv { return 1 }
         i -= 1
     }
     0
@@ -156,25 +180,36 @@ fn std_bigint_add_mag(a: Vec[i64], b: Vec[i64], sign: i64) -> Vec[i64] {
     let la = a.len()
     let lb = b.len()
     var maxl = la
-    if lb > maxl { maxl = lb }
+    var minl = lb
+    if lb > maxl { maxl = lb; minl = la }
     var out = Vec.with_capacity(maxl + 1)
-    out.push(sign)
+    let ohdr = __tas_addr_of(out)
+    let op = __tas_load_i64(ohdr)
+    let ap = __tas_load_i64(__tas_addr_of(a))
+    let bp = __tas_load_i64(__tas_addr_of(b))
+    __tas_store_i64(op, sign)
     var carry: i64 = 0
     var i: i64 = 1
-    while i < maxl {
-        var s = carry
-        if i < la { s += a[i] }
-        if i < lb { s += b[i] }
-        if s >= base {
-            out.push(s - base)
-            carry = 1
-        } else {
-            out.push(s)
-            carry = 0
-        }
+    while i < minl {
+        var s = carry + __tas_load_i64(ap + (i << 3)) + __tas_load_i64(bp + (i << 3))
+        if s >= base { s -= base; carry = 1 } else { carry = 0 }
+        __tas_store_i64(op + (i << 3), s)
         i += 1
     }
-    if carry > 0 { out.push(carry) }
+    var tailp = ap
+    if lb > la { tailp = bp }
+    while i < maxl {
+        var s = carry + __tas_load_i64(tailp + (i << 3))
+        if s >= base { s -= base; carry = 1 } else { carry = 0 }
+        __tas_store_i64(op + (i << 3), s)
+        i += 1
+    }
+    var olen = maxl
+    if carry > 0 {
+        __tas_store_i64(op + (olen << 3), carry)
+        olen += 1
+    }
+    __tas_store_i64(ohdr + 8, olen)
     std_bigint_norm(mut out)
     out
 }
@@ -185,21 +220,26 @@ fn std_bigint_sub_mag(a: Vec[i64], b: Vec[i64], sign: i64) -> Vec[i64] {
     let la = a.len()
     let lb = b.len()
     var out = Vec.with_capacity(la)
-    out.push(sign)
+    let ohdr = __tas_addr_of(out)
+    let op = __tas_load_i64(ohdr)
+    let ap = __tas_load_i64(__tas_addr_of(a))
+    let bp = __tas_load_i64(__tas_addr_of(b))
+    __tas_store_i64(op, sign)
     var borrow: i64 = 0
     var i: i64 = 1
-    while i < la {
-        var d = a[i] - borrow
-        if i < lb { d -= b[i] }
-        if d < 0 {
-            d += base
-            borrow = 1
-        } else {
-            borrow = 0
-        }
-        out.push(d)
+    while i < lb {
+        var d = __tas_load_i64(ap + (i << 3)) - __tas_load_i64(bp + (i << 3)) - borrow
+        if d < 0 { d += base; borrow = 1 } else { borrow = 0 }
+        __tas_store_i64(op + (i << 3), d)
         i += 1
     }
+    while i < la {
+        var d = __tas_load_i64(ap + (i << 3)) - borrow
+        if d < 0 { d += base; borrow = 1 } else { borrow = 0 }
+        __tas_store_i64(op + (i << 3), d)
+        i += 1
+    }
+    __tas_store_i64(ohdr + 8, la)
     std_bigint_norm(mut out)
     out
 }
@@ -232,154 +272,272 @@ pub fn std_bigint_sub(a: Vec[i64], b: Vec[i64]) -> Vec[i64] {
     std_bigint_sub_mag(b, a, sb)
 }
 
-// Fast 3-row unrolled schoolbook with delayed carry (zero inner-loop division!)
-// Operates on raw limb slices a[alo..ahi], b[blo..bhi], returning raw limbs (no sign word).
-fn std_bigint_mul_schoolbook(a: Vec[i64], alo: i64, na: i64, b: Vec[i64], blo: i64, nb: i64) -> Vec[i64] {
+// Pure zero-call leaf 4-row unrolled schoolbook into `op[0..na+nb-1]`, returning normalized length.
+// Eliminates __tas_memzero by storing row 0 directly and initializing tail slots on write.
+// Base 10^9: each product < 10^18; unsigned umulh division is exact up to 1.227e19 (> 12 rows).
+fn bigint_mul_schoolbook_ptr(ap: i64, na: i64, bp: i64, nb: i64, op: i64) -> i64 {
     let base = std_bigint_base()
-    var out = Vec.zeroed(na + nb + 2)
+    let olen = na + nb
+    let bp_end = bp + (nb << 3)
     var i: i64 = 0
-    while i + 2 < na {
-        let x = a[alo + i]
-        let y = a[alo + i + 1]
-        let z = a[alo + i + 2]
-        var next: i64 = 0
-        var last: i64 = 0
-        for j in 0..nb {
-            let m = b[blo + j]
-            out[i + j] = out[i + j] + next + x * m
-            next = last + y * m
-            last = z * m
+    var flush_lo: i64 = 0
+    var since_flush: i64 = 0
+    if na >= 4 {
+        // First 4-row block: pure stores into op[0..nb+2] (zero prior memzero or loads!)
+        let a0 = __tas_load_i64(ap)
+        let a1 = __tas_load_i64(ap + 8)
+        let a2 = __tas_load_i64(ap + 16)
+        let a3 = __tas_load_i64(ap + 24)
+        var c1: i64 = 0
+        var c2: i64 = 0
+        var c3: i64 = 0
+        var oj = op
+        var pj = bp
+        while pj < bp_end {
+            let bv = __tas_load_i64(pj)
+            __tas_store_i64(oj, c1 + a0 * bv)
+            c1 = c2 + a1 * bv
+            c2 = c3 + a2 * bv
+            c3 = a3 * bv
+            oj += 8
+            pj += 8
         }
-        out[i + nb] = out[i + nb] + next
-        out[i + nb + 1] = out[i + nb + 1] + last
-        i += 3
-        if i % 900 == 0 {
-            var carry: i64 = 0
-            for k in 0..i + nb + 2 {
-                let v = out[k] + carry
-                carry = v / base
-                out[k] = v - carry * base
+        __tas_store_i64(oj, c1)
+        __tas_store_i64(oj + 8, c2)
+        __tas_store_i64(oj + 16, c3)
+        __tas_store_i64(oj + 24, 0)
+        i = 4
+        since_flush = 4
+        while i + 3 < na {
+            let x0 = __tas_load_i64(ap + (i << 3))
+            let x1 = __tas_load_i64(ap + ((i + 1) << 3))
+            let x2 = __tas_load_i64(ap + ((i + 2) << 3))
+            let x3 = __tas_load_i64(ap + ((i + 3) << 3))
+            var d1: i64 = 0
+            var d2: i64 = 0
+            var d3: i64 = 0
+            oj = op + (i << 3)
+            pj = bp
+            while pj < bp_end {
+                let bv = __tas_load_i64(pj)
+                __tas_store_i64(oj, __tas_load_i64(oj) + d1 + x0 * bv)
+                d1 = d2 + x1 * bv
+                d2 = d3 + x2 * bv
+                d3 = x3 * bv
+                oj += 8
+                pj += 8
+            }
+            __tas_store_i64(oj, d1)
+            __tas_store_i64(oj + 8, d2)
+            __tas_store_i64(oj + 16, d3)
+            __tas_store_i64(oj + 24, 0)
+            i += 4
+            since_flush += 4
+            if since_flush >= 12 {
+                since_flush = 0
+                var carry: i64 = 0
+                var pk = op + (flush_lo << 3)
+                var hi = i + nb
+                if hi > olen { hi = olen }
+                let pk_end = op + (hi << 3)
+                while pk < pk_end {
+                    let v = __tas_load_i64(pk) + carry
+                    carry = bigint_div_base(v)
+                    __tas_store_i64(pk, v - carry * base)
+                    pk += 8
+                }
+                flush_lo = i
             }
         }
+    } else {
+        // First row when na in 1..3: pure stores into op[0..nb]
+        let a0 = __tas_load_i64(ap)
+        var oj = op
+        var pj = bp
+        while pj < bp_end {
+            __tas_store_i64(oj, a0 * __tas_load_i64(pj))
+            oj += 8
+            pj += 8
+        }
+        __tas_store_i64(oj, 0)
+        i = 1
+        since_flush = 1
     }
     while i < na {
-        let ai = a[alo + i]
-        for j in 0..nb {
-            out[i + j] = out[i + j] + ai * b[blo + j]
+        let ai = __tas_load_i64(ap + (i << 3))
+        var oj = op + (i << 3)
+        var pj = bp
+        while pj < bp_end {
+            __tas_store_i64(oj, __tas_load_i64(oj) + ai * __tas_load_i64(pj))
+            oj += 8
+            pj += 8
         }
+        __tas_store_i64(oj, 0)
         i += 1
+        since_flush += 1
+        if since_flush >= 12 {
+            since_flush = 0
+            var carry: i64 = 0
+            var pk = op + (flush_lo << 3)
+            var hi = i + nb
+            if hi > olen { hi = olen }
+            let pk_end = op + (hi << 3)
+            while pk < pk_end {
+                let v = __tas_load_i64(pk) + carry
+                carry = bigint_div_base(v)
+                __tas_store_i64(pk, v - carry * base)
+                pk += 8
+            }
+            flush_lo = i
+        }
     }
     var carry: i64 = 0
-    let olen = out.len()
-    for k in 0..olen {
-        let v = out[k] + carry
-        carry = v / base
-        out[k] = v - carry * base
+    var pk = op + (flush_lo << 3)
+    let pk_end = op + (olen << 3)
+    while pk < pk_end {
+        let v = __tas_load_i64(pk) + carry
+        carry = bigint_div_base(v)
+        __tas_store_i64(pk, v - carry * base)
+        pk += 8
     }
-    while carry > 0 {
-        let q = carry / base
-        out.push(carry - q * base)
-        carry = q
-    }
-    while out.len() > 1 && out[out.len() - 1] == 0 {
-        let _ = out.pop()
-    }
-    out
+    var n = olen
+    while n > 1 && __tas_load_i64(op + ((n - 1) << 3)) == 0 { n -= 1 }
+    n
 }
 
-fn std_bigint_raw_add(a: Vec[i64], alo: i64, na: i64, b: Vec[i64], blo: i64, nb: i64) -> Vec[i64] {
+fn bigint_raw_add_ptr(ap: i64, na: i64, bp: i64, nb: i64, op: i64) -> i64 {
     let base = std_bigint_base()
     var maxn = na
-    if nb > maxn { maxn = nb }
-    var out = Vec.with_capacity(maxn + 1)
+    var minn = nb
+    if nb > maxn { maxn = nb; minn = na }
     var carry: i64 = 0
-    for i in 0..maxn {
-        var s = carry
-        if i < na { s += a[alo + i] }
-        if i < nb { s += b[blo + i] }
-        if s >= base {
-            out.push(s - base)
-            carry = 1
-        } else {
-            out.push(s)
-            carry = 0
-        }
+    var i: i64 = 0
+    while i < minn {
+        var s = carry + __tas_load_i64(ap + (i << 3)) + __tas_load_i64(bp + (i << 3))
+        if s >= base { s -= base; carry = 1 } else { carry = 0 }
+        __tas_store_i64(op + (i << 3), s)
+        i += 1
     }
-    if carry > 0 { out.push(carry) }
-    out
+    var tp = ap
+    if nb > na { tp = bp }
+    while i < maxn {
+        var s = carry + __tas_load_i64(tp + (i << 3))
+        if s >= base { s -= base; carry = 1 } else { carry = 0 }
+        __tas_store_i64(op + (i << 3), s)
+        i += 1
+    }
+    if carry > 0 {
+        __tas_store_i64(op + (maxn << 3), carry)
+        return maxn + 1
+    }
+    maxn
 }
 
-fn std_bigint_raw_sub_inplace(mut acc: Vec[i64], sub: Vec[i64]) {
+fn bigint_raw_sub_inplace_ptr(accp: i64, subp: i64, ns: i64) {
     let base = std_bigint_base()
-    let ns = sub.len()
     var borrow: i64 = 0
     var i: i64 = 0
-    while i < ns || borrow != 0 {
-        var d = acc[i] - borrow
-        if i < ns { d -= sub[i] }
-        if d < 0 {
-            d += base
-            borrow = 1
-        } else {
-            borrow = 0
-        }
-        acc[i] = d
+    while i < ns {
+        var d = __tas_load_i64(accp + (i << 3)) - __tas_load_i64(subp + (i << 3)) - borrow
+        if d < 0 { d += base; borrow = 1 } else { borrow = 0 }
+        __tas_store_i64(accp + (i << 3), d)
+        i += 1
+    }
+    while borrow != 0 {
+        var d = __tas_load_i64(accp + (i << 3)) - borrow
+        if d < 0 { d += base; borrow = 1 } else { borrow = 0 }
+        __tas_store_i64(accp + (i << 3), d)
         i += 1
     }
 }
 
-fn std_bigint_raw_add_shifted(mut dst: Vec[i64], src: Vec[i64], shift: i64) {
+fn bigint_raw_add_shifted_ptr(dstp: i64, srcp: i64, ns: i64, shift: i64) {
     let base = std_bigint_base()
-    let ns = src.len()
+    let dp = dstp + (shift << 3)
     var carry: i64 = 0
     var i: i64 = 0
-    while i < ns || carry != 0 {
-        let idx = shift + i
-        while idx >= dst.len() { dst.push(0) }
-        var s = dst[idx] + carry
-        if i < ns { s += src[i] }
-        if s >= base {
-            dst[idx] = s - base
-            carry = 1
-        } else {
-            dst[idx] = s
-            carry = 0
-        }
+    while i < ns {
+        var s = __tas_load_i64(dp + (i << 3)) + __tas_load_i64(srcp + (i << 3)) + carry
+        if s >= base { s -= base; carry = 1 } else { carry = 0 }
+        __tas_store_i64(dp + (i << 3), s)
+        i += 1
+    }
+    while carry != 0 {
+        var s = __tas_load_i64(dp + (i << 3)) + carry
+        if s >= base { s -= base; carry = 1 } else { carry = 0 }
+        __tas_store_i64(dp + (i << 3), s)
         i += 1
     }
 }
 
-fn std_bigint_mul_karatsuba(a: Vec[i64], alo: i64, na: i64, b: Vec[i64], blo: i64, nb: i64) -> Vec[i64] {
-    if na < 160 || nb < 160 {
-        return std_bigint_mul_schoolbook(a, alo, na, b, blo, nb)
+// Zero-copy recursive Karatsuba using a single pre-allocated scratch arena `scr`.
+// Writes `z0` directly into `op[0..2*half)` and `z2` directly into `op[2*half..na+nb)`.
+fn bigint_mul_karatsuba_ptr(ap: i64, na: i64, bp: i64, nb: i64, op: i64, scr: i64) -> i64 {
+    if na < 32 || nb < 32 {
+        return bigint_mul_schoolbook_ptr(ap, na, bp, nb, op)
     }
     var m = na
     if nb > m { m = nb }
-    let half = m / 2
-    var na0 = half
-    if na0 > na { na0 = na }
-    let na1 = na - na0
-    var nb0 = half
-    if nb0 > nb { nb0 = nb }
-    let nb1 = nb - nb0
+    let half = ushr(m, 1)
+    let olen = na + nb
 
-    let z0 = std_bigint_mul_karatsuba(a, alo, na0, b, blo, nb0)
-    let sa = std_bigint_raw_add(a, alo, na0, a, alo + na0, na1)
-    let sb = std_bigint_raw_add(b, blo, nb0, b, blo + nb0, nb1)
-    var z1 = std_bigint_mul_karatsuba(sa, 0, sa.len(), sb, 0, sb.len())
-    std_bigint_raw_sub_inplace(mut z1, z0)
-
-    var out = Vec.zeroed(na + nb + 2)
-    std_bigint_raw_add_shifted(mut out, z0, 0)
-    if na1 > 0 && nb1 > 0 {
-        let z2 = std_bigint_mul_karatsuba(a, alo + na0, na1, b, blo + nb0, nb1)
-        std_bigint_raw_sub_inplace(mut z1, z2)
-        std_bigint_raw_add_shifted(mut out, z2, half * 2)
+    // Unbalanced fast path: if one operand fits in `half`, only 2 sub-multiplies needed!
+    if na <= half {
+        let nb1 = nb - half
+        let nz0 = bigint_mul_karatsuba_ptr(ap, na, bp, half, op, scr)
+        let n_zero = olen - nz0
+        if n_zero > 0 { __tas_memzero(op + (nz0 << 3), n_zero << 3) }
+        let z1p = scr
+        let next_scr = scr + ((na + nb1) << 3)
+        let nz1 = bigint_mul_karatsuba_ptr(ap, na, bp + (half << 3), nb1, z1p, next_scr)
+        bigint_raw_add_shifted_ptr(op, z1p, nz1, half)
+        var n = olen
+        while n > 1 && __tas_load_i64(op + ((n - 1) << 3)) == 0 { n -= 1 }
+        return n
     }
-    while z1.len() > 1 && z1[z1.len() - 1] == 0 { let _ = z1.pop() }
-    std_bigint_raw_add_shifted(mut out, z1, half)
-    while out.len() > 1 && out[out.len() - 1] == 0 { let _ = out.pop() }
-    out
+    if nb <= half {
+        let na1 = na - half
+        let nz0 = bigint_mul_karatsuba_ptr(ap, half, bp, nb, op, scr)
+        let n_zero = olen - nz0
+        if n_zero > 0 { __tas_memzero(op + (nz0 << 3), n_zero << 3) }
+        let z1p = scr
+        let next_scr = scr + ((na1 + nb) << 3)
+        let nz1 = bigint_mul_karatsuba_ptr(ap + (half << 3), na1, bp, nb, z1p, next_scr)
+        bigint_raw_add_shifted_ptr(op, z1p, nz1, half)
+        var n = olen
+        while n > 1 && __tas_load_i64(op + ((n - 1) << 3)) == 0 { n -= 1 }
+        return n
+    }
+
+    let na1 = na - half
+    let nb1 = nb - half
+    let s_max = half + 2
+    let z1_cap = (half + 2) << 1
+    let sap = scr
+    let sbp = sap + (s_max << 3)
+    let z1p = sbp + (s_max << 3)
+    let next_scr = z1p + (z1_cap << 3)
+
+    // Compute z0 directly into op[0..2*half) and z2 directly into op[2*half..na+nb)
+    let nz0 = bigint_mul_karatsuba_ptr(ap, half, bp, half, op, next_scr)
+    let hi_off = half << 1
+    if nz0 < hi_off { __tas_memzero(op + (nz0 << 3), (hi_off - nz0) << 3) }
+    let z2p = op + (hi_off << 3)
+    let nz2 = bigint_mul_karatsuba_ptr(ap + (half << 3), na1, bp + (half << 3), nb1, z2p, next_scr)
+    let tail_rem = (na1 + nb1) - nz2
+    if tail_rem > 0 { __tas_memzero(z2p + (nz2 << 3), tail_rem << 3) }
+
+    let nsa = bigint_raw_add_ptr(ap, half, ap + (half << 3), na1, sap)
+    let nsb = bigint_raw_add_ptr(bp, half, bp + (half << 3), nb1, sbp)
+    var nz1 = bigint_mul_karatsuba_ptr(sap, nsa, sbp, nsb, z1p, next_scr)
+    bigint_raw_sub_inplace_ptr(z1p, op, nz0)
+    bigint_raw_sub_inplace_ptr(z1p, z2p, nz2)
+    while nz1 > 1 && __tas_load_i64(z1p + ((nz1 - 1) << 3)) == 0 { nz1 -= 1 }
+    bigint_raw_add_shifted_ptr(op, z1p, nz1, half)
+
+    var n = olen
+    while n > 1 && __tas_load_i64(op + ((n - 1) << 3)) == 0 { n -= 1 }
+    n
 }
 
 pub fn std_bigint_mul(a: Vec[i64], b: Vec[i64]) -> Vec[i64] {
@@ -389,91 +547,110 @@ pub fn std_bigint_mul(a: Vec[i64], b: Vec[i64]) -> Vec[i64] {
     let sign = a[0] * b[0]
     let na = a.len() - 1
     let nb = b.len() - 1
-    // Direct zero-copy 3-row unrolled delayed-carry schoolbook fast path
-    if na < 160 || nb < 160 {
-        let base = std_bigint_base()
-        var out = Vec.zeroed(na + nb + 2)
-        out[0] = sign
-        var i: i64 = 0
-        while i + 2 < na {
-            let x = a[1 + i]
-            let y = a[2 + i]
-            let z = a[3 + i]
-            var next: i64 = 0
-            var last: i64 = 0
-            for j in 0..nb {
-                let m = b[1 + j]
-                out[1 + i + j] = out[1 + i + j] + next + x * m
-                next = last + y * m
-                last = z * m
-            }
-            out[1 + i + nb] = out[1 + i + nb] + next
-            out[2 + i + nb] = out[2 + i + nb] + last
-            i += 3
-            if i % 900 == 0 {
-                var carry: i64 = 0
-                for k in 1..i + nb + 2 {
-                    let v = out[k] + carry
-                    carry = v / base
-                    out[k] = v - carry * base
-                }
-            }
-        }
-        while i < na {
-            let ai = a[1 + i]
-            for j in 0..nb {
-                out[1 + i + j] = out[1 + i + j] + ai * b[1 + j]
-            }
-            i += 1
-        }
-        var carry: i64 = 0
-        let olen = out.len()
-        for k in 1..olen {
-            let v = out[k] + carry
-            carry = v / base
-            out[k] = v - carry * base
-        }
-        while carry > 0 {
-            let q = carry / base
-            out.push(carry - q * base)
-            carry = q
-        }
-        std_bigint_norm(mut out)
-        return out
+    let ap = __tas_load_i64(__tas_addr_of(a)) + 8
+    let bp = __tas_load_i64(__tas_addr_of(b)) + 8
+    var out = Vec.with_capacity(na + nb + 1)
+    let ohdr = __tas_addr_of(out)
+    let op = __tas_load_i64(ohdr)
+    __tas_store_i64(op, sign)
+    var n: i64 = 0
+    if na < 32 || nb < 32 {
+        n = bigint_mul_schoolbook_ptr(ap, na, bp, nb, op + 8)
+    } else {
+        var m = na
+        if nb > m { m = nb }
+        let scr = __tas_alloc(((m << 3) + 256) << 3)
+        n = bigint_mul_karatsuba_ptr(ap, na, bp, nb, op + 8, scr)
+        __tas_free(scr)
     }
-    let raw = std_bigint_mul_karatsuba(a, 1, na, b, 1, nb)
-    var out = Vec.with_capacity(raw.len() + 1)
-    out.push(sign)
-    for i in 0..raw.len() { out.push(raw[i]) }
+    __tas_store_i64(ohdr + 8, n + 1)
     std_bigint_norm(mut out)
     out
 }
 
+// Fast 2-digit decimal pair table + umulh /100 peel (zero sdiv, single reserve, direct pointer writes)
 pub fn std_bigint_to_bytes(a: Vec[i64], mut out: Bytes) {
     if std_bigint_is_zero(a) {
         out.push(48)
         return
     }
-    if a[0] < 0 { out.push(45) }
-    var i = a.len() - 1
-    var leading = true
+    let nlimbs = a.len() - 1
+    let need_extra = nlimbs * 9 + 2
+    let ohdr = __tas_addr_of(out)
+    let cur_len = __tas_load_i64(ohdr + 8)
+    let cur_cap = __tas_load_i64(ohdr + 16)
+    if cur_len + need_extra > cur_cap {
+        var nc = cur_cap
+        if nc <= 0 { nc = 64 }
+        let target = cur_len + need_extra
+        while nc < target { nc = nc << 1 }
+        let nd = __tas_realloc(__tas_load_i64(ohdr), nc)
+        __tas_store_i64(ohdr, nd)
+        __tas_store_i64(ohdr + 16, nc)
+    }
+    var wp = __tas_load_i64(ohdr) + cur_len
+    let ap = __tas_load_i64(__tas_addr_of(a))
+    if __tas_load_i64(ap) < 0 {
+        __tas_store_u8(wp, 45)
+        wp += 1
+    }
+
+    let dtab = __tas_str_data("00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+
+    // Emit most significant limb without leading zeros
+    let top = __tas_load_i64(ap + (nlimbs << 3))
+    let tmp = __tas_alloca(16)
+    var tn: i64 = 0
+    var u = top
+    while u >= 100 {
+        let q = ushr(umulh(u, 0xA3D70A3D70A3D70B), 6)
+        let r = u - q * 100
+        let pair = __tas_load_u16(dtab + (r << 1))
+        __tas_store_u8(tmp + tn, ushr(pair, 8))
+        __tas_store_u8(tmp + tn + 1, pair & 255)
+        tn += 2
+        u = q
+    }
+    if u >= 10 {
+        let pair = __tas_load_u16(dtab + (u << 1))
+        __tas_store_u8(wp, pair & 255)
+        __tas_store_u8(wp + 1, ushr(pair, 8))
+        wp += 2
+    } else {
+        __tas_store_u8(wp, 48 + u)
+        wp += 1
+    }
+    while tn > 0 {
+        tn -= 1
+        __tas_store_u8(wp, __tas_load_u8(tmp + tn))
+        wp += 1
+    }
+
+    // Emit remaining limbs: exact 9 fixed digits each via 4x pair-table + top digit (zero branches!)
+    var i = nlimbs - 1
     while i >= 1 {
-        // Exact Q32 reciprocal peel of 8 decimal digits (base 10^8)
-        var digits = ((a[i] << 32) + 99999999) / 100000000
-        for k in 0..8 {
-            digits = (digits & 4294967295) * 10
-            let d = digits >> 32
-            if leading && d == 0 { continue }
-            leading = false
-            out.push(48 + d)
-        }
+        let v = __tas_load_i64(ap + (i << 3))
+        let q1 = ushr(umulh(v, 0xA3D70A3D70A3D70B), 6)
+        let r1 = v - q1 * 100
+        let q2 = ushr(umulh(q1, 0xA3D70A3D70A3D70B), 6)
+        let r2 = q1 - q2 * 100
+        let q3 = ushr(umulh(q2, 0xA3D70A3D70A3D70B), 6)
+        let r3 = q2 - q3 * 100
+        let q4 = ushr(umulh(q3, 0xA3D70A3D70A3D70B), 6)
+        let r4 = q3 - q4 * 100
+        __tas_store_u8(wp, 48 + q4)
+        __tas_store_u16(wp + 1, __tas_load_u16(dtab + (r4 << 1)))
+        __tas_store_u16(wp + 3, __tas_load_u16(dtab + (r3 << 1)))
+        __tas_store_u16(wp + 5, __tas_load_u16(dtab + (r2 << 1)))
+        __tas_store_u16(wp + 7, __tas_load_u16(dtab + (r1 << 1)))
+        wp += 9
         i -= 1
     }
-    if leading { out.push(48) }
+    __tas_store_i64(ohdr + 8, wp - __tas_load_i64(ohdr))
 }
 
 pub fn std_bigint_to_str(a: Vec[i64]) -> str {
-    var out = Bytes.with_capacity(a.len() * 8 + 2)
+    var out = Bytes.with_capacity(a.len() * 9 + 2)
     std_bigint_to_bytes(a, mut out)
     str.from_bytes(out)
 }

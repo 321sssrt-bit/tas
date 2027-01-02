@@ -1,8 +1,10 @@
 // TAS Route B — std.crypto.sha256_hex / sha256_bytes / sha256_into (FIPS 180-4, Pipelined ARMv8 Crypto SHA-256)
 //
 // BSS offsets used:
-//   [488]        tables_inited bitmask (bit 0 = SHA256_K initialized)
+//   [488]        tables_inited bitmask (bit 0 = SHA256_K + IV/PAD32 initialized)
 //   [4608..4864) SHA256_K[64] (64 x u32 = 256B, 16B-aligned)
+//   [5760..5792) SHA256_IV[8] (8 x u32 = 32B, 16B-aligned)
+//   [5792..5824) SHA256_PAD32_M2/M3 (32B big-endian padded words 8..15 for 32B message)
 
 use "rt_alloc.tas"
 use "rt_str_io.tas"
@@ -49,6 +51,17 @@ fn sha256_init_k() -> i64 {
     __tas_store_u32(kbase + 232, 0x84c87814); __tas_store_u32(kbase + 236, 0x8cc70208)
     __tas_store_u32(kbase + 240, 0x90befffa); __tas_store_u32(kbase + 244, 0xa4506ceb)
     __tas_store_u32(kbase + 248, 0xbef9a3f7); __tas_store_u32(kbase + 252, 0xc67178f2)
+
+    // Pre-stored 32B IV & 32B-message pad words (m2, m3) at bss + 5760 (16B-aligned)
+    let ivbase = bss + 5760
+    __tas_store_u32(ivbase + 0,  0x6a09e667); __tas_store_u32(ivbase + 4,  0xbb67ae85)
+    __tas_store_u32(ivbase + 8,  0x3c6ef372); __tas_store_u32(ivbase + 12, 0xa54ff53a)
+    __tas_store_u32(ivbase + 16, 0x510e527f); __tas_store_u32(ivbase + 20, 0x9b05688c)
+    __tas_store_u32(ivbase + 24, 0x1f83d9ab); __tas_store_u32(ivbase + 28, 0x5be0cd19)
+    __tas_store_u32(ivbase + 32, 0x80000000); __tas_store_u32(ivbase + 36, 0)
+    __tas_store_u32(ivbase + 40, 0);          __tas_store_u32(ivbase + 44, 0)
+    __tas_store_u32(ivbase + 48, 0);          __tas_store_u32(ivbase + 52, 0)
+    __tas_store_u32(ivbase + 56, 0);          __tas_store_u32(ivbase + 60, 256)
 
     __tas_store_i64(bss + 488, flags | 1)
     kbase
@@ -274,18 +287,170 @@ fn sha256_digest(b: RtBytes, st: i64) {
     sha256_blocks(st, tail, pblk, kbase)
 }
 
-// Finalize through stack storage so src and dst may be the same buffer.
-// Validate the logical size before writing either half of the digest.
-pub fn __tas_sha256_into(src: RtBytes, mut dst: RtBytes) {
-    if dst.len != 32 || dst.data == 0 { __tas_trap_bounds() }
+// Pure zero-frame leaf single-block SHA-256 directly from 32B `src` -> 32B `dst` (safe when src == dst).
+fn sha256_32_direct(src_ptr: i64, dst_ptr: i64, kbase: i64, ivbase: i64) {
+    let s0 = __tas_vload(ivbase)
+    let s1 = __tas_vload(ivbase + 16)
+    var m0 = __tas_vrev32_16b(__tas_vload(src_ptr))
+    var m1 = __tas_vrev32_16b(__tas_vload(src_ptr + 16))
+    var m2 = __tas_vload(ivbase + 32)
+    var m3 = __tas_vload(ivbase + 48)
+
+    var abcd = s0
+    var efgh = s1
+    var t0 = __tas_vadd_4s(m0, __tas_vload(kbase))
+    var t1 = __tas_vadd_4s(m1, __tas_vload(kbase + 16))
+    var t2 = __tas_vadd_4s(m2, __tas_vload(kbase + 32))
+    var t3 = __tas_vadd_4s(m3, __tas_vload(kbase + 48))
+
+    // Rounds 0..15 + schedule 16..31
+    m0 = __tas_sha256su0(m0, m1)
+    var old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t0)
+    efgh = __tas_sha256h2(efgh, old, t0)
+    m0 = __tas_sha256su1(m0, m2, m3)
+    t0 = __tas_vadd_4s(m0, __tas_vload(kbase + 64))
+
+    m1 = __tas_sha256su0(m1, m2)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t1)
+    efgh = __tas_sha256h2(efgh, old, t1)
+    m1 = __tas_sha256su1(m1, m3, m0)
+    t1 = __tas_vadd_4s(m1, __tas_vload(kbase + 80))
+
+    m2 = __tas_sha256su0(m2, m3)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t2)
+    efgh = __tas_sha256h2(efgh, old, t2)
+    m2 = __tas_sha256su1(m2, m0, m1)
+    t2 = __tas_vadd_4s(m2, __tas_vload(kbase + 96))
+
+    m3 = __tas_sha256su0(m3, m0)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t3)
+    efgh = __tas_sha256h2(efgh, old, t3)
+    m3 = __tas_sha256su1(m3, m1, m2)
+    t3 = __tas_vadd_4s(m3, __tas_vload(kbase + 112))
+
+    // Rounds 16..31 + schedule 32..47
+    m0 = __tas_sha256su0(m0, m1)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t0)
+    efgh = __tas_sha256h2(efgh, old, t0)
+    m0 = __tas_sha256su1(m0, m2, m3)
+    t0 = __tas_vadd_4s(m0, __tas_vload(kbase + 128))
+
+    m1 = __tas_sha256su0(m1, m2)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t1)
+    efgh = __tas_sha256h2(efgh, old, t1)
+    m1 = __tas_sha256su1(m1, m3, m0)
+    t1 = __tas_vadd_4s(m1, __tas_vload(kbase + 144))
+
+    m2 = __tas_sha256su0(m2, m3)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t2)
+    efgh = __tas_sha256h2(efgh, old, t2)
+    m2 = __tas_sha256su1(m2, m0, m1)
+    t2 = __tas_vadd_4s(m2, __tas_vload(kbase + 160))
+
+    m3 = __tas_sha256su0(m3, m0)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t3)
+    efgh = __tas_sha256h2(efgh, old, t3)
+    m3 = __tas_sha256su1(m3, m1, m2)
+    t3 = __tas_vadd_4s(m3, __tas_vload(kbase + 176))
+
+    // Rounds 32..47 + schedule 48..63
+    m0 = __tas_sha256su0(m0, m1)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t0)
+    efgh = __tas_sha256h2(efgh, old, t0)
+    m0 = __tas_sha256su1(m0, m2, m3)
+    t0 = __tas_vadd_4s(m0, __tas_vload(kbase + 192))
+
+    m1 = __tas_sha256su0(m1, m2)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t1)
+    efgh = __tas_sha256h2(efgh, old, t1)
+    m1 = __tas_sha256su1(m1, m3, m0)
+    t1 = __tas_vadd_4s(m1, __tas_vload(kbase + 208))
+
+    m2 = __tas_sha256su0(m2, m3)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t2)
+    efgh = __tas_sha256h2(efgh, old, t2)
+    m2 = __tas_sha256su1(m2, m0, m1)
+    t2 = __tas_vadd_4s(m2, __tas_vload(kbase + 224))
+
+    m3 = __tas_sha256su0(m3, m0)
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t3)
+    efgh = __tas_sha256h2(efgh, old, t3)
+    m3 = __tas_sha256su1(m3, m1, m2)
+    t3 = __tas_vadd_4s(m3, __tas_vload(kbase + 240))
+
+    // Rounds 48..63
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t0)
+    efgh = __tas_sha256h2(efgh, old, t0)
+
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t1)
+    efgh = __tas_sha256h2(efgh, old, t1)
+
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t2)
+    efgh = __tas_sha256h2(efgh, old, t2)
+
+    old = abcd
+    abcd = __tas_sha256h(abcd, efgh, t3)
+    efgh = __tas_sha256h2(efgh, old, t3)
+
+    __tas_vstore(dst_ptr, __tas_vrev32_16b(__tas_vadd_4s(s0, abcd)))
+    __tas_vstore(dst_ptr + 16, __tas_vrev32_16b(__tas_vadd_4s(s1, efgh)))
+}
+
+fn sha256_32_init_and_run(src_ptr: i64, dst_ptr: i64) {
+    let kbase = sha256_init_k()
+    sha256_32_direct(src_ptr, dst_ptr, kbase, __tas_rt_bss() + 5760)
+}
+
+fn sha256_into_general(src: RtBytes, mut dst: RtBytes) {
     let state = __tas_alloca(32)
     sha256_digest(src, state)
     __tas_vstore(dst.data, __tas_vrev32_16b(__tas_vload(state)))
     __tas_vstore(dst.data + 16, __tas_vrev32_16b(__tas_vload(state + 16)))
 }
 
+// Pure tail-call fast path: zero stack frame on 32B chained digests!
+pub fn __tas_sha256_into(src: RtBytes, mut dst: RtBytes) {
+    if dst.len != 32 || dst.data == 0 {
+        __tas_trap_bounds()
+        return
+    }
+    if src.len == 32 && src.data != 0 {
+        let bss = __tas_rt_bss()
+        if (__tas_load_i64(bss + 488) & 1) == 0 {
+            sha256_32_init_and_run(src.data, dst.data)
+            return
+        }
+        sha256_32_direct(src.data, dst.data, bss + 4608, bss + 5760)
+        return
+    }
+    sha256_into_general(src, mut dst)
+}
+
 pub fn __tas_sha256_bytes(b: RtBytes) -> RtBytes {
     let dst = __tas_alloc(32)
+    if b.len == 32 && b.data != 0 {
+        let bss = __tas_rt_bss()
+        if (__tas_load_i64(bss + 488) & 1) == 0 {
+            let _k = sha256_init_k()
+        }
+        sha256_32_direct(b.data, dst, bss + 4608, bss + 5760)
+        return RtBytes { data: dst, len: 32, cap: 32 }
+    }
     sha256_digest(b, dst)
     __tas_vstore(dst, __tas_vrev32_16b(__tas_vload(dst)))
     __tas_vstore(dst + 16, __tas_vrev32_16b(__tas_vload(dst + 16)))

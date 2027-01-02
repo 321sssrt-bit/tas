@@ -1,5 +1,7 @@
 // TAS stdlib — General-purpose RFC 8259 JSON builder & zero-alloc streaming cursor helpers
-// Complements stdlib/std_json.tas (std.json.parse). Zero container-in-struct leaks.
+// Complements stdlib/std_json.tas (std.json.parse). Raw-pointer + NEON fast paths, zero heap churn.
+
+use "rt_alloc.tas"
 
 fn std_json_hex_digit(n: i64) -> i64 {
     if n < 10 { return 48 + n }
@@ -13,13 +15,56 @@ fn std_json_hex_val(c: i64) -> i64 {
     -1
 }
 
+fn json_ensure_cap(mut out: Bytes, extra: i64) -> i64 {
+    let hdr = __tas_addr_of(out)
+    let cur = __tas_load_i64(hdr + 8)
+    let cap = __tas_load_i64(hdr + 16)
+    let need = cur + extra
+    if need > cap {
+        var nc = cap
+        if nc <= 0 { nc = 64 }
+        while nc < need { nc = nc << 1 }
+        let nd = __tas_realloc(__tas_load_i64(hdr), nc)
+        __tas_store_i64(hdr, nd)
+        __tas_store_i64(hdr + 16, nc)
+    }
+    __tas_load_i64(hdr) + cur
+}
+
 // ---- RFC 8259 JSON Encoding Helpers ----
 
-pub fn std_json_push_escaped(mut out: Bytes, src: Bytes, lo: i64, hi: i64) {
+fn json_push_escaped_raw(mut out: Bytes, sp: i64, n: i64) {
     out.push(34)
-    var i = lo
-    while i < hi {
-        let c = src[i]
+    var i: i64 = 0
+    var seg = i
+    let vq = __tas_vdup_16b(34)
+    let vb = __tas_vdup_16b(92)
+    let v32 = __tas_vdup_16b(32)
+    while i < n {
+        while i + 16 <= n {
+            let v = __tas_vload(sp + i)
+            let hit = __tas_vorr(__tas_vorr(__tas_vcmeq_16b(v, vq), __tas_vcmeq_16b(v, vb)), __tas_vcmhi_16b(v32, v))
+            let m = __tas_vshrn4_u64(hit)
+            if m != 0 {
+                i += ushr(ctz(m), 2)
+                break
+            }
+            i += 16
+        }
+        while i < n {
+            let c = __tas_load_u8(sp + i)
+            if c == 34 || c == 92 || c < 32 { break }
+            i += 1
+        }
+        if i > seg {
+            let cnt = i - seg
+            let wp = json_ensure_cap(mut out, cnt)
+            __tas_memcpy(wp, sp + seg, cnt)
+            let hdr = __tas_addr_of(out)
+            __tas_store_i64(hdr + 8, __tas_load_i64(hdr + 8) + cnt)
+        }
+        if i >= n { break }
+        let c = __tas_load_u8(sp + i)
         if c == 34 {
             out.push(92); out.push(34)
         } else if c == 92 {
@@ -34,116 +79,159 @@ pub fn std_json_push_escaped(mut out: Bytes, src: Bytes, lo: i64, hi: i64) {
             out.push(92); out.push(114)
         } else if c == 9 {
             out.push(92); out.push(116)
-        } else if c < 32 {
+        } else {
             out.push(92); out.push(117); out.push(48); out.push(48)
             out.push(std_json_hex_digit(ushr(c, 4) & 15))
             out.push(std_json_hex_digit(c & 15))
-        } else {
-            out.push(c)
         }
         i += 1
+        seg = i
     }
     out.push(34)
+}
+
+pub fn std_json_push_escaped(mut out: Bytes, src: Bytes, lo: i64, hi: i64) {
+    let n = src.len()
+    if lo < 0 || hi < lo || hi > n { __tas_trap_bounds() }
+    json_push_escaped_raw(mut out, __tas_load_i64(__tas_addr_of(src)) + lo, hi - lo)
 }
 
 pub fn std_json_push_str(mut out: Bytes, s: str) {
-    out.push(34)
-    let n = s.len()
-    var i: i64 = 0
-    while i < n {
-        let c = s.byte_at(i)
-        if c == 34 {
-            out.push(92); out.push(34)
-        } else if c == 92 {
-            out.push(92); out.push(92)
-        } else if c == 8 {
-            out.push(92); out.push(98)
-        } else if c == 12 {
-            out.push(92); out.push(102)
-        } else if c == 10 {
-            out.push(92); out.push(110)
-        } else if c == 13 {
-            out.push(92); out.push(114)
-        } else if c == 9 {
-            out.push(92); out.push(116)
-        } else if c < 32 {
-            out.push(92); out.push(117); out.push(48); out.push(48)
-            out.push(std_json_hex_digit(ushr(c, 4) & 15))
-            out.push(std_json_hex_digit(c & 15))
-        } else {
-            out.push(c)
-        }
-        i += 1
-    }
-    out.push(34)
+    json_push_escaped_raw(mut out, __tas_str_data(s), s.len())
 }
 
 pub fn std_json_push_i64(mut out: Bytes, v: i64) {
+    let wp0 = json_ensure_cap(mut out, 24)
+    let hdr = __tas_addr_of(out)
+    var wp = wp0
     if v == 0 {
-        out.push(48)
+        __tas_store_u8(wp, 48)
+        __tas_store_i64(hdr + 8, __tas_load_i64(hdr + 8) + 1)
         return
     }
     var u = v
     if v < 0 {
-        out.push(45)
+        __tas_store_u8(wp, 45)
+        wp += 1
         u = 0 - v
     }
-    var tmp = Bytes.with_capacity(24)
+    let tmp = __tas_alloca(24)
+    var tn: i64 = 0
     while u != 0 {
         let q = udiv(u, 10)
-        tmp.push(48 + (u - q * 10))
+        __tas_store_u8(tmp + tn, 48 + (u - q * 10))
+        tn += 1
         u = q
     }
-    var i = tmp.len() - 1
-    while i >= 0 {
-        out.push(tmp[i])
-        i -= 1
+    while tn > 0 {
+        tn -= 1
+        __tas_store_u8(wp, __tas_load_u8(tmp + tn))
+        wp += 1
+    }
+    __tas_store_i64(hdr + 8, wp - __tas_load_i64(hdr))
+}
+
+fn json_push_bool_slow(mut out: Bytes, v: bool) {
+    let hdr = __tas_addr_of(out)
+    let cur = __tas_load_i64(hdr + 8)
+    let wp = json_ensure_cap(mut out, 5)
+    if v {
+        __tas_store_u32(wp, 0x65757274)
+        __tas_store_i64(hdr + 8, cur + 4)
+    } else {
+        __tas_store_u32(wp, 0x736c6166)
+        __tas_store_u8(wp + 4, 101)
+        __tas_store_i64(hdr + 8, cur + 5)
     }
 }
 
 pub fn std_json_push_bool(mut out: Bytes, v: bool) {
-    if v { out.push_str("true") } else { out.push_str("false") }
-}
-
-pub fn std_json_push_null(mut out: Bytes) {
-    out.push_str("null")
-}
-
-// ---- RFC 8259 Zero-Alloc Streaming Cursor Readers ----
-
-pub fn std_json_skip_ws(raw: Bytes, mut pos: i64) {
-    let n = raw.len()
-    while pos < n {
-        let c = raw[pos]
-        if c == 32 || c == 9 || c == 10 || c == 13 {
-            pos += 1
-        } else {
-            break
-        }
+    let hdr = __tas_addr_of(out)
+    let cur = __tas_load_i64(hdr + 8)
+    if cur + 5 > __tas_load_i64(hdr + 16) {
+        json_push_bool_slow(mut out, v)
+        return
+    }
+    let wp = __tas_load_i64(hdr) + cur
+    if v {
+        __tas_store_u32(wp, 0x65757274)
+        __tas_store_i64(hdr + 8, cur + 4)
+    } else {
+        __tas_store_u32(wp, 0x736c6166)
+        __tas_store_u8(wp + 4, 101)
+        __tas_store_i64(hdr + 8, cur + 5)
     }
 }
 
+pub fn std_json_push_null(mut out: Bytes) {
+    let hdr = __tas_addr_of(out)
+    let cur = __tas_load_i64(hdr + 8)
+    let wp = json_ensure_cap(mut out, 4)
+    __tas_store_u32(wp, 0x6c6c756e) // "null"
+    __tas_store_i64(hdr + 8, cur + 4)
+}
+
+// ---- RFC 8259 Zero-Alloc Streaming Cursor Readers (Zero-Frame Leaf Fast Paths) ----
+
+pub fn std_json_skip_ws(raw: Bytes, mut pos: i64) {
+    let n = raw.len()
+    var i = pos
+    if i < 0 { i = 0 }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    while i < n {
+        let c = __tas_load_u8(base + i)
+        if c > 32 { break }
+        if c == 32 || c == 9 || c == 10 || c == 13 { i += 1 } else { break }
+    }
+    pos = i
+}
+
 pub fn std_json_peek(raw: Bytes, mut pos: i64) -> i64 {
-    std_json_skip_ws(raw, mut pos)
-    if pos >= raw.len() { return -1 }
-    raw[pos]
+    let n = raw.len()
+    var i = pos
+    if uge(i, n) { return -1 }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    var c = __tas_load_u8(base + i)
+    if c <= 32 {
+        while i < n {
+            c = __tas_load_u8(base + i)
+            if c > 32 { break }
+            if c == 32 || c == 9 || c == 10 || c == 13 { i += 1 } else { break }
+        }
+        pos = i
+        if i >= n { return -1 }
+    }
+    c
 }
 
 pub fn std_json_consume(raw: Bytes, mut pos: i64, ch: i64) -> bool {
-    std_json_skip_ws(raw, mut pos)
-    if pos < raw.len() && raw[pos] == ch {
-        pos += 1
+    let n = raw.len()
+    var i = pos
+    if uge(i, n) { return false }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    var c = __tas_load_u8(base + i)
+    if c <= 32 {
+        while i < n {
+            c = __tas_load_u8(base + i)
+            if c > 32 { break }
+            if c == 32 || c == 9 || c == 10 || c == 13 { i += 1 } else { break }
+        }
+        pos = i
+        if i >= n { return false }
+    }
+    if c == ch {
+        pos = i + 1
         return true
     }
     false
 }
 
-fn std_json_parse_hex4(raw: Bytes, pos: i64) -> i64 {
-    if pos + 4 > raw.len() { return -1 }
-    let h0 = std_json_hex_val(raw[pos])
-    let h1 = std_json_hex_val(raw[pos + 1])
-    let h2 = std_json_hex_val(raw[pos + 2])
-    let h3 = std_json_hex_val(raw[pos + 3])
+fn std_json_parse_hex4_raw(base: i64, pos: i64, n: i64) -> i64 {
+    if pos + 4 > n { return -1 }
+    let h0 = std_json_hex_val(__tas_load_u8(base + pos))
+    let h1 = std_json_hex_val(__tas_load_u8(base + pos + 1))
+    let h2 = std_json_hex_val(__tas_load_u8(base + pos + 2))
+    let h3 = std_json_hex_val(__tas_load_u8(base + pos + 3))
     if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 { return -1 }
     (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
 }
@@ -174,21 +262,44 @@ fn std_json_utf8_len(cp: i64) -> i64 {
 }
 
 pub fn std_json_read_str_bytes(raw: Bytes, mut pos: i64, mut out: Bytes) -> bool {
-    std_json_skip_ws(raw, mut pos)
     let n = raw.len()
-    if pos >= n || raw[pos] != 34 { return false }
-    pos += 1
-    while pos < n {
-        let c = raw[pos]
+    var i = pos
+    if i < 0 || i >= n { return false }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    while i < n {
+        let cw = __tas_load_u8(base + i)
+        if cw > 32 { break }
+        if cw == 32 || cw == 9 || cw == 10 || cw == 13 { i += 1 } else { break }
+    }
+    pos = i
+    if i >= n || __tas_load_u8(base + i) != 34 { return false }
+    i += 1
+    var seg = i
+    while i < n {
+        let c = __tas_load_u8(base + i)
         if c == 34 {
-            pos += 1
+            if i > seg {
+                let cnt = i - seg
+                let wp = json_ensure_cap(mut out, cnt)
+                __tas_memcpy(wp, base + seg, cnt)
+                let hdr = __tas_addr_of(out)
+                __tas_store_i64(hdr + 8, __tas_load_i64(hdr + 8) + cnt)
+            }
+            pos = i + 1
             return true
         }
         if c == 92 {
-            pos += 1
-            if pos >= n { return false }
-            let e = raw[pos]
-            pos += 1
+            if i > seg {
+                let cnt = i - seg
+                let wp = json_ensure_cap(mut out, cnt)
+                __tas_memcpy(wp, base + seg, cnt)
+                let hdr = __tas_addr_of(out)
+                __tas_store_i64(hdr + 8, __tas_load_i64(hdr + 8) + cnt)
+            }
+            i += 1
+            if i >= n { pos = i; return false }
+            let e = __tas_load_u8(base + i)
+            i += 1
             if e == 34 || e == 92 || e == 47 {
                 out.push(e)
             } else if e == 98 {
@@ -202,54 +313,59 @@ pub fn std_json_read_str_bytes(raw: Bytes, mut pos: i64, mut out: Bytes) -> bool
             } else if e == 116 {
                 out.push(9)
             } else if e == 117 {
-                var cp = std_json_parse_hex4(raw, pos)
-                if cp < 0 { return false }
-                pos += 4
+                var cp = std_json_parse_hex4_raw(base, i, n)
+                if cp < 0 { pos = i; return false }
+                i += 4
                 if cp >= 0xD800 && cp <= 0xDBFF {
-                    if pos + 6 > n || raw[pos] != 92 || raw[pos + 1] != 117 { return false }
-                    let lo = std_json_parse_hex4(raw, pos + 2)
-                    if lo < 0xDC00 || lo > 0xDFFF { return false }
-                    pos += 6
+                    if i + 6 > n || __tas_load_u8(base + i) != 92 || __tas_load_u8(base + i + 1) != 117 {
+                        pos = i
+                        return false
+                    }
+                    let lo = std_json_parse_hex4_raw(base, i + 2, n)
+                    if lo < 0xDC00 || lo > 0xDFFF { pos = i; return false }
+                    i += 6
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
                 }
                 std_json_push_utf8(mut out, cp)
             } else {
+                pos = i
                 return false
             }
+            seg = i
         } else {
-            out.push(c)
-            pos += 1
+            i += 1
         }
     }
+    pos = i
     false
 }
 
-pub fn std_json_read_str_len(raw: Bytes, mut pos: i64) -> i64 {
-    std_json_skip_ws(raw, mut pos)
-    let n = raw.len()
-    if pos >= n || raw[pos] != 34 { return -1 }
-    pos += 1
-    var count: i64 = 0
-    while pos < n {
-        let c = raw[pos]
+fn json_read_str_len_esc(base: i64, n: i64, i0: i64, start: i64, mut pos: i64) -> i64 {
+    var i = i0
+    var count = i - start
+    while i < n {
+        let c = __tas_load_u8(base + i)
         if c == 34 {
-            pos += 1
+            pos = i + 1
             return count
         }
         if c == 92 {
-            pos += 1
-            if pos >= n { return -1 }
-            let e = raw[pos]
-            pos += 1
+            i += 1
+            if i >= n { pos = i; return -1 }
+            let e = __tas_load_u8(base + i)
+            i += 1
             if e == 117 {
-                var cp = std_json_parse_hex4(raw, pos)
-                if cp < 0 { return -1 }
-                pos += 4
+                var cp = std_json_parse_hex4_raw(base, i, n)
+                if cp < 0 { pos = i; return -1 }
+                i += 4
                 if cp >= 0xD800 && cp <= 0xDBFF {
-                    if pos + 6 > n || raw[pos] != 92 || raw[pos + 1] != 117 { return -1 }
-                    let lo = std_json_parse_hex4(raw, pos + 2)
-                    if lo < 0xDC00 || lo > 0xDFFF { return -1 }
-                    pos += 6
+                    if i + 6 > n || __tas_load_u8(base + i) != 92 || __tas_load_u8(base + i + 1) != 117 {
+                        pos = i
+                        return -1
+                    }
+                    let lo = std_json_parse_hex4_raw(base, i + 2, n)
+                    if lo < 0xDC00 || lo > 0xDFFF { pos = i; return -1 }
+                    i += 6
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
                 }
                 count += std_json_utf8_len(cp)
@@ -258,49 +374,88 @@ pub fn std_json_read_str_len(raw: Bytes, mut pos: i64) -> i64 {
             }
         } else {
             count += 1
-            pos += 1
+            i += 1
         }
     }
+    pos = i
+    -1
+}
+
+// Pure zero-frame leaf fast path (tail-calls escape helper only on backslash)
+pub fn std_json_read_str_len(raw: Bytes, mut pos: i64) -> i64 {
+    let n = raw.len()
+    var i = pos
+    if uge(i, n) { return -1 }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    var c0 = __tas_load_u8(base + i)
+    if c0 <= 32 {
+        while i < n {
+            c0 = __tas_load_u8(base + i)
+            if c0 > 32 { break }
+            if c0 == 32 || c0 == 9 || c0 == 10 || c0 == 13 { i += 1 } else { break }
+        }
+        pos = i
+        if i >= n { return -1 }
+    }
+    if c0 != 34 { return -1 }
+    i += 1
+    let start = i
+    while i < n {
+        let c = __tas_load_u8(base + i)
+        if c == 34 {
+            pos = i + 1
+            return i - start
+        }
+        if c == 92 {
+            return json_read_str_len_esc(base, n, i, start, mut pos)
+        }
+        i += 1
+    }
+    pos = i
     -1
 }
 
 pub fn std_json_str_eq(raw: Bytes, mut pos: i64, target: str) -> bool {
     let saved = pos
-    std_json_skip_ws(raw, mut pos)
     let n = raw.len()
-    if pos >= n || raw[pos] != 34 {
+    var i = pos
+    if i < 0 || i >= n { return false }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    while i < n {
+        let cw = __tas_load_u8(base + i)
+        if cw > 32 { break }
+        if cw == 32 || cw == 9 || cw == 10 || cw == 13 { i += 1 } else { break }
+    }
+    if i >= n || __tas_load_u8(base + i) != 34 {
         pos = saved
         return false
     }
-    // Fast path for unescaped strings (zero alloc)
-    let start = pos + 1
-    var i = start
+    let start = i + 1
+    i = start
     var has_esc = false
     while i < n {
-        let c = raw[i]
+        let c = __tas_load_u8(base + i)
         if c == 34 { break }
         if c == 92 { has_esc = true; break }
         i += 1
     }
     if !has_esc {
-        if i >= n {
-            pos = saved
-            return false
-        }
+        if i >= n { pos = saved; return false }
         let tlen = target.len()
-        if i - start != tlen {
-            pos = saved
-            return false
-        }
-        for k in 0..tlen {
-            if raw[start + k] != target.byte_at(k) {
+        if i - start != tlen { pos = saved; return false }
+        let tp = __tas_str_data(target)
+        var k: i64 = 0
+        while k < tlen {
+            if __tas_load_u8(base + start + k) != __tas_load_u8(tp + k) {
                 pos = saved
                 return false
             }
+            k += 1
         }
         pos = i + 1
         return true
     }
+    pos = saved
     var buf = Bytes.with_capacity(target.len() + 8)
     if !std_json_read_str_bytes(raw, mut pos, mut buf) {
         pos = saved
@@ -310,8 +465,10 @@ pub fn std_json_str_eq(raw: Bytes, mut pos: i64, target: str) -> bool {
         pos = saved
         return false
     }
+    let bp = __tas_load_i64(__tas_addr_of(buf))
+    let tp = __tas_str_data(target)
     for k in 0..buf.len() {
-        if buf[k] != target.byte_at(k) {
+        if __tas_load_u8(bp + k) != __tas_load_u8(tp + k) {
             pos = saved
             return false
         }
@@ -320,43 +477,75 @@ pub fn std_json_str_eq(raw: Bytes, mut pos: i64, target: str) -> bool {
 }
 
 pub fn std_json_read_i64(raw: Bytes, mut pos: i64) -> i64 {
-    std_json_skip_ws(raw, mut pos)
     let n = raw.len()
+    var i = pos
+    if i < 0 || i >= n { return 0 }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    var c = __tas_load_u8(base + i)
+    if c <= 32 {
+        while i < n {
+            c = __tas_load_u8(base + i)
+            if c > 32 { break }
+            if c == 32 || c == 9 || c == 10 || c == 13 { i += 1 } else { break }
+        }
+        if i >= n { pos = i; return 0 }
+    }
     var neg = false
-    if pos < n && raw[pos] == 45 {
+    if c == 45 {
         neg = true
-        pos += 1
+        i += 1
     }
     var acc: i64 = 0
-    while pos < n {
-        let c = raw[pos]
-        if c < 48 || c > 57 { break }
-        acc = acc * 10 + (c - 48)
-        pos += 1
+    while i < n {
+        let d = __tas_load_u8(base + i) - 48
+        if ugt(d, 9) { break }
+        acc = acc * 10 + d
+        i += 1
     }
+    pos = i
     if neg { return 0 - acc }
     acc
 }
 
 pub fn std_json_read_bool(raw: Bytes, mut pos: i64) -> bool {
-    std_json_skip_ws(raw, mut pos)
     let n = raw.len()
-    if pos + 4 <= n && raw[pos] == 116 && raw[pos + 1] == 114 && raw[pos + 2] == 117 && raw[pos + 3] == 101 {
-        pos += 4
+    var i = pos
+    if uge(i, n) { return false }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    var c = __tas_load_u8(base + i)
+    if c <= 32 {
+        while i < n {
+            c = __tas_load_u8(base + i)
+            if c > 32 { break }
+            if c == 32 || c == 9 || c == 10 || c == 13 { i += 1 } else { break }
+        }
+        pos = i
+        if i >= n { return false }
+    }
+    if i + 4 <= n && __tas_load_u32(base + i) == 0x65757274 {
+        pos = i + 4
         return true
     }
-    if pos + 5 <= n && raw[pos] == 102 && raw[pos + 1] == 97 && raw[pos + 2] == 108 && raw[pos + 3] == 115 && raw[pos + 4] == 101 {
-        pos += 5
+    if i + 5 <= n && __tas_load_u32(base + i) == 0x736c6166 && __tas_load_u8(base + i + 4) == 101 {
+        pos = i + 5
         return false
     }
     false
 }
 
 pub fn std_json_read_null(raw: Bytes, mut pos: i64) -> bool {
-    std_json_skip_ws(raw, mut pos)
     let n = raw.len()
-    if pos + 4 <= n && raw[pos] == 110 && raw[pos + 1] == 117 && raw[pos + 2] == 108 && raw[pos + 3] == 108 {
-        pos += 4
+    var i = pos
+    if i < 0 || i >= n { return false }
+    let base = __tas_load_i64(__tas_addr_of(raw))
+    while i < n {
+        let cw = __tas_load_u8(base + i)
+        if cw > 32 { break }
+        if cw == 32 || cw == 9 || cw == 10 || cw == 13 { i += 1 } else { break }
+    }
+    pos = i
+    if i + 4 <= n && __tas_load_u32(base + i) == 0x6c6c756e {
+        pos = i + 4
         return true
     }
     false
@@ -365,18 +554,19 @@ pub fn std_json_read_null(raw: Bytes, mut pos: i64) -> bool {
 // Iterative skip of any arbitrarily nested RFC 8259 value (zero recursion)
 pub fn std_json_skip_value(raw: Bytes, mut pos: i64) -> bool {
     let n = raw.len()
+    let base = __tas_load_i64(__tas_addr_of(raw))
     var stack = Vec.with_capacity(16) // 1 = expecting array elem/']', 2 = expecting obj key/'}'
     var expecting_val = true
     while true {
         std_json_skip_ws(raw, mut pos)
         if !expecting_val && stack.len() == 0 { return true }
         if pos >= n { return false }
-        let c = raw[pos]
+        let c = __tas_load_u8(base + pos)
         if expecting_val {
             if c == 123 { // '{'
                 pos += 1
                 std_json_skip_ws(raw, mut pos)
-                if pos < n && raw[pos] == 125 {
+                if pos < n && __tas_load_u8(base + pos) == 125 {
                     pos += 1
                     expecting_val = false
                 } else {
@@ -388,7 +578,7 @@ pub fn std_json_skip_value(raw: Bytes, mut pos: i64) -> bool {
             } else if c == 91 { // '['
                 pos += 1
                 std_json_skip_ws(raw, mut pos)
-                if pos < n && raw[pos] == 93 {
+                if pos < n && __tas_load_u8(base + pos) == 93 {
                     pos += 1
                     expecting_val = false
                 } else {
@@ -399,31 +589,31 @@ pub fn std_json_skip_value(raw: Bytes, mut pos: i64) -> bool {
                 if std_json_read_str_len(raw, mut pos) < 0 { return false }
                 expecting_val = false
             } else if c == 116 { // true
-                if pos + 4 > n || raw[pos + 1] != 114 || raw[pos + 2] != 117 || raw[pos + 3] != 101 { return false }
+                if pos + 4 > n || __tas_load_u32(base + pos) != 0x65757274 { return false }
                 pos += 4
                 expecting_val = false
             } else if c == 102 { // false
-                if pos + 5 > n || raw[pos + 1] != 97 || raw[pos + 2] != 108 || raw[pos + 3] != 115 || raw[pos + 4] != 101 { return false }
+                if pos + 5 > n || __tas_load_u32(base + pos) != 0x736c6166 || __tas_load_u8(base + pos + 4) != 101 { return false }
                 pos += 5
                 expecting_val = false
             } else if c == 110 { // null
-                if pos + 4 > n || raw[pos + 1] != 117 || raw[pos + 2] != 108 || raw[pos + 3] != 108 { return false }
+                if pos + 4 > n || __tas_load_u32(base + pos) != 0x6c6c756e { return false }
                 pos += 4
                 expecting_val = false
-            } else if c == 45 || (c >= 48 && c <= 57) { // number (int / frac / exp)
+            } else if c == 45 || !ugt(c - 48, 9) { // number (int / frac / exp)
                 if c == 45 { pos += 1 }
-                if pos >= n || raw[pos] < 48 || raw[pos] > 57 { return false }
-                while pos < n && raw[pos] >= 48 && raw[pos] <= 57 { pos += 1 }
-                if pos < n && raw[pos] == 46 {
+                if pos >= n || ugt(__tas_load_u8(base + pos) - 48, 9) { return false }
+                while pos < n && !ugt(__tas_load_u8(base + pos) - 48, 9) { pos += 1 }
+                if pos < n && __tas_load_u8(base + pos) == 46 {
                     pos += 1
-                    if pos >= n || raw[pos] < 48 || raw[pos] > 57 { return false }
-                    while pos < n && raw[pos] >= 48 && raw[pos] <= 57 { pos += 1 }
+                    if pos >= n || ugt(__tas_load_u8(base + pos) - 48, 9) { return false }
+                    while pos < n && !ugt(__tas_load_u8(base + pos) - 48, 9) { pos += 1 }
                 }
-                if pos < n && (raw[pos] == 101 || raw[pos] == 69) {
+                if pos < n && (__tas_load_u8(base + pos) == 101 || __tas_load_u8(base + pos) == 69) {
                     pos += 1
-                    if pos < n && (raw[pos] == 43 || raw[pos] == 45) { pos += 1 }
-                    if pos >= n || raw[pos] < 48 || raw[pos] > 57 { return false }
-                    while pos < n && raw[pos] >= 48 && raw[pos] <= 57 { pos += 1 }
+                    if pos < n && (__tas_load_u8(base + pos) == 43 || __tas_load_u8(base + pos) == 45) { pos += 1 }
+                    if pos >= n || ugt(__tas_load_u8(base + pos) - 48, 9) { return false }
+                    while pos < n && !ugt(__tas_load_u8(base + pos) - 48, 9) { pos += 1 }
                 }
                 expecting_val = false
             } else {
