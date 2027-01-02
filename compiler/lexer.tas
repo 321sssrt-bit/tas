@@ -87,6 +87,7 @@ pub fn TOK_TILDE() -> i64     { 79 }
 pub fn TOK_COMPOUND() -> i64  { 80 } // int_val = underlying operator token
 pub fn TOK_FPART() -> i64     { 81 } // literal prefix followed by an expression
 pub fn TOK_FEND() -> i64      { 82 }
+pub fn TOK_SKIPPED_BODY() -> i64 { 83 } // deferred raw `{ ... }` fn body slice
 pub fn TOK_ERROR() -> i64     { 99 }
 
 pub struct TokenList {
@@ -467,11 +468,84 @@ pub fn lex_push_str(mut out: TokenList, kind: i64, txt: str, line: i64) {
     out.line.push(line)
 }
 
+struct SkipBodyRes {
+    end_pos: i64,
+    end_line: i64,
+}
+
+fn lex_skip_braced_body(src: str, start: i64, start_line: i64) -> SkipBodyRes {
+    let n = src.len()
+    var pos = start + 1
+    var line = start_line
+    var depth: i64 = 1
+    while pos < n && depth > 0 {
+        let c = src.byte_at(pos)
+        if c == 123 {
+            depth += 1
+            pos += 1
+        } else if c == 125 {
+            depth -= 1
+            pos += 1
+        } else if c == 10 {
+            line += 1
+            pos += 1
+        } else if c == 34 {
+            pos += 1
+            while pos < n {
+                let sc = src.byte_at(pos)
+                if sc == 92 { pos += 2; continue }
+                if sc == 10 { line += 1 }
+                pos += 1
+                if sc == 34 { break }
+            }
+        } else if c == 39 {
+            pos += 1
+            while pos < n {
+                let sc = src.byte_at(pos)
+                if sc == 92 { pos += 2; continue }
+                if sc == 10 { line += 1 }
+                pos += 1
+                if sc == 39 { break }
+            }
+        } else if c == 47 && pos + 1 < n {
+            let nx = src.byte_at(pos + 1)
+            if nx == 47 {
+                pos += 2
+                while pos < n && src.byte_at(pos) != 10 { pos += 1 }
+            } else if nx == 42 {
+                pos += 2
+                while pos + 1 < n {
+                    if src.byte_at(pos) == 10 { line += 1 }
+                    if src.byte_at(pos) == 42 && src.byte_at(pos + 1) == 47 {
+                        pos += 2
+                        break
+                    }
+                    pos += 1
+                }
+            } else {
+                pos += 1
+            }
+        } else {
+            pos += 1
+        }
+    }
+    if depth != 0 { return SkipBodyRes { end_pos: -1, end_line: line } }
+    SkipBodyRes { end_pos: pos, end_line: line }
+}
+
 pub fn lex_source(src: str) -> TokenList {
+    lex_source_opts(src, false, 1)
+}
+
+pub fn lex_source_opts(src: str, skip_fn_bodies: bool, start_line: i64) -> TokenList {
     let n = src.len()
     var init_cap = (n >> 2) + 64
-    if init_cap < 128 { init_cap = 128 }
     var text_cap = (n >> 4) + 32
+    if skip_fn_bodies {
+        init_cap = (n >> 5) + 64
+        text_cap = (n >> 6) + 32
+    }
+    if init_cap < 128 { init_cap = 128 }
     if text_cap < 32 { text_cap = 32 }
     var out = TokenList {
         kind: Vec.with_capacity(init_cap),
@@ -482,7 +556,9 @@ pub fn lex_source(src: str) -> TokenList {
         error_msg: "",
     }
     var pos: i64 = 0
-    var line: i64 = 1
+    var line: i64 = start_line
+    var in_fn_sig: i64 = 0
+    var fn_paren_depth: i64 = 0
     // Brace depth at each interpolation boundary. Strings and comments inside
     // an expression are handled by the ordinary lexer, including nested f"...".
     var depth: i64 = 0
@@ -533,7 +609,7 @@ pub fn lex_source(src: str) -> TokenList {
                 if !closed {
                     out.has_error = 1
                     out.error_msg = "unterminated block comment"
-                    return out
+                    break
                 }
                 continue
             }
@@ -553,6 +629,10 @@ pub fn lex_source(src: str) -> TokenList {
             if kw == TOK_IDENT() {
                 lex_push_str(mut out, TOK_IDENT(), tas_host_str_view(src, start, pos), line)
             } else {
+                if skip_fn_bodies && kw == TOK_FN() {
+                    in_fn_sig = 1
+                    fn_paren_depth = 0
+                }
                 lex_push_bare(mut out, kw, 0, line)
             }
             continue
@@ -663,7 +743,7 @@ pub fn lex_source(src: str) -> TokenList {
                     if sc == 125 {
                         out.has_error = 1
                         out.error_msg = "unmatched } in interpolated string"
-                        return out
+                        break
                     }
                     holes.push(depth)
                     kind = TOK_FPART()
@@ -705,10 +785,11 @@ pub fn lex_source(src: str) -> TokenList {
                     pos += 1
                 }
             }
+            if out.has_error != 0 { break }
             if !closed {
                 out.has_error = 1
                 out.error_msg = "unterminated string literal"
-                return out
+                break
             }
             lex_push_str(mut out, kind, str.from_bytes(sb), line)
             continue
@@ -720,23 +801,23 @@ pub fn lex_source(src: str) -> TokenList {
             if pos >= n {
                 out.has_error = 1
                 out.error_msg = str.concat("unterminated char literal at line ", str.from_i64(line))
-                return out
+                break
             }
             let ch = src.byte_at(pos)
             if ch == 39 {
                 out.has_error = 1
                 out.error_msg = str.concat("empty char literal at line ", str.from_i64(line))
-                return out
+                break
             }
             if ch == 10 || ch == 13 {
                 out.has_error = 1
                 out.error_msg = str.concat("unescaped newline in char literal at line ", str.from_i64(line))
-                return out
+                break
             }
             if ch >= 128 || ch < 0 {
                 out.has_error = 1
                 out.error_msg = str.concat("non-ASCII byte in char literal at line ", str.from_i64(line))
-                return out
+                break
             }
             var cval: i64 = 0
             if ch == 92 {
@@ -744,7 +825,7 @@ pub fn lex_source(src: str) -> TokenList {
                 if pos >= n {
                     out.has_error = 1
                     out.error_msg = str.concat("unterminated char escape at line ", str.from_i64(line))
-                    return out
+                    break
                 }
                 let esc = src.byte_at(pos)
                 if esc == 110 { cval = 10; pos += 1 }
@@ -758,21 +839,21 @@ pub fn lex_source(src: str) -> TokenList {
                     if pos + 2 >= n {
                         out.has_error = 1
                         out.error_msg = str.concat("invalid hex escape in char literal at line ", str.from_i64(line))
-                        return out
+                        break
                     }
                     let h1 = lex_hex_val(src.byte_at(pos + 1))
                     let h2 = lex_hex_val(src.byte_at(pos + 2))
                     if h1 < 0 || h2 < 0 {
                         out.has_error = 1
                         out.error_msg = str.concat("invalid hex escape in char literal at line ", str.from_i64(line))
-                        return out
+                        break
                     }
                     cval = (h1 << 4) | h2
                     pos += 3
                 } else {
                     out.has_error = 1
                     out.error_msg = str.concat("unknown escape in char literal at line ", str.from_i64(line))
-                    return out
+                    break
                 }
             } else {
                 cval = ch
@@ -785,7 +866,7 @@ pub fn lex_source(src: str) -> TokenList {
                 } else {
                     out.error_msg = str.concat("char literal must contain a single character at line ", str.from_i64(line))
                 }
-                return out
+                break
             }
             pos += 1
             lex_push_bare(mut out, TOK_INT(), cval, line)
@@ -796,8 +877,17 @@ pub fn lex_source(src: str) -> TokenList {
         var nx: i64 = 0
         if pos + 1 < n { nx = src.byte_at(pos + 1) }
 
-        if c == 40 { lex_push_bare(mut out, TOK_LPAREN(), 0, line); pos += 1; continue }
-        if c == 41 { lex_push_bare(mut out, TOK_RPAREN(), 0, line); pos += 1; continue }
+        if c == 40 {
+            if skip_fn_bodies && in_fn_sig == 1 { fn_paren_depth += 1 }
+            lex_push_bare(mut out, TOK_LPAREN(), 0, line); pos += 1; continue
+        }
+        if c == 41 {
+            if skip_fn_bodies && in_fn_sig == 1 {
+                fn_paren_depth -= 1
+                if fn_paren_depth == 0 { in_fn_sig = 2 }
+            }
+            lex_push_bare(mut out, TOK_RPAREN(), 0, line); pos += 1; continue
+        }
         if c == 44 { lex_push_bare(mut out, TOK_COMMA(), 0, line); pos += 1; continue }
         if c == 46 {
             if nx == 46 {
@@ -811,7 +901,19 @@ pub fn lex_source(src: str) -> TokenList {
             }
             continue
         }
-        if c == 123 { depth += 1; lex_push_bare(mut out, TOK_LBRACE(), 0, line); pos += 1; continue }
+        if c == 123 {
+            if skip_fn_bodies && in_fn_sig == 2 {
+                let sb = lex_skip_braced_body(src, pos, line)
+                if sb.end_pos > pos {
+                    lex_push_str(mut out, TOK_SKIPPED_BODY(), tas_host_str_view(src, pos, sb.end_pos), line)
+                    pos = sb.end_pos
+                    line = sb.end_line
+                    in_fn_sig = 0
+                    continue
+                }
+            }
+            depth += 1; lex_push_bare(mut out, TOK_LBRACE(), 0, line); pos += 1; continue
+        }
         if c == 125 { depth -= 1; lex_push_bare(mut out, TOK_RBRACE(), 0, line); pos += 1; continue }
         if c == 91 { lex_push_bare(mut out, TOK_LBRACKET(), 0, line); pos += 1; continue }
         if c == 93 { lex_push_bare(mut out, TOK_RBRACKET(), 0, line); pos += 1; continue }
@@ -896,10 +998,10 @@ pub fn lex_source(src: str) -> TokenList {
 
         out.has_error = 1
         out.error_msg = str.concat("unexpected character at line ", str.from_i64(line))
-        return out
+        break
     }
 
-    if holes.len() > 0 {
+    if out.has_error == 0 && holes.len() > 0 {
         out.has_error = 1
         out.error_msg = "unterminated interpolation"
     }

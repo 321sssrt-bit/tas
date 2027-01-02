@@ -158,8 +158,8 @@ pub fn elf_add_reloc(mut img: ElfImage, text_off: i64, kind: i64, sym_id: i64, a
     img.rel_addend.push(addend)
 }
 
-// Position-independent per-function compiled code slice for incremental caching.
-// Stores ONLY symbol-name relocations and function-local rodata (never global IDs).
+// Position-independent per-function compiled code slice struct
+// (kept for `a64_isel.tas` compatibility until backend cleans up `isel_emit_fn_slice_target`).
 pub struct FnCodeSlice {
     fn_name: str,
     code: Bytes,
@@ -169,28 +169,6 @@ pub struct FnCodeSlice {
     rel_sym: StrVec,
     rel_addend: Vec[i64],
     callees: StrVec,
-}
-
-// Deterministically splice a `FnCodeSlice` (freshly compiled or cached) into `ElfImage`.
-pub fn elf_splice_fn_slice(mut img: ElfImage, sl: FnCodeSlice) {
-    var ri: i64 = 0
-    while ri < sl.ro_strings.len() {
-        let rname = str.concat(".Lfn_", str.concat(sl.fn_name, str.concat("_", str.from_i64(ri))))
-        let _rs = elf_add_rodata_cstr(mut img, rname, sl.ro_strings[ri])
-        ri += 1
-    }
-    while (img.text.len() & 15) != 0 {
-        a64_emit(mut img.text, a64_nop())
-    }
-    let base = img.text.len()
-    let _fsym = elf_sym_define(mut img, sl.fn_name, ELF_SEC_TEXT(), base)
-    img.text.push_bytes(sl.code)
-    var i: i64 = 0
-    while i < sl.rel_off.len() {
-        let sid = elf_sym_intern(mut img, sl.rel_sym[i])
-        elf_add_reloc(mut img, base + sl.rel_off[i], sl.rel_kind[i], sid, sl.rel_addend[i])
-        i += 1
-    }
 }
 
 // Emit standard Linux AArch64 `_start` at offset 0 of `.text`.
@@ -280,6 +258,12 @@ pub fn elf_image_link(mut img: ElfImage) -> Bytes {
         let patch_off = img.rel_off[i]
         let kind = img.rel_kind[i]
         let sym_id = img.rel_sym[i]
+        if sym_id < 0 || sym_id >= img.sym_defined.len() || img.sym_defined[sym_id] == 0 {
+            var sname = "<invalid>"
+            if sym_id >= 0 && sym_id < img.sym_names.len() { sname = img.sym_names[sym_id] }
+            std.io.eprintln(str.concat("tas: link error: undefined symbol: ", sname))
+            return Bytes.new()
+        }
         let addend = img.rel_addend[i]
         let sec = img.sym_sec[sym_id]
         let soff = img.sym_off[sym_id]

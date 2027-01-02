@@ -204,3 +204,37 @@ pub fn rt_os_exe_path() -> str {
     if n <= 0 || n >= 4096 { return "" }
     __tas_str_from_raw(buf, n)
 }
+
+pub fn rt_os_cwd_hash() -> i64 {
+    // Linux AArch64 SYS_getcwd = 17; returns byte length including trailing NUL.
+    let buf = __tas_alloca(4096)
+    let n = __tas_syscall2(17, buf, 4096)
+    if n <= 1 || n > 4096 { return 1 }
+    let slen = n - 1
+    var h: i64 = (-3750763034362895579 ^ slen) * 1099511628211
+    var i: i64 = 0
+    while i < slen {
+        h = (h ^ __tas_load_u8(buf + i)) * 1099511628211
+        i += 1
+    }
+    h = (h ^ ushr(h, 33)) * -49064778989728563
+    h = h ^ ushr(h, 33)
+    if h == 0 { return 1 }
+    h
+}
+
+pub fn rt_os_exec_test(path_cstr: i64) -> i64 {
+    let bss = __tas_rt_bss()
+    let argc = __tas_load_i64(bss)
+    let argv = __tas_load_i64(bss + 8)
+    let new_argv = __tas_alloca(24)
+    __tas_store_i64(new_argv, path_cstr)
+    __tas_store_i64(new_argv + 8, __tas_str_data("--test"))
+    __tas_store_i64(new_argv + 16, 0)
+    var envp: i64 = new_argv + 16
+    if argc >= 0 && argv != 0 {
+        envp = argv + (argc + 1) * 8
+    }
+    // Linux AArch64 SYS_execve = 221
+    __tas_syscall3(221, path_cstr, new_argv, envp)
+}

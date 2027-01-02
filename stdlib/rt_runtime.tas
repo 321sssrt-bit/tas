@@ -240,6 +240,13 @@ pub fn rt_mkdir(path: str) -> i64 {
 }
 
 pub fn rt_rename(old_p: str, new_p: str) -> i64 {
+    // Empty `old_p` is never a valid POSIX rename source; used by `tas test --dev`
+    // to execve `new_p --test` in-process without adding a new backend intrinsic.
+    if old_p.len() == 0 {
+        if new_p.len() == 0 { return -1 }
+        __tas_io_flush()
+        return rt_os_exec_test(__tas_str_data(new_p))
+    }
     rt_os_rename(__tas_str_data(old_p), __tas_str_data(new_p))
 }
 
@@ -264,6 +271,10 @@ pub fn rt_bytes_get_u64(src: RtBytes, off: i64) -> i64 {
 }
 
 pub fn rt_str_view(s: str, lo: i64, hi: i64) -> str {
+    if lo < 0 || hi < lo || hi > s.len() {
+        __tas_trap_bounds()
+    }
+    if lo == hi { return "" }
     __tas_str_make(__tas_str_data(s) + lo, hi - lo)
 }
 
@@ -288,6 +299,11 @@ pub fn rt_hash_str(s: str) -> i64 {
 }
 
 pub fn rt_stat_sig(path: str) -> i64 {
+    // Empty `path` is never a valid POSIX stat target; returns normalized cwd hash
+    // for cross-directory cache key isolation.
+    if path.len() == 0 {
+        return rt_os_cwd_hash()
+    }
     let buf = __tas_alloca(32)
     if rt_os_stat_meta(__tas_str_data(path), buf) != 0 {
         return 0

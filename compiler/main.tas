@@ -91,7 +91,7 @@ pub fn cli_print_usage() {
     std.io.eprintln("TAS 7.114.514 — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
     std.io.eprintln("Usage:")
     std.io.eprintln("  tas build   <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test] [--with-tests] [--test-file <tests.tas>] [--fast] [--dev] [--cache-dir <dir>] [--no-cache] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
-    std.io.eprintln("  tas test    <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--fast] [--cache-dir <dir>] [--no-cache] [--glitchless] [--stdlib <path>]")
+    std.io.eprintln("  tas test    <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test-file <tests.tas>] [--fast] [--dev] [--cache-dir <dir>] [--no-cache] [--glitchless] [--stdlib <path>]")
     std.io.eprintln("  tas check   <file.tas> [--target linux-arm64|macos-arm64] [--test-file <tests.tas>] [--fast] [--cache-dir <dir>] [--stdlib <path>] [--no-stdlib]")
     std.io.eprintln("  tas inspect <file.tas> [--target linux-arm64|macos-arm64] [--no-pe] [--glitchless] [--elf-mode compact|clean|golf]")
     std.io.eprintln("  tas --version")
@@ -105,128 +105,160 @@ pub fn cli_dump_mir_summary(m: MirModule) {
 }
 
 // flags bitmask: 1=test_mode, 2=no_pe, 4=glitchless, 8=use_stdlib, 16=emit_mir, 32=check_only, 64=with_tests, 128=fast
+// Single exit path keeps `AstProgram` (43 Vecs) / `TypeChecker` / `MirModule` / `ElfImage`
+// drop glue emitted only once (~40 KB smaller compiler binary).
 pub fn compile_native_opts(in_path: str, test_file: str, out_path: str, elf_mode: i64, stdlib_path: str, target_os: i64, flags: i64) -> i64 {
     let test_mode = (flags & 1) != 0
     let no_pe = (flags & 2) != 0
     let glitchless = (flags & 4) != 0
     let use_stdlib = (flags & 8) != 0
     let emit_mir = (flags & 16) != 0
+    let check_only = (flags & 32) != 0
     let with_tests = (flags & 64) != 0
+    var eff_no_pe = no_pe || test_mode || with_tests || glitchless
+    let defer_std = eff_no_pe || check_only
+    var rc: i64 = 0
+    var done = false
     var prog = ast_program_new()
     var loaded = StrMap.new()
+    var def = deferred_bodies_new()
 
     // Parse user program first (and its `use "rel/path.tas"` dependencies)
-    let perr = par_load_file_raw(in_path, mut prog, mut loaded, false)
-    if perr.len() > 0 {
-        std.io.eprintln(str.concat("tas: parse error: ", perr))
-        return 1
+    var err = par_load_file_defer(in_path, mut prog, mut loaded, false, false, mut def)
+    if err.len() == 0 && test_file.len() > 0 {
+        err = par_load_file_defer(test_file, mut prog, mut loaded, false, false, mut def)
     }
-    if test_file.len() > 0 {
-        let terr = par_load_file_raw(test_file, mut prog, mut loaded, false)
-        if terr.len() > 0 {
-            std.io.eprintln(str.concat("tas: parse error: ", terr))
-            return 1
-        }
-    }
-
-    // Check all declarations before replacing main or optimizing any code.
-    // Only scan user functions for effects: the runtime always contains syscalls.
     let user_fns = prog.fn_names.len()
-    // Optionally bundle zero-libc native stdlib (`stdlib/stdlib.tas` or `stdlib/stdlib_darwin.tas`)
     var has_rt = false
-    if use_stdlib {
-        let serr = par_load_file_raw(stdlib_path, mut prog, mut loaded, true)
-        if serr.len() > 0 {
-            std.io.eprintln(str.concat("tas: stdlib parse error: ", serr))
-            return 1
-        }
+    if err.len() == 0 && use_stdlib {
+        err = par_load_file_defer(stdlib_path, mut prog, mut loaded, true, defer_std, mut def)
         has_rt = true
     }
-    par_resolve_forward_types(mut prog)
-
-    let cerr = par_eval_consts(mut prog)
-    if cerr.len() > 0 {
-        std.io.eprintln(str.concat("tas: const error: ", cerr))
-        return 1
+    if err.len() > 0 {
+        std.io.eprintln(str.concat("tas: parse error: ", err))
+        rc = 1
     }
-
-    if !type_check(mut prog) { return 1 }
-    if (flags & 32) != 0 { return 0 }
-
-    if with_tests || test_mode {
-        let dummy_fh = Vec.new()
-        let dummy_th = Vec.new()
-        var dummy_map = StrMap.new()
-        let _om = cache_synth_tests_and_hashes(mut prog, test_mode, with_tests, has_rt, false, dummy_fh, dummy_th, mut dummy_map)
-    }
-
-    // Stage 1/2 supercompilation (or effect scan only under --glitchless)
-    var eff_no_pe = no_pe || test_mode || with_tests
-    if glitchless {
-        sc_scan_dynamic_effects(mut prog, user_fns)
-        eff_no_pe = true
-    } else {
-        let _applied = sc_run_stage12(mut prog, user_fns)
-    }
-
-    // Stage 3 PE + Stage 4 Micro-ELF / Micro-Mach-O fast path (when eligible & enabled)
-    if !eff_no_pe && prog.uses_args == 0 && prog.uses_io == 0 {
-        let pe = sc_pe_try_eval(prog)
-        if pe.assertion_failed != 0 {
-            std.io.eprintln(str.concat("tas: ", pe.error_msg))
-            return 1
+    if rc == 0 {
+        par_resolve_forward_types(mut prog)
+        let cerr = par_eval_consts(mut prog)
+        if cerr.len() > 0 {
+            std.io.eprintln(str.concat("tas: const error: ", cerr))
+            rc = 1
         }
-        if pe.ok != 0 {
-            var micro = Bytes.new()
+    }
+
+    var tc = tc_new()
+    if rc == 0 && !type_check_eager(mut prog, mut tc) { rc = 1 }
+    if rc == 0 && check_only { done = true }
+
+    if rc == 0 && !done {
+        if with_tests || test_mode {
+            let dummy_fh = Vec.new()
+            let dummy_th = Vec.new()
+            var dummy_map = StrMap.new()
+            let _om = cache_synth_tests_and_hashes(mut prog, test_mode, with_tests, has_rt, false, dummy_fh, dummy_th, mut dummy_map)
+        }
+
+        // Stage 1/2 supercompilation (or effect scan only under --glitchless)
+        if glitchless {
+            sc_scan_dynamic_effects(mut prog, user_fns)
+            eff_no_pe = true
+        } else {
+            let _applied = sc_run_stage12(mut prog, user_fns)
+        }
+
+        // Stage 3 PE + Stage 4 Micro-ELF / Micro-Mach-O fast path (when eligible & enabled)
+        if !eff_no_pe && prog.uses_args == 0 && prog.uses_io == 0 {
+            let pe = sc_pe_try_eval(prog)
+            if pe.assertion_failed != 0 {
+                std.io.eprintln(str.concat("tas: ", pe.error_msg))
+                rc = 1
+            } else if pe.ok != 0 {
+                var micro = Bytes.new()
+                if target_os == TARGET_MACOS_ARM64() {
+                    micro = macho_build_micro_arm64(pe.stdout_bytes, pe.exit_code)
+                } else {
+                    micro = elf_build_micro_arm64(pe.stdout_bytes, pe.exit_code, elf_mode)
+                }
+                if !std.io.write_exec(out_path, micro) {
+                    std.io.eprintln(str.concat("tas: failed to write ", out_path))
+                    rc = 1
+                }
+                done = true
+            }
+        }
+    }
+
+    if rc == 0 && !done {
+        // Lower reachable AST -> SOA SSA MIR, lazily materializing & typechecking stdlib bodies on demand.
+        var mir = mir_module_with_capacity(prog.fn_names.len() + 32, prog.blk_stmt_off.len() * 2 + 64,
+                                           prog.expr_kind.len() * 2 + 512, prog.expr_kind.len() + 256)
+        let _main = low_intern_fn(mut mir, "tas_main", 0, MIR_TY_I64())
+        if ast_find_fn(prog, "__tas_rt_init") >= 0 {
+            let _init = low_intern_fn(mut mir, "__tas_rt_init", 2, MIR_TY_VOID())
+            let _fini = low_intern_fn(mut mir, "__tas_rt_fini", 0, MIR_TY_VOID())
+            let _trap = low_intern_fn(mut mir, "__tas_trap_bounds", 0, MIR_TY_VOID())
+        }
+        var next_fn: i64 = 0
+        while next_fn < mir.fn_names.len() && rc == 0 {
+            let mir_fid = next_fn
+            next_fn += 1
+            var aname = mir.fn_names[mir_fid]
+            if str.eq(aname, "tas_main") { aname = "main" }
+            let afid = ast_find_fn(prog, aname)
+            if afid >= 0 && prog.fn_body_blk[afid] <= -2 {
+                let merr = par_materialize_fn(mut prog, def, afid)
+                if merr.len() > 0 {
+                    std.io.eprintln(str.concat("tas: stdlib parse error: ", merr))
+                    rc = 1
+                } else if !type_check_fn(mut prog, mut tc, afid) {
+                    rc = 1
+                }
+            }
+            if rc == 0 {
+                lower_single_fn_into(prog, mut mir, mir_fid, glitchless)
+            }
+        }
+        if rc == 0 {
+            mir.orig_inst_cnt = mir.inst_op.len()
+            mir_optimize_module_opts(mut mir, glitchless)
+            if emit_mir {
+                cli_dump_mir_summary(mir)
+            }
+
+            // Emit native AArch64 executable directly from memory (ELF-64 or signed Mach-O)
+            var img = elf_image_new()
             if target_os == TARGET_MACOS_ARM64() {
-                micro = macho_build_micro_arm64(pe.stdout_bytes, pe.exit_code)
+                macho_emit_darwin_start(mut img, has_rt, has_rt)
             } else {
-                micro = elf_build_micro_arm64(pe.stdout_bytes, pe.exit_code, elf_mode)
+                elf_emit_linux_start(mut img, has_rt, has_rt)
             }
-            if !std.io.write_exec(out_path, micro) {
+
+            // Register .rodata string literals deterministically
+            var ri: i64 = 0
+            while ri < mir.ro_names.len() {
+                let _rs = elf_add_rodata_cstr(mut img, mir.ro_names[ri], mir.ro_strings[ri])
+                ri += 1
+            }
+
+            // Emit all compiled AArch64 functions & resolve relocations
+            isel_emit_module_target(mir, mut img, target_os)
+            var bin_bytes = Bytes.new()
+            if target_os == TARGET_MACOS_ARM64() {
+                bin_bytes = macho_image_link(mut img)
+            } else {
+                bin_bytes = elf_image_link(mut img)
+            }
+
+            if bin_bytes.len() == 0 {
+                rc = 1
+            } else if !std.io.write_exec(out_path, bin_bytes) {
                 std.io.eprintln(str.concat("tas: failed to write ", out_path))
-                return 1
+                rc = 1
             }
-            return 0
         }
     }
-
-    // Lower AST -> SOA SSA MIR
-    var mir = lower_program_to_mir_opts(prog, glitchless)
-    mir_optimize_module_opts(mut mir, glitchless)
-    if emit_mir {
-        cli_dump_mir_summary(mir)
-    }
-
-    // Emit native AArch64 executable directly from memory (ELF-64 or signed Mach-O)
-    var img = elf_image_new()
-    if target_os == TARGET_MACOS_ARM64() {
-        macho_emit_darwin_start(mut img, has_rt, has_rt)
-    } else {
-        elf_emit_linux_start(mut img, has_rt, has_rt)
-    }
-
-    // Register .rodata string literals deterministically
-    var ri: i64 = 0
-    while ri < mir.ro_names.len() {
-        let _rs = elf_add_rodata_cstr(mut img, mir.ro_names[ri], mir.ro_strings[ri])
-        ri += 1
-    }
-
-    // Emit all compiled AArch64 functions & resolve relocations
-    isel_emit_module_target(mir, mut img, target_os)
-    var bin_bytes = Bytes.new()
-    if target_os == TARGET_MACOS_ARM64() {
-        bin_bytes = macho_image_link(mut img)
-    } else {
-        bin_bytes = elf_image_link(mut img)
-    }
-
-    if !std.io.write_exec(out_path, bin_bytes) {
-        std.io.eprintln(str.concat("tas: failed to write ", out_path))
-        return 1
-    }
-    0
+    rc
 }
 
 pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: str, target_os: i64, flags: i64) -> i64 {
@@ -234,54 +266,60 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
 }
 
 pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64, target_os: i64) -> i64 {
+    var rc: i64 = 0
     var prog = ast_program_new()
     var loaded = StrMap.new()
     let perr = parse_file(in_path, mut prog, mut loaded)
     if perr.len() > 0 {
         std.io.eprintln(str.concat("tas: parse error: ", perr))
-        return 1
+        rc = 1
     }
-
-    let cerr = par_eval_consts(mut prog)
-    if cerr.len() > 0 {
-        std.io.eprintln(str.concat("tas: const error: ", cerr))
-        return 1
-    }
-
-    let user_fns = prog.fn_names.len()
-    var applied: i64 = 0
-    var eff_no_pe = no_pe
-    if glitchless {
-        sc_scan_dynamic_effects(mut prog, user_fns)
-        eff_no_pe = true
-    } else {
-        applied = sc_run_stage12(mut prog, user_fns)
-    }
-
-    println(str.concat("TAS 7.114.514 Inspection: ", in_path))
-    println(str.concat("  AST      : ", str.concat(str.from_i64(prog.struct_names.len()),
-        str.concat(" struct(s), ", str.concat(str.from_i64(prog.enum_names.len()),
-        str.concat(" enum(s), ", str.concat(str.from_i64(prog.fn_names.len()), " fn(s)")))))))
-    println(str.concat("  Stage1+2 : ", str.concat(str.from_i64(applied), " algebraic synthesis pass(es)")))
-    if !eff_no_pe && prog.uses_args == 0 && prog.uses_io == 0 {
-        let pe = sc_pe_try_eval(prog)
-        if pe.ok != 0 {
-            if target_os == TARGET_MACOS_ARM64() {
-                println("  Stage 4  : Micro-Mach-O (aarch64-macos signed)")
-            } else {
-                let sz = elf_micro_predicted_size(elf_mode, pe.stdout_bytes.len())
-                println(str.concat("  Stage 4  : Micro-ELF (", str.concat(cli_elf_mode_name(elf_mode),
-                    str.concat(" = ", str.concat(str.from_i64(sz), " B)")))))
-            }
-            return 0
+    if rc == 0 {
+        let cerr = par_eval_consts(mut prog)
+        if cerr.len() > 0 {
+            std.io.eprintln(str.concat("tas: const error: ", cerr))
+            rc = 1
         }
     }
-    if target_os == TARGET_MACOS_ARM64() {
-        println("  Stage 4  : Native signed macOS ARM64 Mach-O")
-    } else {
-        println("  Stage 4  : Native static zero-libc Linux AArch64 ELF-64")
+    if rc == 0 {
+        let user_fns = prog.fn_names.len()
+        var applied: i64 = 0
+        var eff_no_pe = no_pe
+        if glitchless {
+            sc_scan_dynamic_effects(mut prog, user_fns)
+            eff_no_pe = true
+        } else {
+            applied = sc_run_stage12(mut prog, user_fns)
+        }
+
+        println(str.concat("TAS 7.114.514 Inspection: ", in_path))
+        println(str.concat("  AST      : ", str.concat(str.from_i64(prog.struct_names.len()),
+            str.concat(" struct(s), ", str.concat(str.from_i64(prog.enum_names.len()),
+            str.concat(" enum(s), ", str.concat(str.from_i64(prog.fn_names.len()), " fn(s)")))))))
+        println(str.concat("  Stage1+2 : ", str.concat(str.from_i64(applied), " algebraic synthesis pass(es)")))
+        var printed = false
+        if !eff_no_pe && prog.uses_args == 0 && prog.uses_io == 0 {
+            let pe = sc_pe_try_eval(prog)
+            if pe.ok != 0 {
+                if target_os == TARGET_MACOS_ARM64() {
+                    println("  Stage 4  : Micro-Mach-O (aarch64-macos signed)")
+                } else {
+                    let sz = elf_micro_predicted_size(elf_mode, pe.stdout_bytes.len())
+                    println(str.concat("  Stage 4  : Micro-ELF (", str.concat(cli_elf_mode_name(elf_mode),
+                        str.concat(" = ", str.concat(str.from_i64(sz), " B)")))))
+                }
+                printed = true
+            }
+        }
+        if !printed {
+            if target_os == TARGET_MACOS_ARM64() {
+                println("  Stage 4  : Native signed macOS ARM64 Mach-O")
+            } else {
+                println("  Stage 4  : Native static zero-libc Linux AArch64 ELF-64")
+            }
+        }
     }
-    0
+    rc
 }
 
 pub fn main() -> i64 {
@@ -317,6 +355,7 @@ pub fn main() -> i64 {
     var out_path = ""
     var test_mode = str.eq(cmd, "test")
     var with_tests = false
+    var run_tests_after = false
     var fast_mode = false
     var cache_dir = ""
     var cache_explicit = false
@@ -357,6 +396,10 @@ pub fn main() -> i64 {
         } else if str.eq(a, "--dev") {
             fast_mode = true
             with_tests = true
+            if str.eq(cmd, "test") {
+                test_mode = false
+                run_tests_after = true
+            }
         } else if str.eq(a, "--cache-dir") && i + 1 < nargs {
             i += 1
             cache_dir = args.str(i)
@@ -426,8 +469,15 @@ pub fn main() -> i64 {
         }
     }
     if fast_mode || use_cache {
-        return compile_fast_cached(in_path, test_file, out_path, stdlib_path, target_os, flags,
-                                   cache_dir, use_cache, tas_host_exe_path())
+        let rc = compile_fast_cached(in_path, test_file, out_path, stdlib_path, target_os, flags,
+                                     cache_dir, use_cache, tas_host_exe_path())
+        if rc != 0 { return rc }
+        if run_tests_after {
+            let _er = cache_exec_test_bin(out_path)
+            std.io.eprintln(str.concat("tas: failed to exec test binary: ", out_path))
+            return 1
+        }
+        return 0
     }
     compile_native_opts(in_path, test_file, out_path, elf_mode, stdlib_path, target_os, flags)
 }

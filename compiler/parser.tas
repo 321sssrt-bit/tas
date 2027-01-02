@@ -1519,7 +1519,16 @@ pub fn par_eval_consts(mut prog: AstProgram) -> str {
     ""
 }
 
-pub fn par_parse_impl_decl(mut p: Parser, mut prog: AstProgram) {
+pub struct DeferredBodies {
+    body_text: StrVec,
+    body_line: Vec[i64],
+}
+
+pub fn deferred_bodies_new() -> DeferredBodies {
+    DeferredBodies { body_text: StrVec.new(), body_line: Vec.new() }
+}
+
+pub fn par_parse_impl_decl(mut p: Parser, mut prog: AstProgram, mut def: DeferredBodies) {
     let ln = par_line(p)
     par_advance(mut p) // consume 'impl'
     if par_kind(p) != TOK_IDENT() {
@@ -1546,17 +1555,39 @@ pub fn par_parse_impl_decl(mut p: Parser, mut prog: AstProgram) {
             par_fail(mut p, "expected fn inside impl block")
             break
         }
-        par_parse_fn_common(mut p, mut prog, m_pub, tname, tname_id)
+        par_parse_fn_common(mut p, mut prog, m_pub, tname, tname_id, mut def)
         par_skip_sep(mut p)
     }
     let _rb = par_expect(mut p, TOK_RBRACE(), "}")
 }
 
-pub fn par_parse_fn_decl(mut p: Parser, mut prog: AstProgram, is_pub: i64) {
-    par_parse_fn_common(mut p, mut prog, is_pub, "", -1)
+pub fn par_parse_fn_decl(mut p: Parser, mut prog: AstProgram, is_pub: i64, mut def: DeferredBodies) {
+    par_parse_fn_common(mut p, mut prog, is_pub, "", -1, mut def)
 }
 
-fn par_parse_fn_common(mut p: Parser, mut prog: AstProgram, is_pub: i64, impl_tname: str, impl_tname_id: i64) {
+fn par_finish_fn_body(mut prog: AstProgram, body: i64) {
+    par_value_tail(mut prog, body)
+    // A final handler may supply the function's value. Use an explicit return
+    // so normal return checking and handler cleanup apply to its tail.
+    if prog.blk_tail[body] < 0 && prog.blk_stmt_cnt[body] > 0 {
+        let last = prog.pool[prog.blk_stmt_off[body] + prog.blk_stmt_cnt[body] - 1]
+        var inner: i64 = -1
+        if prog.stmt_kind[last] == AST_STMT_WITH_DET() { inner = prog.stmt_b[last] }
+        if prog.stmt_kind[last] == AST_STMT_WITH_ARENA() { inner = prog.stmt_a[last] }
+        if inner >= 0 && prog.blk_tail[inner] >= 0 {
+            let tail = prog.blk_tail[inner]
+            let ret = ast_new_stmt(mut prog, AST_STMT_RETURN(), prog.expr_line[tail], tail, 0, 0, 0, 0)
+            let start = prog.pool.len()
+            for j in 0..prog.blk_stmt_cnt[inner] { prog.pool.push(prog.pool[prog.blk_stmt_off[inner] + j]) }
+            prog.pool.push(ret)
+            prog.blk_stmt_off[inner] = start
+            prog.blk_stmt_cnt[inner] = prog.blk_stmt_cnt[inner] + 1
+            prog.blk_tail[inner] = -1
+        }
+    }
+}
+
+fn par_parse_fn_common(mut p: Parser, mut prog: AstProgram, is_pub: i64, impl_tname: str, impl_tname_id: i64, mut def: DeferredBodies) {
     let is_impl = impl_tname_id >= 0
     let ln = par_line(p)
     par_advance(mut p) // consume 'fn'
@@ -1576,10 +1607,9 @@ fn par_parse_fn_common(mut p: Parser, mut prog: AstProgram, is_pub: i64, impl_tn
     }
     let _lp = par_expect(mut p, TOK_LPAREN(), "(")
 
-    var pnames = Vec.new()
-    var pty_k = Vec.new()
-    var pty_id = Vec.new()
-    var pmut = Vec.new()
+    // Push params directly into `prog.pool` (zero temporary Vec allocations per fn).
+    let poff = prog.pool.len()
+    var pcnt: i64 = 0
     var self_mode: i64 = 0
     par_skip_nl(mut p)
     while par_kind(p) != TOK_RPAREN() && par_kind(p) != TOK_EOF() && p.has_error == 0 {
@@ -1595,25 +1625,27 @@ fn par_parse_fn_common(mut p: Parser, mut prog: AstProgram, is_pub: i64, impl_tn
         let ptext = par_text(p)
         let pn = ast_add_str(mut prog, ptext)
         par_advance(mut p)
-        if is_impl && pnames.len() == 0 && str.eq(ptext, "self") && par_kind(p) != TOK_COLON() {
+        if is_impl && pcnt == 0 && str.eq(ptext, "self") && par_kind(p) != TOK_COLON() {
             if is_m != 0 { self_mode = 2 } else { self_mode = 1 }
             let sid = ast_find_struct(prog, impl_tname)
-            pnames.push(pn)
+            prog.pool.push(pn)
             if sid >= 0 {
-                pty_k.push(AST_TY_STRUCT())
-                pty_id.push(sid)
+                prog.pool.push(AST_TY_STRUCT())
+                prog.pool.push(sid)
             } else {
-                pty_k.push(AST_TY_UNKNOWN())
-                pty_id.push(impl_tname_id)
+                prog.pool.push(AST_TY_UNKNOWN())
+                prog.pool.push(impl_tname_id)
             }
-            pmut.push(is_m)
+            prog.pool.push(is_m)
+            pcnt += 1
         } else {
             let _col = par_expect(mut p, TOK_COLON(), ":")
             let pt = par_parse_type_fwd(mut p, mut prog)
-            pnames.push(pn)
-            pty_k.push(pt.kind)
-            pty_id.push(pt.id)
-            pmut.push(is_m)
+            prog.pool.push(pn)
+            prog.pool.push(pt.kind)
+            prog.pool.push(pt.id)
+            prog.pool.push(is_m)
+            pcnt += 1
         }
         par_skip_nl(mut p)
         if par_kind(p) == TOK_COMMA() {
@@ -1648,37 +1680,19 @@ fn par_parse_fn_common(mut p: Parser, mut prog: AstProgram, is_pub: i64, impl_tn
     }
 
     par_skip_nl(mut p)
-    let body = par_parse_block(mut p, mut prog)
-    if ret_k != AST_TY_VOID() { par_value_tail(mut prog, body) }
-    // A final handler may supply the function's value. Use an explicit return
-    // so normal return checking and handler cleanup apply to its tail.
-    if ret_k != AST_TY_VOID() && prog.blk_tail[body] < 0 && prog.blk_stmt_cnt[body] > 0 {
-        let last = prog.pool[prog.blk_stmt_off[body] + prog.blk_stmt_cnt[body] - 1]
-        var inner: i64 = -1
-        if prog.stmt_kind[last] == AST_STMT_WITH_DET() { inner = prog.stmt_b[last] }
-        if prog.stmt_kind[last] == AST_STMT_WITH_ARENA() { inner = prog.stmt_a[last] }
-        if inner >= 0 && prog.blk_tail[inner] >= 0 {
-            let tail = prog.blk_tail[inner]
-            let ret = ast_new_stmt(mut prog, AST_STMT_RETURN(), prog.expr_line[tail], tail, 0, 0, 0, 0)
-            let start = prog.pool.len()
-            for j in 0..prog.blk_stmt_cnt[inner] { prog.pool.push(prog.pool[prog.blk_stmt_off[inner] + j]) }
-            prog.pool.push(ret)
-            prog.blk_stmt_off[inner] = start
-            prog.blk_stmt_cnt[inner] = prog.blk_stmt_cnt[inner] + 1
-            prog.blk_tail[inner] = -1
-        }
+    var body: i64 = -1
+    if par_kind(p) == TOK_SKIPPED_BODY() {
+        let did = def.body_text.len()
+        def.body_text.push(par_text(p))
+        def.body_line.push(par_line(p))
+        par_advance(mut p)
+        body = -2 - did
+    } else {
+        body = par_parse_block(mut p, mut prog)
+        if ret_k != AST_TY_VOID() { par_finish_fn_body(mut prog, body) }
     }
 
     let fid = prog.fn_names.len()
-    let poff = prog.pool.len()
-    var i: i64 = 0
-    while i < pnames.len() {
-        prog.pool.push(pnames[i])
-        prog.pool.push(pty_k[i])
-        prog.pool.push(pty_id[i])
-        prog.pool.push(pmut[i])
-        i += 1
-    }
     var impl_sid: i64 = -1
     if is_impl {
         let sid = ast_find_struct(prog, impl_tname)
@@ -1688,7 +1702,7 @@ fn par_parse_fn_common(mut p: Parser, mut prog: AstProgram, is_pub: i64, impl_tn
     prog.fn_names.push(fname)
     prog.fn_map.insert(fname, fid)
     prog.fn_param_off.push(poff)
-    prog.fn_param_cnt.push(pnames.len())
+    prog.fn_param_cnt.push(pcnt)
     prog.fn_ret_ty_kind.push(ret_k)
     prog.fn_ret_ty_id.push(ret_id)
     prog.fn_body_blk.push(body)
@@ -1759,46 +1773,23 @@ pub fn par_stdlib_conflict(prog: AstProgram, rel: str) -> str {
     ""
 }
 
-fn par_stdmod_scan(prog: AstProgram, pre_mask: i64, emit: bool, mut out: StrVec) -> i64 {
-    let list = "struct_vec,map,heap,heap_type,vec32,vec32_type,simd,crypto,encoding,hash,sort,json,io_extra,json_extra,regex,bigint,csv,fmt,math,rand,rng_type,time,str,collections,vec,svg,date,date_type,"
-    let n = list.len()
-    var mask: i64 = 0
-    var bit: i64 = 0
-    var s: i64 = 0
-    var i: i64 = 0
-    while i < n {
-        if list.byte_at(i) == 44 {
-            let nm = tas_host_str_view(list, s, i)
-            if prog.std_modules.has(nm) {
-                let b = 1 << bit
-                mask = mask | b
-                if emit && (pre_mask & b) == 0 { out.push(nm) }
-            }
-            bit += 1
-            s = i + 1
-        }
-        i += 1
-    }
-    mask
-}
-
+// Hash a token range including `TOK_NEWLINE()` (TAS uses newlines as statement separators!)
+// and `TOK_SKIPPED_BODY()` (raw body slice bytes, already preserving newlines).
 fn par_hash_tokens(toks: TokenList, start: i64, end: i64) -> i64 {
     var h: i64 = -3750763034362895579
     let prime: i64 = 1099511628211
     var i = start
     while i < end {
         let tk = toks.kind[i]
-        if tk != TOK_NEWLINE() {
-            h = (h ^ tk) * prime
-            if tk == TOK_INT() || tk == TOK_FLOAT() || tk == TOK_DURATION() || tk == TOK_COMPOUND() {
-                h = (h ^ toks.int_val[i]) * prime
-            } else if tk == TOK_IDENT() || tk == TOK_STR() || tk == TOK_FPART() || tk == TOK_FEND() {
-                let s = toks.text[toks.int_val[i]]
-                h = (h ^ tas_host_hash_str(s)) * prime
-            } else if tk == TOK_ASSERT() || tk == TOK_ASSERT_EQ() {
-                // Assert failure embeds line number into machine code
-                h = (h ^ toks.line[i]) * prime
-            }
+        h = (h ^ tk) * prime
+        if tk == TOK_INT() || tk == TOK_FLOAT() || tk == TOK_DURATION() || tk == TOK_COMPOUND() {
+            h = (h ^ toks.int_val[i]) * prime
+        } else if tk == TOK_IDENT() || tk == TOK_STR() || tk == TOK_FPART() || tk == TOK_FEND() || tk == TOK_SKIPPED_BODY() {
+            let s = toks.text[toks.int_val[i]]
+            h = (h ^ tas_host_hash_str(s)) * prime
+        } else if tk == TOK_ASSERT() || tk == TOK_ASSERT_EQ() {
+            // Assert failure embeds line number into machine code
+            h = (h ^ toks.line[i]) * prime
         }
         i += 1
     }
@@ -1810,31 +1801,25 @@ fn par_hash_tokens(toks: TokenList, start: i64, end: i64) -> i64 {
 }
 
 // Parse a single source file into `prog` WITHOUT recursing into `use "..."` files.
-// Collects raw relative `use "..."` paths into `out_uses`, any `prog.std_modules` keys
-// newly triggered by this file into `out_stdmods`, and (when `want_hashes` is true)
+// Collects raw relative `use "..."` paths into `out_uses`, and (when `want_hashes` is true)
 // per-fn and per-test token hashes into `out_fn_hashes` / `out_test_hashes`.
+// When `skip_fn_bodies` is true, function bodies are deferred in `def` for lazy parsing.
 pub fn par_parse_single_file(src: str, file_path: str, mut prog: AstProgram,
-                             mut out_uses: StrVec, mut out_stdmods: StrVec,
+                             mut out_uses: StrVec, skip_fn_bodies: bool, mut def: DeferredBodies,
                              want_hashes: bool, mut out_fn_hashes: Vec[i64], mut out_test_hashes: Vec[i64]) -> str {
-    let toks = lex_source(src)
-    if toks.has_error != 0 {
-        return toks.error_msg
-    }
     var p = Parser {
-        toks: toks,
+        toks: lex_source_opts(src, skip_fn_bodies, 1),
         pos: 0,
-        cur_k: toks.kind[0],
+        cur_k: 0,
         allow_struct_lit: 1,
         has_error: 0,
         error_msg: "",
         cur_dir: par_dirname(file_path),
     }
-
-    var pre_mask: i64 = 0
-    if want_hashes {
-        var _tmp_mods = StrVec.new()
-        pre_mask = par_stdmod_scan(prog, 0, false, mut _tmp_mods)
+    if p.toks.has_error != 0 {
+        return p.toks.error_msg
     }
+    p.cur_k = p.toks.kind[0]
 
     par_skip_sep(mut p)
     while par_kind(p) != TOK_EOF() && p.has_error == 0 {
@@ -1873,7 +1858,7 @@ pub fn par_parse_single_file(src: str, file_path: str, mut prog: AstProgram,
             } else {
                 let t0 = p.pos
                 let f0 = prog.fn_names.len()
-                par_parse_impl_decl(mut p, mut prog)
+                par_parse_impl_decl(mut p, mut prog, mut def)
                 if want_hashes {
                     let ih = par_hash_tokens(p.toks, t0, p.pos)
                     var fi = f0
@@ -1885,7 +1870,7 @@ pub fn par_parse_single_file(src: str, file_path: str, mut prog: AstProgram,
             }
         } else if k == TOK_FN() {
             let t0 = p.pos
-            par_parse_fn_decl(mut p, mut prog, is_pub)
+            par_parse_fn_decl(mut p, mut prog, is_pub, mut def)
             if want_hashes {
                 out_fn_hashes.push(par_hash_tokens(p.toks, t0, p.pos))
             }
@@ -1912,47 +1897,42 @@ pub fn par_parse_single_file(src: str, file_path: str, mut prog: AstProgram,
     if p.has_error != 0 {
         return p.error_msg
     }
-    if want_hashes {
-        let _post_mask = par_stdmod_scan(prog, pre_mask, true, mut out_stdmods)
-    }
     ""
 }
 
 // Parse source string into `prog`, recursively loading `use "rel/path.tas"` imports
 // with deterministic deduplication in `loaded_files`.
 pub fn parse_source_into(src: str, file_path: str, mut prog: AstProgram, mut loaded_files: StrMap) -> str {
-    par_parse_source(src, file_path, mut prog, mut loaded_files, false)
+    var def = deferred_bodies_new()
+    par_parse_source_defer(src, file_path, mut prog, mut loaded_files, false, false, mut def)
 }
 
-fn par_parse_source(src: str, file_path: str, mut prog: AstProgram, mut loaded_files: StrMap, umbrella: bool) -> str {
+fn par_parse_source_defer(src: str, file_path: str, mut prog: AstProgram, mut loaded_files: StrMap,
+                          umbrella: bool, skip_fn_bodies: bool, mut def: DeferredBodies) -> str {
     let cur_dir = par_dirname(file_path)
     var uses = StrVec.new()
-    var _mods = StrVec.new()
     var _fh = Vec.new()
     var _th = Vec.new()
-    let err = par_parse_single_file(src, file_path, mut prog, mut uses, mut _mods, false, mut _fh, mut _th)
-    if err.len() > 0 { return err }
-
+    var err = par_parse_single_file(src, file_path, mut prog, mut uses, skip_fn_bodies, mut def, false, mut _fh, mut _th)
     var ui: i64 = 0
-    while ui < uses.len() {
+    while ui < uses.len() && err.len() == 0 {
         let rel = uses[ui]
         let full = par_join_path(cur_dir, rel)
         if (!umbrella || par_stdlib_required(prog, rel)) && !loaded_files.has(full) {
-            if umbrella {
-                let conf = par_stdlib_conflict(prog, rel)
-                if conf.len() > 0 { return conf }
+            if umbrella { err = par_stdlib_conflict(prog, rel) }
+            if err.len() == 0 {
+                loaded_files.insert(full, 1)
+                if !std.io.file_exists(full) {
+                    err = str.concat("cannot find imported file: ", full)
+                } else {
+                    let imp_src = std.io.read_file_str(full)
+                    err = par_parse_source_defer(imp_src, full, mut prog, mut loaded_files, false, skip_fn_bodies, mut def)
+                }
             }
-            loaded_files.insert(full, 1)
-            if !std.io.file_exists(full) {
-                return str.concat("cannot find imported file: ", full)
-            }
-            let imp_src = std.io.read_file_str(full)
-            let imp_err = parse_source_into(imp_src, full, mut prog, mut loaded_files)
-            if imp_err.len() > 0 { return imp_err }
         }
         ui += 1
     }
-    ""
+    err
 }
 
 // Resolve forward-referenced struct/enum types across all decls, stmts, and struct literals.
@@ -2056,7 +2036,11 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
     }
 
     // 3. Resolve `let` explicit type annotations & forward struct literals
-    var st_i: i64 = 0
+    par_resolve_body_types(mut prog, 0, 0)
+}
+
+fn par_resolve_body_types(mut prog: AstProgram, stmt0: i64, expr0: i64) {
+    var st_i = stmt0
     while st_i < prog.stmt_kind.len() {
         if prog.stmt_kind[st_i] == AST_STMT_LET() && prog.stmt_b[st_i] == AST_TY_VEC_STRUCT() { prog.stmt_c[st_i] = par_vec_id(prog, prog.stmt_c[st_i]) }
         if prog.stmt_kind[st_i] == AST_STMT_LET() && prog.stmt_b[st_i] == AST_TY_UNKNOWN() && prog.stmt_c[st_i] >= 0 {
@@ -2068,7 +2052,7 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
         }
         st_i += 1
     }
-    var ex_i: i64 = 0
+    var ex_i = expr0
     while ex_i < prog.expr_kind.len() {
         if prog.expr_kind[ex_i] == AST_EXPR_VEC_TYPE() { prog.expr_a[ex_i] = par_vec_id(prog, prog.expr_a[ex_i]) }
         if prog.expr_kind[ex_i] == AST_EXPR_STRUCT_LIT() && prog.expr_a[ex_i] < 0 {
@@ -2079,11 +2063,46 @@ pub fn par_resolve_forward_types(mut prog: AstProgram) {
     }
 }
 
+// Lazily lex, parse, and type-resolve a deferred stdlib function body on first demand.
+pub fn par_materialize_fn(mut prog: AstProgram, def: DeferredBodies, fid: i64) -> str {
+    if fid < 0 || fid >= prog.fn_body_blk.len() { return "" }
+    let b = prog.fn_body_blk[fid]
+    if b >= -1 { return "" }
+    let did = -2 - b
+    var p = Parser {
+        toks: lex_source_opts(def.body_text[did], false, def.body_line[did]),
+        pos: 0,
+        cur_k: 0,
+        allow_struct_lit: 1,
+        has_error: 0,
+        error_msg: "",
+        cur_dir: "",
+    }
+    var err = ""
+    if p.toks.has_error != 0 {
+        err = p.toks.error_msg
+    } else {
+        p.cur_k = p.toks.kind[0]
+        let stmt0 = prog.stmt_kind.len()
+        let expr0 = prog.expr_kind.len()
+        let body = par_parse_block(mut p, mut prog)
+        if p.has_error != 0 {
+            err = p.error_msg
+        } else {
+            if prog.fn_ret_ty_kind[fid] != AST_TY_VOID() { par_finish_fn_body(mut prog, body) }
+            prog.fn_body_blk[fid] = body
+            par_resolve_body_types(mut prog, stmt0, expr0)
+        }
+    }
+    err
+}
+
 pub fn parse_file(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap) -> str {
     par_load_file(file_path, mut prog, mut loaded_files, false)
 }
 
-pub fn par_load_file_raw(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap, umbrella: bool) -> str {
+pub fn par_load_file_defer(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap,
+                           umbrella: bool, skip_fn_bodies: bool, mut def: DeferredBodies) -> str {
     let norm = par_norm_path(file_path)
     if loaded_files.has(norm) { return "" }
     loaded_files.insert(norm, 1)
@@ -2091,7 +2110,12 @@ pub fn par_load_file_raw(file_path: str, mut prog: AstProgram, mut loaded_files:
         return str.concat("cannot open file: ", norm)
     }
     let src = std.io.read_file_str(norm)
-    par_parse_source(src, norm, mut prog, mut loaded_files, umbrella)
+    par_parse_source_defer(src, norm, mut prog, mut loaded_files, umbrella, skip_fn_bodies, mut def)
+}
+
+pub fn par_load_file_raw(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap, umbrella: bool) -> str {
+    var def = deferred_bodies_new()
+    par_load_file_defer(file_path, mut prog, mut loaded_files, umbrella, false, mut def)
 }
 
 pub fn par_load_file(file_path: str, mut prog: AstProgram, mut loaded_files: StrMap, umbrella: bool) -> str {

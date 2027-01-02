@@ -182,3 +182,57 @@ pub fn rt_os_exit(code: i64) {
     // SYS_exit = 1
     __tas_syscall1(1, code)
 }
+
+// Zero-libc Darwin executable path via XNU SYS_getpid (20) + SYS_proc_info (336)
+// (PROC_INFO_CALL_PIDINFO = 2, PROC_PIDPATHINFO = 11).
+pub fn rt_os_exe_path() -> str {
+    let pid = __tas_syscall0(20)
+    if pid <= 0 { return "" }
+    let buf = __tas_alloca(4096)
+    __tas_store_u8(buf, 0)
+    let rc = __tas_syscall6(336, 2, pid, 11, 0, buf, 4096)
+    if rc < 0 { return "" }
+    __tas_store_u8(buf + 4095, 0)
+    let n = __tas_cstr_len(buf)
+    if n <= 0 { return "" }
+    __tas_str_from_raw(buf, n)
+}
+
+// Zero-libc Darwin normalized cwd via SYS_open(".", O_RDONLY) + SYS_fcntl(fd, F_GETPATH=50, buf).
+pub fn rt_os_cwd_hash() -> i64 {
+    let fd = __tas_syscall3(5, __tas_str_data("."), 0, 0)
+    if fd < 0 { return 1 }
+    let buf = __tas_alloca(4096)
+    __tas_store_u8(buf, 0)
+    let rc = __tas_syscall3(92, fd, 50, buf)
+    let _cl = __tas_syscall1(6, fd)
+    if rc < 0 { return 1 }
+    __tas_store_u8(buf + 4095, 0)
+    let slen = __tas_cstr_len(buf)
+    var h: i64 = (-3750763034362895579 ^ slen) * 1099511628211
+    var i: i64 = 0
+    while i < slen {
+        h = (h ^ __tas_load_u8(buf + i)) * 1099511628211
+        i += 1
+    }
+    h = (h ^ ushr(h, 33)) * -49064778989728563
+    h = h ^ ushr(h, 33)
+    if h == 0 { return 1 }
+    h
+}
+
+pub fn rt_os_exec_test(path_cstr: i64) -> i64 {
+    let bss = __tas_rt_bss()
+    let argc = __tas_load_i64(bss)
+    let argv = __tas_load_i64(bss + 8)
+    let new_argv = __tas_alloca(24)
+    __tas_store_i64(new_argv, path_cstr)
+    __tas_store_i64(new_argv + 8, __tas_str_data("--test"))
+    __tas_store_i64(new_argv + 16, 0)
+    var envp: i64 = new_argv + 16
+    if argc >= 0 && argv != 0 {
+        envp = argv + (argc + 1) * 8
+    }
+    // Darwin ARM64 SYS_execve = 59
+    __tas_syscall3(59, path_cstr, new_argv, envp)
+}

@@ -312,6 +312,12 @@ pub fn macho_image_link(mut img: ElfImage) -> Bytes {
         let patch_off = img.rel_off[i]
         let kind = img.rel_kind[i]
         let sym_id = img.rel_sym[i]
+        if sym_id < 0 || sym_id >= img.sym_defined.len() || img.sym_defined[sym_id] == 0 {
+            var sname = "<invalid>"
+            if sym_id >= 0 && sym_id < img.sym_names.len() { sname = img.sym_names[sym_id] }
+            std.io.eprintln(str.concat("tas: link error: undefined symbol: ", sname))
+            return Bytes.new()
+        }
         let addend = img.rel_addend[i]
         let sec = img.sym_sec[sym_id]
         let soff = img.sym_off[sym_id]
