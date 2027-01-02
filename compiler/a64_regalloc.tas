@@ -204,6 +204,7 @@ pub fn ra_can_fold_imm_b(m: MirModule, id: i64, op: i64, c: i64, bb: i64) -> boo
         return v >= -4095 && v <= 4095
     }
     if op == MIR_OP_MUL() {
+        if (m.inst_flags[id] & MIR_FL_WORD()) != 0 && v > 2147483649 { return false }
         return v >= 3 && ((v - 1) & (v - 2)) == 0
     }
     if op == MIR_OP_SDIV() {

@@ -5326,7 +5326,7 @@ fn mir_fold_alu_fn(mut m: MirModule, fid: i64) {
                     m.inst_c[id] = (MIR_OP_AND() << 8) | (2 << 6) | 63
                 }
             } else if (op == MIR_OP_SDIV() || op == MIR_OP_SMOD()) && a >= 0 &&
-                      (m.inst_flags[a] & MIR_FL_NONNEG()) != 0 && mir_is_const(m, b) {
+                      mir_is_nonneg_val(m, a) && mir_is_const(m, b) {
                 let d = m.inst_a[b]
                 if d >= 2 && (d & (d - 1)) == 0 {
                     if op == MIR_OP_SDIV() {
