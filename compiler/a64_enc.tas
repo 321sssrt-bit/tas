@@ -199,12 +199,33 @@ pub fn a64_and_lowmask(rd: i64, rn: i64, width: i64) -> i64 {
     0x92400000 | (((width - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
+// General 64-bit contiguous bitmask immediate: mask = ((1 << w) - 1) << rot (N=1)
+pub fn a64_and_bitmask(rd: i64, rn: i64, immr: i64, imms: i64) -> i64 {
+    0x92400000 | ((immr & 63) << 16) | ((imms & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_orr_bitmask(rd: i64, rn: i64, immr: i64, imms: i64) -> i64 {
+    0xB2400000 | ((immr & 63) << 16) | ((imms & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_eor_bitmask(rd: i64, rn: i64, immr: i64, imms: i64) -> i64 {
+    0xD2400000 | ((immr & 63) << 16) | ((imms & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
 pub fn a64_ands_lowmask(rd: i64, rn: i64, width: i64) -> i64 {
     0xF2400000 | (((width - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 pub fn a64_tst_lowmask(rn: i64, width: i64) -> i64 {
     a64_ands_lowmask(31, rn, width)
+}
+
+pub fn a64_and_shift(rd: i64, rn: i64, rm: i64, kind: i64, shift: i64) -> i64 {
+    0x8A000000 | ((kind & 3) << 22) | ((rm & 31) << 16) | ((shift & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_orr_shift(rd: i64, rn: i64, rm: i64, kind: i64, shift: i64) -> i64 {
+    0xAA000000 | ((kind & 3) << 22) | ((rm & 31) << 16) | ((shift & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 // =========================================================================
