@@ -747,15 +747,16 @@ fn regex_find_prefilter_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
     let pbit = 1 << best_p
     let p_in_first = pflags & 1
     let is_cut = pflags & 2
-    var pos = start
+    var min_start = start
+    var scan_pos = start
     var work: i64 = 0
-    while pos < n {
-        if work > ((pos - start) << 2) + 4096 {
-            return regex_find_nfa_raw(acc_ptr, fol_ptr, first, last, tptr, pos, n)
+    while scan_pos < n {
+        if work > ((min_start - start) << 2) + 4096 {
+            return regex_find_nfa_raw(acc_ptr, fol_ptr, first, last, tptr, min_start, n)
         }
         // Inlined NEON 16B/64B memchr (zero per-anchor function call overhead!)
         var hit_pos: i64 = -1
-        var i = pos
+        var i = scan_pos
         if i + 16 <= n {
             let m = __tas_vshrn4_u64(__tas_vcmeq_16b(__tas_vload(tptr + i), vkey))
             if m != 0 {
@@ -802,8 +803,9 @@ fn regex_find_prefilter_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
         }
         if hit_pos < 0 { return -1 }
         if p_in_first == 0 {
-            if hit_pos == pos || (__tas_load_u8(pre_ptr + __tas_load_u8(tptr + hit_pos - 1)) & 2) == 0 {
-                pos = hit_pos + 1
+            if hit_pos == min_start || (__tas_load_u8(pre_ptr + __tas_load_u8(tptr + hit_pos - 1)) & 2) == 0 {
+                min_start = hit_pos + 1
+                scan_pos = hit_pos + 1
                 continue
             }
         }
@@ -811,11 +813,12 @@ fn regex_find_prefilter_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
         let suf_end = regex_suffix_end(acc_ptr, fol_ptr, last, pbit, req_byte, tptr, hit_pos, n, mut next_pos, mut work)
         if suf_end < 0 {
             if next_pos <= hit_pos { next_pos = hit_pos + 1 }
-            pos = next_pos
+            min_start = hit_pos + 1
+            scan_pos = next_pos
             continue
         }
         var lo = hit_pos
-        while lo > pos && (__tas_load_u8(pre_ptr + __tas_load_u8(tptr + lo - 1)) & 1) != 0 {
+        while lo > min_start && (__tas_load_u8(pre_ptr + __tas_load_u8(tptr + lo - 1)) & 1) != 0 {
             lo -= 1
         }
         var s = lo
@@ -839,7 +842,8 @@ fn regex_find_prefilter_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
                 s += 1
             }
         }
-        pos = hit_pos + 1
+        min_start = hit_pos + 1
+        scan_pos = hit_pos + 1
     }
     -1
 }

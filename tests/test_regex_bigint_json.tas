@@ -418,6 +418,28 @@ test "std.regex P1 malformed program rejection and linear prefilter defense" {
     assert_eq(std.regex.match_start(h_aab), 3)
     assert_eq(std.regex.match_end(h_aab), 5)
 
+    // Prefilter scan_pos vs min_start regression: failed suffix skip must not cut off
+    // valid prefix characters before the next req_byte or during work-budget NFA fallback.
+    let re_pre_p = std.regex.compile("[bc]d*q[bd]+[yz]")
+    assert_eq(re_pre_p[0], 3)
+    let h_pre1 = std.regex.find_from(re_pre_p, test_bytes("bqbdqdy"), 0)
+    assert_eq(std.regex.match_start(h_pre1), 2)
+    assert_eq(std.regex.match_end(h_pre1), 7)
+    let h_pre2 = std.regex.find_from(re_pre_p, test_bytes("bqbddqdy"), 0)
+    assert_eq(std.regex.match_start(h_pre2), 2)
+    assert_eq(std.regex.match_end(h_pre2), 8)
+
+    // Work-budget fallback with prefix starting in [min_start, scan_pos):
+    let re_fb = std.regex.compile("[bc]d*q(bd)*y")
+    assert_eq(re_fb[0], 3)
+    var fb_txt = Bytes.with_capacity(5016)
+    fb_txt.push(98); fb_txt.push(113) // "bq"
+    for _k in 0..2500 { fb_txt.push(98); fb_txt.push(100) } // 5000 bytes of "bd"
+    fb_txt.push_str("qbdy")
+    let h_fb = std.regex.find_from(re_fb, fb_txt, 0)
+    assert_eq(std.regex.match_start(h_fb), 5000)
+    assert_eq(std.regex.match_end(h_fb), 5006)
+
     let n: i64 = 50000
     var many_a = Bytes.with_capacity(n + 1)
     for _i in 0..n { many_a.push(97) }
