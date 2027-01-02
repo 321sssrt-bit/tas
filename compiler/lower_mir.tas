@@ -3358,7 +3358,9 @@ fn low_try_dot_columns(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, iv
         else if low_is_var_named(prog, sl, iv) && !low_expr_uses_var(prog, sr, iv) { a_base_e = sr }
     }
     let step_rhs = prog.stmt_c[step]
-    let can_hoist_bce = (a_base_e != -2) && !low_expr_uses_var(prog, step_rhs, iv)
+    let a_base_pure = (a_base_e == -1) || (a_base_e >= 0 && low_expr_is_pure_no_trap(prog, a_base_e, "", 0))
+    let can_hoist_bce = (a_base_e != -2) && a_base_pure &&
+        !low_expr_uses_var(prog, step_rhs, iv) && low_expr_is_pure_no_trap(prog, step_rhs, "", 0)
 
     let hdr = mir_blk_new(mut m, ctx.mir_fid)
     let body = mir_blk_new(mut m, ctx.mir_fid)
@@ -3511,11 +3513,9 @@ fn low_expr_may_mutate_any(prog: AstProgram, eid: i64, forbid: StrVec) -> bool {
         return false
     }
     if k == AST_EXPR_METHOD() {
+        let mname = prog.str_pool[prog.expr_b[eid]]
+        if !str.eq(mname, "len") && !str.eq(mname, "byte_at") { return true }
         let recv = prog.expr_a[eid]
-        if prog.expr_kind[recv] == AST_EXPR_VAR() {
-            let rnm = prog.str_pool[prog.expr_a[recv]]
-            for fi in 0..forbid.len() { if str.eq(rnm, forbid[fi]) { return true } }
-        }
         let aoff = prog.expr_c[eid]
         let cnt = prog.pool[aoff]
         for i in 0..cnt {
@@ -3527,7 +3527,8 @@ fn low_expr_may_mutate_any(prog: AstProgram, eid: i64, forbid: StrVec) -> bool {
     true
 }
 
-fn low_stmt_safe_for_row_tile(prog: AstProgram, st: i64, forbid: StrVec) -> bool {
+fn low_stmt_safe_for_row_tile(prog: AstProgram, ctx: LowerCtx, st: i64, forbid: StrVec, mut written_ptrs: Vec[i64], depth: i64) -> bool {
+    if depth > 2 { return false }
     let sk = prog.stmt_kind[st]
     if sk == AST_STMT_BREAK() || sk == AST_STMT_CONTINUE() || sk == AST_STMT_RETURN() { return false }
     if sk == AST_STMT_ASSIGN() {
@@ -3543,12 +3544,36 @@ fn low_stmt_safe_for_row_tile(prog: AstProgram, st: i64, forbid: StrVec) -> bool
         if prog.expr_kind[root] == AST_EXPR_VAR() {
             let nm = prog.str_pool[prog.expr_a[root]]
             for fi in 0..forbid.len() { if str.eq(nm, forbid[fi]) { return false } }
+            let vi = low_var_find(ctx, nm)
+            if vi < 0 { return false }
+            if low_is_owned_container(ctx.var_ty_k[vi]) {
+                let vp = ctx.var_ptr[vi]
+                var dup = false
+                for wi in 0..written_ptrs.len() { if written_ptrs[wi] == vp { dup = true; break } }
+                if !dup { written_ptrs.push(vp) }
+            }
+            if sk == AST_STMT_INDEX_ASSIGN() && low_expr_may_mutate_any(prog, prog.stmt_b[st], forbid) { return false }
+            if low_expr_may_mutate_any(prog, prog.stmt_a[st], forbid) { return false }
             return !low_expr_may_mutate_any(prog, prog.stmt_d[st], forbid)
         }
         return false
     }
     if sk == AST_STMT_LET() { return !low_expr_may_mutate_any(prog, prog.stmt_d[st], forbid) }
     if sk == AST_STMT_EXPR() { return !low_expr_may_mutate_any(prog, prog.stmt_a[st], forbid) }
+    if sk == AST_STMT_FOR() {
+        if low_expr_may_mutate_any(prog, prog.stmt_b[st], forbid) ||
+           low_expr_may_mutate_any(prog, prog.stmt_c[st], forbid) { return false }
+        let fb = prog.stmt_e[st]
+        if fb < 0 || prog.blk_tail[fb] >= 0 { return false }
+        let fcnt = prog.blk_stmt_cnt[fb]
+        let foff = prog.blk_stmt_off[fb]
+        for fi in 0..fcnt {
+            if !low_stmt_safe_for_row_tile(prog, ctx, prog.pool[foff + fi], forbid, mut written_ptrs, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
     false
 }
 
@@ -3675,20 +3700,22 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
         return false
     }
 
+    var written_ptrs = Vec.new()
     var forbid = StrVec.new()
     forbid.push(a_nm); forbid.push(b_nm); forbid.push(n_nm); forbid.push(i_nm); forbid.push(row_nm); forbid.push(j_nm)
     for epi in 6..(w4_cnt - 1) {
-        if !low_stmt_safe_for_row_tile(prog, prog.pool[w4_off + epi], forbid) { return false }
+        if !low_stmt_safe_for_row_tile(prog, ctx, prog.pool[w4_off + epi], forbid, mut written_ptrs, 0) { return false }
     }
     if st_wtail >= 0 {
         if prog.stmt_kind[st_wtail] != AST_STMT_WHILE() { return false }
         let wtb = prog.stmt_b[st_wtail]
+        if wtb < 0 || prog.blk_tail[wtb] >= 0 { return false }
         var forbid_t = StrVec.new()
         forbid_t.push(a_nm); forbid_t.push(b_nm); forbid_t.push(n_nm); forbid_t.push(i_nm); forbid_t.push(row_nm)
+        if low_expr_may_mutate_any(prog, prog.stmt_a[st_wtail], forbid_t) { return false }
         for ti in 0..prog.blk_stmt_cnt[wtb] {
             let tst = prog.pool[prog.blk_stmt_off[wtb] + ti]
-            let tsk = prog.stmt_kind[tst]
-            if tsk != AST_STMT_FOR() && !low_stmt_safe_for_row_tile(prog, tst, forbid_t) { return false }
+            if !low_stmt_safe_for_row_tile(prog, ctx, tst, forbid_t, mut written_ptrs, 0) { return false }
         }
     }
 
@@ -3712,6 +3739,18 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
         mir_binop(mut m, pre, MIR_OP_AND(),
             mir_cmp(mut m, pre, MIR_CMP_SGE(), a_len, nn),
             mir_cmp(mut m, pre, MIR_CMP_SGE(), b_len, nn)))
+    if written_ptrs.len() > 0 {
+        // Runtime non-aliasing guard: written destination container buffer must not alias a or b!
+        let a_d0 = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_PTR(), a_ptr, 0, 0)
+        let b_d0 = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_PTR(), b_ptr, 0, 0)
+        for wi in 0..written_ptrs.len() {
+            let c_d0 = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_PTR(), written_ptrs[wi], 0, 0)
+            ok4 = mir_binop(mut m, pre, MIR_OP_AND(), ok4,
+                mir_binop(mut m, pre, MIR_OP_AND(),
+                    mir_cmp(mut m, pre, MIR_CMP_NE(), c_d0, a_d0),
+                    mir_cmp(mut m, pre, MIR_CMP_NE(), c_d0, b_d0)))
+        }
+    }
 
     let tile = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8192, 16, 0)
     let i_slot = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
@@ -3926,6 +3965,48 @@ fn low_try_unroll_const_i64(prog: AstProgram, ctx: LowerCtx, eid: i64, mut ok_ou
     0
 }
 
+// Strict recursive expression whitelist for tiny-loop unrolling: rejects any block/if/match/race
+// expression that could embed `break`/`continue`/`return` control flow!
+fn low_expr_flat_no_cf(prog: AstProgram, eid: i64, depth: i64) -> bool {
+    if eid < 0 { return true }
+    if depth > 24 { return false }
+    let k = prog.expr_kind[eid]
+    if k == AST_EXPR_INT() || k == AST_EXPR_FLOAT() || k == AST_EXPR_BOOL() ||
+       k == AST_EXPR_STR() || k == AST_EXPR_VAR() {
+        return true
+    }
+    if k == AST_EXPR_UNOP() { return low_expr_flat_no_cf(prog, prog.expr_b[eid], depth + 1) }
+    if k == AST_EXPR_CAST() || k == AST_EXPR_FIELD() {
+        return low_expr_flat_no_cf(prog, prog.expr_a[eid], depth + 1)
+    }
+    if k == AST_EXPR_BINOP() {
+        return low_expr_flat_no_cf(prog, prog.expr_b[eid], depth + 1) &&
+               low_expr_flat_no_cf(prog, prog.expr_c[eid], depth + 1)
+    }
+    if k == AST_EXPR_INDEX() {
+        return low_expr_flat_no_cf(prog, prog.expr_a[eid], depth + 1) &&
+               low_expr_flat_no_cf(prog, prog.expr_b[eid], depth + 1)
+    }
+    if k == AST_EXPR_CALL() {
+        let aoff = prog.expr_b[eid]
+        let cnt = prog.pool[aoff]
+        for i in 0..cnt {
+            if !low_expr_flat_no_cf(prog, prog.pool[aoff + 1 + i * 2], depth + 1) { return false }
+        }
+        return true
+    }
+    if k == AST_EXPR_METHOD() {
+        if !low_expr_flat_no_cf(prog, prog.expr_a[eid], depth + 1) { return false }
+        let aoff = prog.expr_c[eid]
+        let cnt = prog.pool[aoff]
+        for i in 0..cnt {
+            if !low_expr_flat_no_cf(prog, prog.pool[aoff + 1 + i * 2], depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
 // Conservative AST cost/safety check for tiny (<= 5 trip) full loop unrolling.
 fn low_blk_tiny_unroll_cost(prog: AstProgram, blk: i64, depth: i64) -> i64 {
     if blk < 0 || depth > 1 || prog.blk_tail[blk] >= 0 { return -1 }
@@ -3935,10 +4016,27 @@ fn low_blk_tiny_unroll_cost(prog: AstProgram, blk: i64, depth: i64) -> i64 {
     for i in 0..cnt {
         let st = prog.pool[off + i]
         let sk = prog.stmt_kind[st]
-        if sk == AST_STMT_LET() || sk == AST_STMT_ASSIGN() || sk == AST_STMT_INDEX_ASSIGN() ||
-           sk == AST_STMT_FIELD_ASSIGN() || sk == AST_STMT_EXPR() {
+        if sk == AST_STMT_LET() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_d[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_ASSIGN() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_c[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_INDEX_ASSIGN() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_a[st], 0) ||
+               !low_expr_flat_no_cf(prog, prog.stmt_b[st], 0) ||
+               !low_expr_flat_no_cf(prog, prog.stmt_d[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_FIELD_ASSIGN() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_a[st], 0) ||
+               !low_expr_flat_no_cf(prog, prog.stmt_d[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_EXPR() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_a[st], 0) { return -1 }
             cost += 1
         } else if sk == AST_STMT_FOR() && depth == 0 {
+            if !low_expr_flat_no_cf(prog, prog.stmt_b[st], 0) ||
+               !low_expr_flat_no_cf(prog, prog.stmt_c[st], 0) { return -1 }
             let sub = low_blk_tiny_unroll_cost(prog, prog.stmt_e[st], depth + 1)
             if sub < 0 || sub > 24 { return -1 }
             cost += sub * 2

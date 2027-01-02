@@ -4351,6 +4351,7 @@ pub fn mir_opt_if_convert_fn(mut m: MirModule, fid: i64) -> i64 {
                                         m.inst_a[pid_p] = cmp01
                                         m.inst_b[pid_p] = s01[p]
                                         m.inst_c[pid_p] = s23[p]
+                                        m.inst_flags[pid_p] = MIR_FL_PURE() | MIR_FL_NO_TRAP()
                                         mir_select_apply_csinc(mut m, pid_p)
                                     }
                                 } else {
@@ -4417,6 +4418,7 @@ pub fn mir_opt_if_convert_fn(mut m: MirModule, fid: i64) -> i64 {
                                     m.inst_a[pid_p] = cond0
                                     m.inst_b[pid_p] = tv
                                     m.inst_c[pid_p] = fv
+                                    m.inst_flags[pid_p] = MIR_FL_PURE() | MIR_FL_NO_TRAP()
                                     mir_select_apply_csinc(mut m, pid_p)
                                 }
                                 }
