@@ -3766,7 +3766,7 @@ fn mir_limit_fits(m: MirModule, limit: i64, length: i64) -> bool {
     if mir_is_const(m, length) && mir_is_const(m, limit) {
         return m.inst_a[limit] <= m.inst_a[length]
     }
-    if limit < 0 || m.inst_op[limit] != MIR_OP_SUB() || m.inst_a[limit] != length { return false }
+    if limit < 0 || m.inst_op[limit] != MIR_OP_SUB() || (m.inst_flags[limit] & MIR_FL_WORD()) != 0 || m.inst_a[limit] != length { return false }
     let delta = m.inst_b[limit]
     (m.inst_flags[length] & MIR_FL_CONTAINER_LEN()) != 0 && mir_is_const(m, delta) && m.inst_a[delta] >= 0
 }
@@ -3778,7 +3778,7 @@ fn mir_limit_fits_plus(m: MirModule, limit: i64, k: i64, length: i64) -> bool {
         let lv = m.inst_a[limit]
         return lv >= 0 && lv <= (1 << 58) && lv + k <= m.inst_a[length]
     }
-    if limit < 0 || m.inst_op[limit] != MIR_OP_SUB() || m.inst_a[limit] != length { return false }
+    if limit < 0 || m.inst_op[limit] != MIR_OP_SUB() || (m.inst_flags[limit] & MIR_FL_WORD()) != 0 || m.inst_a[limit] != length { return false }
     let delta = m.inst_b[limit]
     (m.inst_flags[length] & MIR_FL_CONTAINER_LEN()) != 0 &&
     mir_is_const(m, delta) && m.inst_a[delta] >= k && m.inst_a[delta] <= (1 << 30)
@@ -3805,18 +3805,20 @@ fn mir_countdown_init_fits(m: MirModule, init: i64, min_iv: i64, length: i64) ->
     }
     if (m.inst_flags[length] & MIR_FL_CONTAINER_LEN()) == 0 { return false }
     let iop = m.inst_op[init]
-    if iop == MIR_OP_SUB() {
+    if iop == MIR_OP_SUB() && (m.inst_flags[init] & MIR_FL_WORD()) == 0 {
         let lhs = m.inst_a[init]
         let rhs = m.inst_b[init]
         if mir_is_const(m, rhs) && m.inst_a[rhs] >= 1 && m.inst_a[rhs] <= (1 << 30) {
             if lhs == length { return true }
             if lhs >= 0 && (m.inst_op[lhs] == MIR_OP_ASR() || m.inst_op[lhs] == MIR_OP_LSR()) &&
+               (m.inst_flags[lhs] & MIR_FL_WORD()) == 0 &&
                m.inst_a[lhs] == length && mir_is_const(m, m.inst_b[lhs]) && (m.inst_a[m.inst_b[lhs]] & 63) >= 1 {
                 return true
             }
         }
     }
     if min_iv >= 1 && (iop == MIR_OP_ASR() || iop == MIR_OP_LSR()) &&
+       (m.inst_flags[init] & MIR_FL_WORD()) == 0 &&
        m.inst_a[init] == length && mir_is_const(m, m.inst_b[init]) && (m.inst_a[m.inst_b[init]] & 63) >= 1 {
         return true
     }
@@ -3930,6 +3932,7 @@ fn mir_pred_proves_nonneg(m: MirModule, pred_blk: i64, dst_blk: i64, x: i64) -> 
     let pr = m.extra[toff]
     let tb = m.extra[toff + 1]
     let fb = m.extra[toff + 2]
+    if tb == fb { return false }
     if dst_blk == tb {
         return (pr == MIR_CMP_SGE() && rv >= 0) || (pr == MIR_CMP_SGT() && rv >= -1)
     }
@@ -4019,6 +4022,7 @@ fn mir_counted_bounds(mut m: MirModule, fid: i64) {
         let pr = m.extra[toff]
         let tb = m.extra[toff + 1]
         let fb = m.extra[toff + 2]
+        if tb == fb { continue }
         let lhs = m.inst_a[term]
         let rhs = m.inst_b[term]
 
@@ -4125,10 +4129,15 @@ fn mir_counted_bounds(mut m: MirModule, fid: i64) {
         else if pr == MIR_CMP_UGE() { g_blk = fb; is_u = true }
 
         if g_blk > hdr && g_blk < start + count && preds[g_blk - start] == 1 && rhs >= 0 {
-            let rhs_is_len = (m.inst_flags[rhs] & MIR_FL_CONTAINER_LEN()) != 0 ||
-                             mir_is_const(m, rhs) ||
-                             (m.inst_op[rhs] == MIR_OP_SUB() && m.inst_a[rhs] >= 0 &&
-                              (m.inst_flags[m.inst_a[rhs]] & MIR_FL_CONTAINER_LEN()) != 0)
+            var rhs_is_len = (m.inst_flags[rhs] & MIR_FL_CONTAINER_LEN()) != 0
+            if !rhs_is_len && mir_is_const(m, rhs) {
+                if !is_u || m.inst_a[rhs] >= 0 { rhs_is_len = true }
+            }
+            if !rhs_is_len && !is_u && m.inst_op[rhs] == MIR_OP_SUB() &&
+               (m.inst_flags[rhs] & MIR_FL_WORD()) == 0 && m.inst_a[rhs] >= 0 &&
+               (m.inst_flags[m.inst_a[rhs]] & MIR_FL_CONTAINER_LEN()) != 0 {
+                rhs_is_len = true
+            }
             if rhs_is_len {
                 var x_nn = is_u || mir_is_nonneg_val(m, lhs)
                 if !x_nn && preds[hdr - start] == 1 && unique_pred[hdr - start] >= start {
