@@ -263,6 +263,10 @@ pub fn rt_bytes_get_u64(src: RtBytes, off: i64) -> i64 {
     __tas_load_i64(src.data + off)
 }
 
+pub fn rt_str_view(s: str, lo: i64, hi: i64) -> str {
+    __tas_str_make(__tas_str_data(s) + lo, hi - lo)
+}
+
 pub fn rt_hash_str(s: str) -> i64 {
     let n = s.len()
     let p = __tas_str_data(s)
