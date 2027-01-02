@@ -107,8 +107,8 @@ pub fn ra_pow10(depth: i64) -> i64 {
 // Allocate GPR pool in preference order:
 //   call_crossing == 0: x9..x15, x0..x7, x19..x28 (25 regs)
 //   call_crossing == 1: x19..x28 only (10 callee-saved regs)
-pub fn ra_pick_free_gpr(used_mask: i64, crosses_call: i64, hint: i64) -> i64 {
-    // Check hint register first if valid & free
+pub fn ra_pick_free_gpr(used_mask: i64, crosses_call: i64, hint: i64, avoid_mask: i64) -> i64 {
+    // Check hint register first if valid & free (ignores avoid_mask so backedge values hit their PHI reg!)
     if hint >= 0 && hint <= 28 && hint != 8 && hint != 16 && hint != 17 && hint != 18 {
         if crosses_call == 0 || (hint >= 19 && hint <= 28) {
             if (used_mask & (1 << hint)) == 0 {
@@ -117,22 +117,35 @@ pub fn ra_pick_free_gpr(used_mask: i64, crosses_call: i64, hint: i64) -> i64 {
         }
     }
 
+    let pref_mask = used_mask | avoid_mask
     if crosses_call == 0 {
-        // Caller-saved scratch first: x9..x15
+        // First pass: prefer caller-saved scratch not reserved by loop PHIs
         var r: i64 = 9
         while r <= 15 {
-            if (used_mask & (1 << r)) == 0 { return r }
+            if (pref_mask & (1 << r)) == 0 { return r }
             r += 1
         }
-        // Argument caller-saved: x0..x7
         r = 0
         while r <= 7 {
-            if (used_mask & (1 << r)) == 0 { return r }
+            if (pref_mask & (1 << r)) == 0 { return r }
             r += 1
+        }
+        if avoid_mask != 0 {
+            // Second pass: fall back to any free caller-saved before touching callee-saved
+            r = 9
+            while r <= 15 {
+                if (used_mask & (1 << r)) == 0 { return r }
+                r += 1
+            }
+            r = 0
+            while r <= 7 {
+                if (used_mask & (1 << r)) == 0 { return r }
+                r += 1
+            }
         }
     }
 
-    // Callee-saved: x19..x28
+    // Callee-saved: x19..x28 (never waste extra prologue saves just to avoid a hint)
     var r: i64 = 19
     while r <= 28 {
         if (used_mask & (1 << r)) == 0 { return r }
@@ -174,28 +187,48 @@ pub fn ra_pick_free_vec(used_mask: i64, crosses_call: i64, hint: i64) -> i64 {
     -1
 }
 
+// True iff 64-bit constant `v` is a single contiguous run of 1..63 1-bits (`((1<<w)-1)<<rot`, rot+w<=64).
+pub fn ra_is_bitmask64(v: i64) -> bool {
+    if v == 0 || v == -1 { return false }
+    let tz = ctz(v)
+    let sh = ushr(v, tz)
+    sh > 0 && (sh & (sh + 1)) == 0
+}
+
 // Exact shared predicate: true iff `a64_isel` folds operand `bb` (a CONST_I64) directly
 // as an AArch64 immediate without ever calling `isel_read_gpr` on `bb`!
-pub fn ra_can_fold_imm_b(m: MirModule, op: i64, c: i64, bb: i64) -> bool {
+pub fn ra_can_fold_imm_b(m: MirModule, id: i64, op: i64, c: i64, bb: i64) -> bool {
     if bb < 0 || m.inst_op[bb] != MIR_OP_CONST_I64() { return false }
     let v = m.inst_a[bb]
     if op == MIR_OP_ADD() || op == MIR_OP_SUB() {
         return v >= -4095 && v <= 4095
     }
     if op == MIR_OP_MUL() {
-        return v == 3 || v == 5 || v == 9
+        return v >= 3 && ((v - 1) & (v - 2)) == 0
     }
     if op == MIR_OP_SDIV() {
-        return v == 2
+        return v >= 2 && (v & (v - 1)) == 0
     }
     if op == MIR_OP_UDIV() {
         return v > 0 && (v & (v - 1)) == 0
     }
     if op == MIR_OP_AND() {
-        return v > 0 && (v & (v + 1)) == 0
+        if (m.inst_flags[id] & MIR_FL_WORD()) != 0 { return false }
+        return ra_is_bitmask64(v)
+    }
+    if op == MIR_OP_OR() {
+        if (m.inst_flags[id] & MIR_FL_WORD()) != 0 { return false }
+        return ra_is_bitmask64(v)
+    }
+    if op == MIR_OP_XOR() {
+        if (m.inst_flags[id] & MIR_FL_WORD()) != 0 { return false }
+        return v == -1 || ra_is_bitmask64(v)
     }
     if op == MIR_OP_SHL() || op == MIR_OP_LSR() || op == MIR_OP_ASR() {
         return true
+    }
+    if op == MIR_OP_BOUNDS() {
+        return v >= 0 && v <= 4095
     }
     if op == MIR_OP_CMP() {
         return (v >= 0 && v <= 4095) || (v >= -4095 && v < 0 && c <= MIR_CMP_SGE())
@@ -372,7 +405,7 @@ pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
                 alloca_bytes += sz
             }
 
-            if op != MIR_OP_TAILCALL() && (ty == MIR_TY_I64() || ty == MIR_TY_PTR() || mir_ty_is_fpvec(ty)) {
+            if op != MIR_OP_TAILCALL() && op != MIR_OP_ALLOCA() && (ty == MIR_TY_I64() || ty == MIR_TY_PTR() || mir_ty_is_fpvec(ty)) {
                 iv_start[li] = pos
                 iv_end[li] = pos
                 iv_weight[li] = w
@@ -454,7 +487,7 @@ pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
                    op != MIR_OP_FBITCAST_TO_I64() && op != MIR_OP_I64_TO_FBITCAST() &&
                    op != MIR_OP_VFSQRT_2D() && op != MIR_OP_VDUP_F64() && op != MIR_OP_VINS_F64() &&
                    op != MIR_OP_VEXT_F64() && op != MIR_OP_VFADDP_D() && op != MIR_OP_VSCVTF_2D() {
-                    if !ra_can_fold_imm_b(m, op, c, bb) {
+                    if !ra_can_fold_imm_b(m, id, op, c, bb) {
                         ra_record_use(mut iv_end, mut iv_weight, mut const_needs_reg, ra_idx2(lo1, len1, lo2, len2, bb), pos, w)
                     }
                 }
@@ -476,6 +509,9 @@ pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
         b += 1
     }
 
+    // Track max backedge-def position per PHI so we only protect a loop PHI's register
+    // while an upcoming backedge operand is still waiting to coalesce into it.
+    var phi_back_max = Vec.zeroed(span)
     // Step 1b: Record PHI incoming operand uses at the END of each predecessor block
     // (critical for backedges where the incoming value is defined AFTER the PHI!)
     var pb_scan = b0
@@ -496,6 +532,10 @@ pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
                     // Hint backedge incoming value to coalesce with PHI's register!
                     if pred_b >= pb_scan && pvi >= 0 && pvi < span && phi_coalesce[pvi] == -1 {
                         phi_coalesce[pvi] = pid
+                        let pid_j = ra_idx2(lo1, len1, lo2, len2, pid)
+                        if pid_j >= 0 && pid_j < span && iv_start[pvi] > phi_back_max[pid_j] {
+                            phi_back_max[pid_j] = iv_start[pvi]
+                        }
                         // Check if `pv` can safely reuse `pid`'s live register in-place on pure backedge `pred_b -> pb_scan`!
                         if !fast && pv >= 0 && m.inst_blk[pv] == pred_b && m.inst_ty[pv] == m.inst_ty[pid] &&
                            (ra_can_reuse_dying_src(m.inst_op[pv]) ||
@@ -565,7 +605,8 @@ pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
                 while vi < fn_vals.len() {
                     let v = fn_vals[vi]
                     let vl = ra_idx2(lo1, len1, lo2, len2, v)
-                    if iv_start[vl] < loop_start && iv_end[vl] >= loop_start && iv_end[vl] < loop_end {
+                    if iv_start[vl] >= loop_start { break }
+                    if iv_end[vl] >= loop_start && iv_end[vl] < loop_end {
                         iv_end[vl] = loop_end
                     }
                     vi += 1
@@ -581,6 +622,7 @@ pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
     var active_vec = Vec.new()
     var used_gpr_mask: i64 = 0
     var used_vec_mask: i64 = 0
+    var phi_reg_end = Vec.zeroed(16)
     var callee_gpr_mask: i64 = 0
     var callee_vec_mask: i64 = 0
     var spill_bytes: i64 = 0
@@ -658,6 +700,39 @@ pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
                 eff_hint = loc_reg[pi]
             }
         }
+        // Forward-merge PHI coalescing: prefer the already-allocated register of the most
+        // common free incoming operand (eliminates mov/swap cycles at match/if merges!).
+        if eff_hint == -1 && !is_vec && m.inst_op[v] == MIR_OP_PHI() {
+            let poff = m.inst_a[v]
+            let pcnt = m.extra[poff]
+            var best_r: i64 = -1
+            var best_c: i64 = 0
+            var pk: i64 = 0
+            while pk < pcnt {
+                let pv = m.extra[poff + 1 + pk * 2 + 1]
+                let pvi = ra_idx2(lo1, len1, lo2, len2, pv)
+                if pvi >= 0 && pvi < span {
+                    let cand_r = loc_reg[pvi]
+                    if cand_r >= 0 && (used_gpr_mask & (1 << cand_r)) == 0 &&
+                       (crosses_call == 0 || (cand_r >= 19 && cand_r <= 28)) {
+                        var cnt_r: i64 = 0
+                        var qk: i64 = pk
+                        while qk < pcnt {
+                            let qv = m.extra[poff + 1 + qk * 2 + 1]
+                            let qvi = ra_idx2(lo1, len1, lo2, len2, qv)
+                            if qvi >= 0 && qvi < span && loc_reg[qvi] == cand_r { cnt_r += 1 }
+                            qk += 1
+                        }
+                        if cnt_r > best_c {
+                            best_c = cnt_r
+                            best_r = cand_r
+                        }
+                    }
+                }
+                pk += 1
+            }
+            if best_r >= 0 { eff_hint = best_r }
+        }
 
         if !is_vec {
             // Sound in-place backedge PHI register reuse (eliminates `add x12, x11, #1; mov x11, x12`!)
@@ -674,10 +749,21 @@ pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
                 }
             }
             if !did_phi_reuse {
-                let r = ra_pick_free_gpr(used_gpr_mask, crosses_call, eff_hint)
+                var avoid: i64 = 0
+                if crosses_call == 0 && m.blk_loop_depth[m.inst_blk[v]] > 0 && m.inst_op[v] != MIR_OP_PHI() {
+                    var ar: i64 = 0
+                    while ar < 16 {
+                        if s < phi_reg_end[ar] { avoid = avoid | (1 << ar) }
+                        ar += 1
+                    }
+                }
+                let r = ra_pick_free_gpr(used_gpr_mask, crosses_call, eff_hint, avoid)
                 if r >= 0 {
                     loc_reg[vl] = r
                     used_gpr_mask = used_gpr_mask | (1 << r)
+                    if r < 16 && m.inst_op[v] == MIR_OP_PHI() && phi_back_max[vl] > phi_reg_end[r] {
+                        phi_reg_end[r] = phi_back_max[vl]
+                    }
                     if r >= 19 && r <= 28 {
                         callee_gpr_mask = callee_gpr_mask | (1 << r)
                     }
