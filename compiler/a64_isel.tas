@@ -718,6 +718,46 @@ pub fn isel_emit_fn_target_opts(m: MirModule, fid: i64, mut img: ElfImage, targe
 
     // Track local block offsets & branch fixups within this function
     var blk_off = Vec.zeroed(bn)
+    // Conservative per-block upper-bound byte offsets so TBZ/TBNZ (imm14: [-32768, 32764])
+    // NEVER overflows even across huge basic blocks.
+    var blk_est_off = Vec.zeroed(bn + 1)
+    var blk_phi_cnt = Vec.zeroed(bn)
+    var est_acc: i64 = 0
+    for ebi in 0..bn {
+        let eb = b0 + ebi
+        var bsz: i64 = 128 // alignment + edge/trampoline margin
+        var pcnt_b: i64 = 0
+        var eid = m.blk_head[eb]
+        while eid != -1 {
+            let eop = m.inst_op[eid]
+            if eop == MIR_OP_PHI() {
+                pcnt_b += 1
+            } else if eop != MIR_OP_NOP() {
+                bsz += 80
+                if eop == MIR_OP_CALL() || eop == MIR_OP_TAILCALL() || eop == MIR_OP_SYSCALL() {
+                    bsz += m.extra[m.inst_b[eid]] * 40 + 128
+                }
+            }
+            eid = m.inst_next[eid]
+        }
+        blk_phi_cnt[ebi] = pcnt_b
+        blk_est_off[ebi] = est_acc
+        est_acc += bsz
+    }
+    blk_est_off[bn] = est_acc
+    // Add worst-case PHI-copy bytes from successors into block estimates
+    est_acc = 0
+    for ebi in 0..bn {
+        let eb = b0 + ebi
+        var bsz = blk_est_off[ebi + 1] - blk_est_off[ebi]
+        let s0 = m.blk_succ0[eb]
+        let s1 = m.blk_succ1[eb]
+        if s0 >= b0 && s0 < b0 + bn { bsz += blk_phi_cnt[s0 - b0] * 48 }
+        if s1 >= b0 && s1 < b0 + bn && s1 != s0 { bsz += blk_phi_cnt[s1 - b0] * 48 }
+        blk_est_off[ebi] = est_acc
+        est_acc += bsz
+    }
+    blk_est_off[bn] = est_acc
     var fix_off = Vec.new()
     var fix_kind = Vec.new() // 1=B26, 2=B19, 3=TBZ14
     var fix_blk = Vec.new()
@@ -1932,60 +1972,71 @@ pub fn isel_emit_fn_target_opts(m: MirModule, fid: i64, mut img: ElfImage, targe
                 let t_blk = m.extra[c]
                 let f_blk = m.extra[c + 1]
                 let rn = isel_read_gpr(mut img.text, ra, fl, a, A64_REG_IP0())
-                var df = f_blk - b
-                if df < 0 { df = 0 - df }
-                var dt = t_blk - b
-                if dt < 0 { dt = 0 - dt }
+                var f_in_tbz = false
+                if f_blk <= b {
+                    if img.text.len() - blk_off[f_blk - b0] <= 32000 { f_in_tbz = true }
+                } else {
+                    if blk_est_off[f_blk - b0] - blk_est_off[b - b0] <= 28000 { f_in_tbz = true }
+                }
+                var t_in_tbz = false
+                if t_blk <= b {
+                    if img.text.len() - blk_off[t_blk - b0] <= 32000 { t_in_tbz = true }
+                } else {
+                    if blk_est_off[t_blk - b0] - blk_est_off[b - b0] <= 28000 { t_in_tbz = true }
+                }
                 if t_blk == b + 1 && !isel_needs_phi_copies(m, ra, b, t_blk) && !isel_needs_phi_copies(m, ra, b, f_blk) {
-                    if df <= 24 {
+                    if f_in_tbz {
                         fix_off.push(img.text.len())
                         fix_kind.push(3)
                         fix_blk.push(f_blk)
                         if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_tbnz(rn, bb, 0)) }
                         else { a64_emit(mut img.text, a64_tbz(rn, bb, 0)) }
                     } else {
-                        // Safe ±1 MB branch via bit extract + CBZ/CBNZ (never overflows TBZ14 ±32KB!)
-                        if bb == 0 {
-                            a64_emit(mut img.text, a64_and_lowmask(A64_REG_IP0(), rn, 1))
-                        } else {
-                            a64_emit(mut img.text, a64_lsr_imm(A64_REG_IP0(), rn, bb))
-                            a64_emit(mut img.text, a64_and_lowmask(A64_REG_IP0(), A64_REG_IP0(), 1))
-                        }
+                        // Safe ±1 MB branch via TST + B.NE/B.EQ (never overflows TBZ14 ±32KB!)
+                        a64_emit(mut img.text, a64_tst_bit(rn, bb))
                         fix_off.push(img.text.len())
                         fix_kind.push(2)
                         fix_blk.push(f_blk)
-                        if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_cbnz(A64_REG_IP0(), 0)) }
-                        else { a64_emit(mut img.text, a64_cbz(A64_REG_IP0(), 0)) }
+                        if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_bcond(A64_COND_NE(), 0)) }
+                        else { a64_emit(mut img.text, a64_bcond(A64_COND_EQ(), 0)) }
                     }
                 } else {
                     if isel_needs_phi_copies(m, ra, b, t_blk) {
-                        let skip_off = img.text.len()
-                        if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_tbnz(rn, bb, 0)) }
-                        else { a64_emit(mut img.text, a64_tbz(rn, bb, 0)) }
-                        isel_emit_phi_copies(mut img.text, m, ra, fl, b, t_blk)
-                        fix_off.push(img.text.len())
-                        fix_kind.push(1)
-                        fix_blk.push(t_blk)
-                        a64_emit(mut img.text, a64_b(0))
-                        a64_patch_tbz14(mut img.text, skip_off, img.text.len())
-                    } else if dt <= 24 {
+                        if blk_phi_cnt[t_blk - b0] <= 256 {
+                            let skip_off = img.text.len()
+                            if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_tbnz(rn, bb, 0)) }
+                            else { a64_emit(mut img.text, a64_tbz(rn, bb, 0)) }
+                            isel_emit_phi_copies(mut img.text, m, ra, fl, b, t_blk)
+                            fix_off.push(img.text.len())
+                            fix_kind.push(1)
+                            fix_blk.push(t_blk)
+                            a64_emit(mut img.text, a64_b(0))
+                            a64_patch_tbz14(mut img.text, skip_off, img.text.len())
+                        } else {
+                            a64_emit(mut img.text, a64_tst_bit(rn, bb))
+                            let skip_off = img.text.len()
+                            if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_bcond(A64_COND_NE(), 0)) }
+                            else { a64_emit(mut img.text, a64_bcond(A64_COND_EQ(), 0)) }
+                            isel_emit_phi_copies(mut img.text, m, ra, fl, b, t_blk)
+                            fix_off.push(img.text.len())
+                            fix_kind.push(1)
+                            fix_blk.push(t_blk)
+                            a64_emit(mut img.text, a64_b(0))
+                            a64_patch_b19(mut img.text, skip_off, img.text.len())
+                        }
+                    } else if t_in_tbz {
                         fix_off.push(img.text.len())
                         fix_kind.push(3)
                         fix_blk.push(t_blk)
                         if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_tbz(rn, bb, 0)) }
                         else { a64_emit(mut img.text, a64_tbnz(rn, bb, 0)) }
                     } else {
-                        if bb == 0 {
-                            a64_emit(mut img.text, a64_and_lowmask(A64_REG_IP0(), rn, 1))
-                        } else {
-                            a64_emit(mut img.text, a64_lsr_imm(A64_REG_IP0(), rn, bb))
-                            a64_emit(mut img.text, a64_and_lowmask(A64_REG_IP0(), A64_REG_IP0(), 1))
-                        }
+                        a64_emit(mut img.text, a64_tst_bit(rn, bb))
                         fix_off.push(img.text.len())
                         fix_kind.push(2)
                         fix_blk.push(t_blk)
-                        if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_cbz(A64_REG_IP0(), 0)) }
-                        else { a64_emit(mut img.text, a64_cbnz(A64_REG_IP0(), 0)) }
+                        if op == MIR_OP_BR_TBZ() { a64_emit(mut img.text, a64_bcond(A64_COND_EQ(), 0)) }
+                        else { a64_emit(mut img.text, a64_bcond(A64_COND_NE(), 0)) }
                     }
                     isel_emit_phi_copies(mut img.text, m, ra, fl, b, f_blk)
                     if f_blk != b + 1 {
@@ -2275,43 +2326,6 @@ pub fn isel_emit_fn_target_opts(m: MirModule, fid: i64, mut img: ElfImage, targe
 
 pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
     isel_emit_fn_target(m, fid, mut img, TARGET_LINUX_ARM64())
-}
-
-// Emit a single-function `MirModule` (`fid == 0`) into a standalone position-independent
-// `FnCodeSlice` with symbol-name relocations, local rodata strings, and ordered callees.
-pub fn isel_emit_fn_slice_target(m: MirModule, fid: i64, target_os: i64, fast: bool) -> FnCodeSlice {
-    var local_img = elf_image_new_small()
-    isel_emit_fn_target_opts(m, fid, mut local_img, target_os, fast)
-    var rel_sym = StrVec.with_capacity(local_img.rel_sym.len())
-    var ri: i64 = 0
-    while ri < local_img.rel_sym.len() {
-        rel_sym.push(local_img.sym_names[local_img.rel_sym[ri]])
-        ri += 1
-    }
-    var ro = StrVec.with_capacity(m.ro_strings.len())
-    var si: i64 = 0
-    while si < m.ro_strings.len() {
-        ro.push(m.ro_strings[si])
-        si += 1
-    }
-    var callees = StrVec.new()
-    var ci: i64 = 0
-    while ci < m.fn_names.len() {
-        if ci != fid {
-            callees.push(m.fn_names[ci])
-        }
-        ci += 1
-    }
-    FnCodeSlice {
-        fn_name: m.fn_names[fid],
-        code: local_img.text,
-        ro_strings: ro,
-        rel_off: local_img.rel_off,
-        rel_kind: local_img.rel_kind,
-        rel_sym: rel_sym,
-        rel_addend: local_img.rel_addend,
-        callees: callees,
-    }
 }
 
 // Emit all defined functions in `MirModule` into `ElfImage` for target OS.

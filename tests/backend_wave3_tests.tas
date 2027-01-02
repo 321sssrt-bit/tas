@@ -1,0 +1,401 @@
+// Wave-3 Backend P0/P1 Soundness & Peak Optimization Regression Tests
+
+struct AliasCell {
+    x: i64,
+    y: i64,
+}
+
+// [P0] MIR pointer alias: `mut p: i64` aliasing `v[i].x` across container write (CSE + LICM + loop scalar promo)
+fn alias_cse_fn(mut p: i64, mut v: Vec[AliasCell], i: i64) -> i64 {
+    let b = p
+    v[i].x = 7
+    b + p
+}
+
+fn alias_loop_fn(mut p: i64, mut v: Vec[AliasCell], i: i64, n: i64) -> i64 {
+    var s = 0
+    for k in 0..n {
+        s += p
+        v[i].x = k + 10
+        p += 1
+    }
+    s + p
+}
+
+fn alias_licm_fn(mut p: i64, mut v: Vec[AliasCell], i: i64, n: i64) -> i64 {
+    var s = 0
+    for k in 0..n {
+        s += p
+        v[i].x = k * 3 + 1
+    }
+    s + p
+}
+
+fn alias_two_mut_scalars(mut a: i64, mut b: i64) -> i64 {
+    let x = a
+    b = 99
+    x + a
+}
+
+// [P1] Range comparison fusion constant liveness: `hi` bound constant also used in `ok` arm
+fn range_fuse_const_live(x: i64) -> i64 {
+    var res = 0
+    if x >= 10 && x <= 42 {
+        let hi = 42
+        res = x + hi
+    } else {
+        res = -1
+    }
+    res
+}
+
+fn range_fuse_neg_bounds(x: i64) -> i64 {
+    if x >= 0 && x <= 255 {
+        return x * 2 + 1
+    }
+    -7
+}
+
+// [P1] ARM64 TBZ/TBNZ 14-bit range safety: branch over a >36KB basic block!
+fn tbz_long_jump(flag: i64, seed: i64) -> i64 {
+    var acc = seed
+    if (flag & 1) == 0 {
+        // Unrolled arithmetic block > 36KB of AArch64 instructions to exceed TBZ imm14 (+32764B)
+        var x = acc + 1
+        var y = acc + 2
+        var z = acc + 3
+        var w = acc + 4
+        // 320 macro steps (~320 * 120 bytes > 38KB in a single basic block)
+        for _r in 0..5 {
+            for _k in 0..5 {
+                x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+                y = (y * 1664525 + 1013904223) & 0xFFFFFFFF
+                z = (z * 1664525 + 1013904223) & 0xFFFFFFFF
+                w = (w * 1664525 + 1013904223) & 0xFFFFFFFF
+                x = (x ^ y) + (z >> 3)
+                y = (y ^ z) + (w >> 5)
+                z = (z ^ w) + (x >> 7)
+                w = (w ^ x) + (y >> 9)
+                x = (x * 2246822519 + 3266489917) & 0xFFFFFFFF
+                y = (y * 2246822519 + 3266489917) & 0xFFFFFFFF
+                z = (z * 2246822519 + 3266489917) & 0xFFFFFFFF
+                w = (w * 2246822519 + 3266489917) & 0xFFFFFFFF
+                x = (x ^ z) + (y >> 4)
+                y = (y ^ w) + (z >> 6)
+                z = (z ^ x) + (w >> 8)
+                w = (w ^ y) + (x >> 2)
+                x = (x * 668265263 + 374761393) & 0xFFFFFFFF
+                y = (y * 668265263 + 374761393) & 0xFFFFFFFF
+                z = (z * 668265263 + 374761393) & 0xFFFFFFFF
+                w = (w * 668265263 + 374761393) & 0xFFFFFFFF
+            }
+        }
+        acc = (x ^ y ^ z ^ w) & 0xFFFFFFFF
+    }
+    acc
+}
+
+// [Peak #1] 3/4/5-way pure arithmetic match -> branchless CSEL (including negative keys & 2 PHIs)
+fn multi_match_4way(k: i64, s: i64, x: i64) -> i64 {
+    var ns = 0
+    let r = match k {
+        0 => { ns = (s + x) & 0xFFFFFFFF; ns >> 3 },
+        1 => { ns = ((s ^ x) * 31) & 0xFFFFFFFF; ns >> 5 },
+        2 => { ns = (((s << 5) | (s >> 27)) + x) & 0xFFFFFFFF; ns },
+        _ => { ns = (s + 1) & 0xFFFFFFFF; (ns * x) & 0xFFFFFFFF },
+    }
+    (ns << 1) ^ r
+}
+
+fn multi_match_5way(k: i64, x: i64) -> i64 {
+    match k {
+        0 => x + 1,
+        1 => x * 3,
+        2 => x ^ 0x55,
+        3 => (x << 2) - 7,
+        _ => x + 99,
+    }
+}
+
+// [Peak #2] 4x4 NEON matmul microkernel exactness across multiple sizes (including non-multiple-of-4)
+fn matmul_check(n: i64) -> i64 {
+    let sz = n * n
+    var a = Vec[f64].with_capacity(sz)
+    var b = Vec[f64].with_capacity(sz)
+    for i in 0..sz {
+        a.push(((i * 7 + 3) % 19) as f64)
+        b.push(((i * 11 + 5) % 23) as f64)
+    }
+    var total = 0
+    for i in 0..n {
+        let row = i * n
+        var j = 0
+        while j + 3 < n {
+            var x = 0.0
+            var y = 0.0
+            var z = 0.0
+            var w = 0.0
+            var p = j
+            for k in 0..n {
+                let v = a[row + k]
+                x += v * b[p]
+                y += v * b[p + 1]
+                z += v * b[p + 2]
+                w += v * b[p + 3]
+                p += n
+            }
+            total = ((total * 31 + (x as i64)) & 0xFFFFFFFF)
+            total = ((total * 31 + (y as i64)) & 0xFFFFFFFF)
+            total = ((total * 31 + (z as i64)) & 0xFFFFFFFF)
+            total = ((total * 31 + (w as i64)) & 0xFFFFFFFF)
+            j += 4
+        }
+        while j < n {
+            var s = 0.0
+            for k in 0..n { s += a[row + k] * b[k * n + j] }
+            total = ((total * 31 + (s as i64)) & 0xFFFFFFFF)
+            j += 1
+        }
+    }
+    total
+}
+
+fn matmul_ref(n: i64) -> i64 {
+    let sz = n * n
+    var a = Vec[f64].with_capacity(sz)
+    var b = Vec[f64].with_capacity(sz)
+    for i in 0..sz {
+        a.push(((i * 7 + 3) % 19) as f64)
+        b.push(((i * 11 + 5) % 23) as f64)
+    }
+    var total = 0
+    for i in 0..n {
+        for j in 0..n {
+            var s = 0.0
+            for k in 0..n { s += a[i * n + k] * b[k * n + j] }
+            total = ((total * 31 + (s as i64)) & 0xFFFFFFFF)
+        }
+    }
+    total
+}
+
+// [Peak #3] Bitmask `& (limit - 1)` BCE + dead-end early-return register allocation
+fn bitmask_bce_and_early_ret(width: i64, n: i64) -> i64 {
+    let limit = 1 << width
+    var lookup = Vec.zeroed(limit)
+    for i in 0..limit { lookup[i] = i * 3 + 1 }
+    var acc = 0
+    for i in 0..n {
+        let idx = (i * 17 - 100) & (limit - 1)
+        let v = lookup[idx]
+        if v < 0 { return -1 }
+        acc += v
+    }
+    acc
+}
+
+// [Peak #3b] Small constant-length Vec[f64].zeroed(5) SROA + 0..5 unrolling
+fn tiny_unroll_sroa_check(steps: i64) -> i64 {
+    var x = Vec[f64].zeroed(5)
+    var y = Vec[f64].zeroed(5)
+    for i in 0..5 {
+        x[i] = (i + 1) as f64
+        y[i] = (i * 2 + 1) as f64
+    }
+    for _s in 0..steps {
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                let d = x[i] - x[j]
+                y[i] += d * 0.25
+                y[j] -= d * 0.25
+            }
+        }
+        for i in 0..5 { x[i] += y[i] * 0.125 }
+    }
+    var sum = 0.0
+    for i in 0..5 { sum += x[i] + y[i] }
+    (sum * 1000.0) as i64
+}
+
+test "p0_mir_pointer_alias_vec_struct" {
+    var v = Vec[AliasCell].new()
+    v.push(AliasCell { x: 1, y: 20 })
+    assert_eq(alias_cse_fn(mut v[0].x, mut v, 0), 8)
+    assert_eq(v[0].x, 7)
+
+    v[0].x = 1
+    // k=0: s+=1(1), v[0].x=10, p=11; k=1: s+=11(12), v[0].x=11, p=12; k=2: s+=12(24), v[0].x=12, p=13 -> 37
+    assert_eq(alias_loop_fn(mut v[0].x, mut v, 0, 3), 37)
+    assert_eq(v[0].x, 13)
+
+    v[0].x = 2
+    // k=0: s+=2, v[0].x=1; k=1: s+=1, v[0].x=4; k=2: s+=4, v[0].x=7 -> s+p = 7 + 7 = 14
+    assert_eq(alias_licm_fn(mut v[0].x, mut v, 0, 3), 14)
+
+    var z = 5
+    assert_eq(alias_two_mut_scalars(mut z, mut z), 104)
+    assert_eq(z, 99)
+}
+
+test "p1_range_cmp_fusion_const_liveness" {
+    assert_eq(range_fuse_const_live(9), -1)
+    assert_eq(range_fuse_const_live(10), 52)
+    assert_eq(range_fuse_const_live(42), 84)
+    assert_eq(range_fuse_const_live(43), -1)
+    assert_eq(range_fuse_neg_bounds(-1), -7)
+    assert_eq(range_fuse_neg_bounds(0), 1)
+    assert_eq(range_fuse_neg_bounds(255), 511)
+    assert_eq(range_fuse_neg_bounds(256), -7)
+}
+
+test "p1_tbz_long_range_branch" {
+    // Odd flag skips the >36KB block -> returns seed unchanged!
+    assert_eq(tbz_long_jump(1, 123456), 123456)
+    assert_eq(tbz_long_jump(3, -77), -77)
+    // Even flag executes the >36KB block deterministically
+    let r0 = tbz_long_jump(0, 42)
+    let r2 = tbz_long_jump(2, 42)
+    assert_eq(r0, r2)
+    assert(r0 != 42)
+}
+
+test "peak_multi_way_csel_match" {
+    assert_eq(multi_match_4way(0, 100, 20), (((120) << 1) ^ (120 >> 3)))
+    assert_eq(multi_match_4way(1, 100, 20), ((((100 ^ 20) * 31) << 1) ^ (((100 ^ 20) * 31) >> 5)))
+    let ns2 = (((100 << 5) | (100 >> 27)) + 20) & 0xFFFFFFFF
+    assert_eq(multi_match_4way(2, 100, 20), ((ns2 << 1) ^ ns2))
+    assert_eq(multi_match_4way(3, 100, 20), (((101) << 1) ^ (101 * 20)))
+    assert_eq(multi_match_4way(-1, 100, 20), (((101) << 1) ^ (101 * 20)))
+    assert_eq(multi_match_4way(99, 100, 20), (((101) << 1) ^ (101 * 20)))
+
+    assert_eq(multi_match_5way(0, 10), 11)
+    assert_eq(multi_match_5way(1, 10), 30)
+    assert_eq(multi_match_5way(2, 10), 10 ^ 0x55)
+    assert_eq(multi_match_5way(3, 10), 33)
+    assert_eq(multi_match_5way(4, 10), 109)
+    assert_eq(multi_match_5way(-5, 10), 109)
+}
+
+test "peak_matmul_4x4_exactness" {
+    assert_eq(matmul_check(3), matmul_ref(3))
+    assert_eq(matmul_check(4), matmul_ref(4))
+    assert_eq(matmul_check(5), matmul_ref(5))
+    assert_eq(matmul_check(7), matmul_ref(7))
+    assert_eq(matmul_check(8), matmul_ref(8))
+    assert_eq(matmul_check(13), matmul_ref(13))
+}
+
+test "peak_bitmask_bce_and_sroa" {
+    assert_eq(bitmask_bce_and_early_ret(4, 100), 2422)
+    assert_eq(bitmask_bce_and_early_ret(6, 64), 6112)
+    // tiny_unroll_sroa_check deterministic value
+    let v1 = tiny_unroll_sroa_check(10)
+    let v2 = tiny_unroll_sroa_check(10)
+    assert_eq(v1, v2)
+    assert(v1 > 0)
+}
+
+// [P0 QA-Repro #1] Embedded `break`/`continue` inside `if`/`match` expression inside 0..5 loop
+fn unroll_embedded_break() -> i64 {
+    var sum = 0
+    var outer = 0
+    while outer < 3 {
+        for i in 0..5 {
+            let v = if i == 2 { break } else { i + 1 }
+            sum += v
+        }
+        outer += 1
+    }
+    sum
+}
+
+fn unroll_embedded_continue() -> i64 {
+    var sum = 0
+    for i in 0..5 {
+        let v = if i == 2 { continue } else { i + 10 }
+        sum += v
+    }
+    sum
+}
+
+// [P0 QA-Repro #2] `st_wtail` containing a `for` loop that mutates `b` must NOT trigger 4x4 row-blocking
+fn matmul_tail_mutates_b(n: i64) -> i64 {
+    var a = Vec[f64].with_capacity(n * n)
+    var b = Vec[f64].with_capacity(n * n)
+    var c = Vec[f64].zeroed(n * n)
+    for i in 0..(n * n) { a.push(1.0); b.push(1.0) }
+    for i in 0..n {
+        let row = i * n
+        var j = 0
+        while j + 3 < n {
+            var x = 0.0
+            var y = 0.0
+            var z = 0.0
+            var w = 0.0
+            var p = j
+            for k in 0..n {
+                let v = a[row + k]
+                x += v * b[p]
+                y += v * b[p + 1]
+                z += v * b[p + 2]
+                w += v * b[p + 3]
+                p += n
+            }
+            c[row + j] = x
+            c[row + j + 1] = y
+            c[row + j + 2] = z
+            c[row + j + 3] = w
+            j += 4
+        }
+        while j < n {
+            for k in 0..n { b[k] = b[k] + 1.0 }
+            j += 1
+        }
+    }
+    c[5] as i64
+}
+
+// [P0 QA-Repro #3] `matmul_4x4` when output `mut c` aliases read-only `a`/`b` (`mat_alias(x, x, mut x, 4)`)
+fn mat_alias(a: Vec[f64], b: Vec[f64], mut c: Vec[f64], n: i64) {
+    for i in 0..n {
+        let row = i * n
+        var j = 0
+        while j + 3 < n {
+            var x = 0.0
+            var y = 0.0
+            var z = 0.0
+            var w = 0.0
+            var p = j
+            for k in 0..n {
+                let v = a[row + k]
+                x += v * b[p]
+                y += v * b[p + 1]
+                z += v * b[p + 2]
+                w += v * b[p + 3]
+                p += n
+            }
+            c[row + j] = x
+            c[row + j + 1] = y
+            c[row + j + 2] = z
+            c[row + j + 3] = w
+            j += 4
+        }
+    }
+}
+
+test "p0_qa_unroll_break_and_matmul_aliasing" {
+    // Repro #1: 3 outer iters * (1 + 2) = 9 (break must only exit inner `for`, never outer `while`!)
+    assert_eq(unroll_embedded_break(), 9)
+    // 10 + 11 + 13 + 14 = 48
+    assert_eq(unroll_embedded_continue(), 48)
+    // Repro #2: n=5 -> row 0 computes c[0..3]=5, then tail j=4 increments b[0..4] from 1.0 -> 2.0,
+    // so row 1 computes c[5] = 2 + 1 + 1 + 1 + 1 = 6 (NOT stale 5!)
+    assert_eq(matmul_tail_mutates_b(5), 6)
+    // Repro #3: mat_alias(x, x, mut x, 4) with all 1.0 -> row 0 writes 4.0 into x[0..3],
+    // then row 1 reads x[0..3]=4.0 in b[0..3] -> c[4..7] = 4 + 1 + 1 + 1 = 7!
+    var x = Vec[f64].with_capacity(16)
+    for _i in 0..16 { x.push(1.0) }
+    mat_alias(x, x, mut x, 4)
+    assert_eq(x[0] as i64, 4)
+    assert_eq(x[4] as i64, 7)
+}

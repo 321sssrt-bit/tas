@@ -134,6 +134,10 @@ pub struct LowerCtx {
     scalar_push_vec_ptr: i64,
     scalar_push_data: i64,
     scalar_push_len_slot: i64,
+    // Active compile-time unrolled loop induction variables
+    unroll_names: StrVec,
+    unroll_vals: Vec[i64],
+    unroll_var_idx: Vec[i64],
     glitchless: bool,
 }
 
@@ -292,11 +296,17 @@ fn low_call_named_recv(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, na
         let sret = mir_append(mut m, bid, MIR_OP_ALLOCA(), MIR_TY_PTR(), rsz, 8, 0)
         let cfid = low_intern_fn(mut m, name, base_n + 1, MIR_TY_VOID())
         let _c = mir_call_raw(mut m, bid, cfid, sret, recv, cargs, MIR_TY_VOID())
-        if recv < 0 && (str.eq(name, "__tas_vec_zeroed") || str.eq(name, "__tas_bytes_zeroed")) && cargs.len() == 1 && m.inst_op[cargs[0]] == MIR_OP_CONST_I64() {
-            let n = m.inst_a[cargs[0]]
-            if n >= 0 && n <= (1 << 58) {
-                // ALLOCA.c holds length + 1 until mem2reg checks all uses.
-                m.inst_c[sret] = n + 1
+        if recv < 0 && (str.eq(name, "__tas_vec_zeroed") || str.eq(name, "__tas_bytes_zeroed")) && cargs.len() == 1 {
+            if m.inst_op[cargs[0]] == MIR_OP_CONST_I64() {
+                let n = m.inst_a[cargs[0]]
+                if n >= 0 && n <= (1 << 58) {
+                    // ALLOCA.c > 0 holds const length + 1 until mem2reg checks all uses.
+                    m.inst_c[sret] = n + 1
+                    m.inst_flags[_c] = m.inst_flags[_c] | MIR_FL_INIT_OR_DROP()
+                }
+            } else if cargs[0] >= 0 {
+                // ALLOCA.c == -1 tags dynamic zeroed container; mem2reg reads len_vid directly from init CALL arg 1.
+                m.inst_c[sret] = -1
                 m.inst_flags[_c] = m.inst_flags[_c] | MIR_FL_INIT_OR_DROP()
             }
         }
@@ -741,32 +751,30 @@ pub fn low_try_intrinsic_call(prog: AstProgram, mut m: MirModule, mut ctx: Lower
     if str.eq(cname, "__tas_vshl_16b") || str.eq(cname, "__tas_vushr_16b") {
         let a = low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid
         let imm_e = prog.pool[aoff + 3]
-        var imm: i64 = 1
-        if prog.expr_kind[imm_e] == AST_EXPR_INT() { imm = prog.expr_a[imm_e] }
+        var lo_imm: i64 = 0
+        var hi_imm: i64 = 7
         var mop = MIR_OP_VSHL_16B()
-        if str.eq(cname, "__tas_vushr_16b") { mop = MIR_OP_VUSHR_16B() }
+        if str.eq(cname, "__tas_vushr_16b") { mop = MIR_OP_VUSHR_16B(); lo_imm = 1; hi_imm = 8 }
+        let imm = low_require_const_imm(prog, ctx, imm_e, cname, lo_imm, hi_imm)
         return LowVal { vid: mir_append(mut m, ctx.cur_blk, mop, MIR_TY_V128(), a, imm, 0), ty_k: AST_TY_V128(), ty_id: -1 }
     }
     if str.eq(cname, "__tas_vext_16b") {
         let a = low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid
         let b = low_expr(prog, mut m, mut ctx, prog.pool[aoff + 3]).vid
         let imm_e = prog.pool[aoff + 5]
-        var imm: i64 = 0
-        if prog.expr_kind[imm_e] == AST_EXPR_INT() { imm = prog.expr_a[imm_e] & 15 }
+        let imm = low_require_const_imm(prog, ctx, imm_e, cname, 0, 15)
         return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_VEXT_16B(), MIR_TY_V128(), a, b, imm), ty_k: AST_TY_V128(), ty_id: -1 }
     }
     if str.eq(cname, "__tas_vext_i64") {
         let a = low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid
         let lane_e = prog.pool[aoff + 3]
-        var lane: i64 = 0
-        if prog.expr_kind[lane_e] == AST_EXPR_INT() { lane = prog.expr_a[lane_e] & 1 }
+        let lane = low_require_const_imm(prog, ctx, lane_e, cname, 0, 1)
         return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_VEXT_I64(), MIR_TY_I64(), a, lane, 0), ty_k: AST_TY_I64(), ty_id: -1 }
     }
     if str.eq(cname, "__tas_vins_i64") {
         let a = low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid
         let lane_e = prog.pool[aoff + 3]
-        var lane: i64 = 0
-        if prog.expr_kind[lane_e] == AST_EXPR_INT() { lane = prog.expr_a[lane_e] & 1 }
+        let lane = low_require_const_imm(prog, ctx, lane_e, cname, 0, 1)
         let x = low_expr(prog, mut m, mut ctx, prog.pool[aoff + 5]).vid
         return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_VINS_I64(), MIR_TY_V128(), a, lane, x), ty_k: AST_TY_V128(), ty_id: -1 }
     }
@@ -781,6 +789,29 @@ pub fn low_try_intrinsic_call(prog: AstProgram, mut m: MirModule, mut ctx: Lower
     }
 
     LowVal { vid: -2, ty_k: AST_TY_UNKNOWN(), ty_id: -1 } // Not an intrinsic
+}
+
+fn low_require_const_imm(prog: AstProgram, ctx: LowerCtx, eid: i64, cname: str, lo: i64, hi: i64) -> i64 {
+    var ok = false
+    var val: i64 = 0
+    if eid >= 0 && prog.expr_kind[eid] == AST_EXPR_INT() {
+        val = prog.expr_a[eid]
+        ok = true
+    } else if eid >= 0 && prog.expr_kind[eid] == AST_EXPR_VAR() {
+        let nm = prog.str_pool[prog.expr_a[eid]]
+        if low_var_find(ctx, nm) < 0 {
+            let cid = ast_find_const(prog, nm)
+            if cid >= 0 && prog.const_ty_kind[cid] == AST_TY_I64() {
+                val = prog.const_val_i64[cid]
+                ok = true
+            }
+        }
+    }
+    if !ok || val < lo || val > hi {
+        std.io.eprintln(str.concat("tas: ", str.concat(cname, str.concat(" requires a compile-time constant integer in [", str.concat(str.from_i64(lo), str.concat(", ", str.concat(str.from_i64(hi), "]")))))))
+        assert(false)
+    }
+    val
 }
 
 // ---- Lower Expression to MIR ----
@@ -3314,10 +3345,109 @@ fn low_try_dot_columns(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, iv
         let xy = mir_append(mut m, pre, MIR_OP_VINS_F64(), MIR_TY_V128(), xx, 1, y)
         let _pack = mir_append(mut m, pre, MIR_OP_VSTORE128(), MIR_TY_VOID(), pair, xy, 0)
     }
+
+    // Hoist linear strided bounds checks (`a[base + iv]`, `b[p..p+width-1]` with `p += stride`) to preheader!
+    var a_base_e: i64 = -2
+    let src_idx = prog.expr_b[src]
+    if low_is_var_named(prog, src_idx, iv) {
+        a_base_e = -1
+    } else if prog.expr_kind[src_idx] == AST_EXPR_BINOP() && prog.expr_a[src_idx] == AST_OP_ADD() {
+        let sl = prog.expr_b[src_idx]
+        let sr = prog.expr_c[src_idx]
+        if low_is_var_named(prog, sr, iv) && !low_expr_uses_var(prog, sl, iv) { a_base_e = sl }
+        else if low_is_var_named(prog, sl, iv) && !low_expr_uses_var(prog, sr, iv) { a_base_e = sr }
+    }
+    let step_rhs = prog.stmt_c[step]
+    let a_base_pure = (a_base_e == -1) || (a_base_e >= 0 && low_expr_is_pure_no_trap(prog, a_base_e, "", 0))
+    let can_hoist_bce = (a_base_e != -2) && a_base_pure &&
+        !low_expr_uses_var(prog, step_rhs, iv) && low_expr_is_pure_no_trap(prog, step_rhs, "", 0)
+
     let hdr = mir_blk_new(mut m, ctx.mir_fid)
     let body = mir_blk_new(mut m, ctx.mir_fid)
     let done = mir_blk_new(mut m, ctx.mir_fid)
-    let _j = mir_jmp(mut m, pre, hdr)
+
+    if can_hoist_bce {
+        ctx.cur_blk = pre
+        var a_base_v: i64 = 0
+        if a_base_e >= 0 { a_base_v = low_expr(prog, mut m, mut ctx, a_base_e).vid }
+        else { a_base_v = mir_const_i64(mut m, ctx.cur_blk, 0) }
+        let stride_v = low_expr(prog, mut m, mut ctx, step_rhs).vid
+        let gblk = ctx.cur_blk
+        let c0 = mir_const_i64(mut m, gblk, 0)
+        let c1 = mir_const_i64(mut m, gblk, 1)
+        let c3 = mir_const_i64(mut m, gblk, 3)
+        let clim = mir_const_i64(mut m, gblk, 1 << 30)
+        let cnt = mir_binop(mut m, gblk, MIR_OP_SUB(), end, start)
+        let p0 = mir_append(mut m, gblk, MIR_OP_LOAD64(), MIR_TY_I64(), ctx.var_ptr[pi], 0, 0)
+        let a_len = mir_container_len(mut m, gblk, ctx.var_ptr[ai])
+        let b_len = mir_container_len(mut m, gblk, right)
+        let cnt_m1 = mir_binop(mut m, gblk, MIR_OP_SUB(), cnt, c1)
+        let a_lo = mir_binop(mut m, gblk, MIR_OP_ADD(), a_base_v, start)
+        let a_hi = mir_binop(mut m, gblk, MIR_OP_ADD(), a_lo, cnt_m1)
+        let b_span = mir_binop(mut m, gblk, MIR_OP_MUL(), cnt_m1, stride_v)
+        let b_hi = mir_binop(mut m, gblk, MIR_OP_ADD(), mir_binop(mut m, gblk, MIR_OP_ADD(), p0, b_span), mir_const_i64(mut m, gblk, width - 1))
+        var ok_v = mir_binop(mut m, gblk, MIR_OP_AND(),
+            mir_cmp(mut m, gblk, MIR_CMP_SLT(), start, end),
+            mir_binop(mut m, gblk, MIR_OP_AND(),
+                mir_cmp(mut m, gblk, MIR_CMP_SGT(), cnt, c0),
+                mir_cmp(mut m, gblk, MIR_CMP_SLE(), cnt, clim)))
+        ok_v = mir_binop(mut m, gblk, MIR_OP_AND(), ok_v,
+            mir_binop(mut m, gblk, MIR_OP_AND(),
+                mir_cmp(mut m, gblk, MIR_CMP_SGE(), stride_v, c0),
+                mir_cmp(mut m, gblk, MIR_CMP_SLE(), stride_v, clim)))
+        ok_v = mir_binop(mut m, gblk, MIR_OP_AND(), ok_v,
+            mir_binop(mut m, gblk, MIR_OP_AND(),
+                mir_cmp(mut m, gblk, MIR_CMP_SGE(), a_lo, c0),
+                mir_binop(mut m, gblk, MIR_OP_AND(),
+                    mir_cmp(mut m, gblk, MIR_CMP_SLE(), a_lo, a_hi),
+                    mir_cmp(mut m, gblk, MIR_CMP_SLT(), a_hi, a_len))))
+        ok_v = mir_binop(mut m, gblk, MIR_OP_AND(), ok_v,
+            mir_binop(mut m, gblk, MIR_OP_AND(),
+                mir_cmp(mut m, gblk, MIR_CMP_SGE(), p0, c0),
+                mir_binop(mut m, gblk, MIR_OP_AND(),
+                    mir_cmp(mut m, gblk, MIR_CMP_SGE(), b_hi, p0),
+                    mir_cmp(mut m, gblk, MIR_CMP_SLT(), b_hi, b_len))))
+
+        let fast_pre = mir_blk_new(mut m, ctx.mir_fid)
+        let fast_hdr = mir_blk_new(mut m, ctx.mir_fid)
+        let fast_body = mir_blk_new(mut m, ctx.mir_fid)
+        let fast_done = mir_blk_new(mut m, ctx.mir_fid)
+        let _gbr = mir_br(mut m, gblk, ok_v, fast_pre, hdr)
+
+        let a_data = mir_append(mut m, fast_pre, MIR_OP_LOAD64(), MIR_TY_PTR(), ctx.var_ptr[ai], 0, 0)
+        let a_row = mir_append(mut m, fast_pre, MIR_OP_ADD(), MIR_TY_PTR(), a_data, mir_binop(mut m, fast_pre, MIR_OP_SHL(), a_base_v, c3), 0)
+        let b_data = mir_append(mut m, fast_pre, MIR_OP_LOAD64(), MIR_TY_PTR(), right, 0, 0)
+        let b_ptr0 = mir_append(mut m, fast_pre, MIR_OP_ADD(), MIR_TY_PTR(), b_data, mir_binop(mut m, fast_pre, MIR_OP_SHL(), p0, c3), 0)
+        let b_stride_bytes = mir_binop(mut m, fast_pre, MIR_OP_SHL(), stride_v, c3)
+        let bp_slot = mir_append(mut m, fast_pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+        let _wbp0 = mir_append(mut m, fast_pre, MIR_OP_STORE64(), MIR_TY_VOID(), bp_slot, b_ptr0, 0)
+        let _jfh = mir_jmp(mut m, fast_pre, fast_hdr)
+
+        let fcur = mir_append(mut m, fast_hdr, MIR_OP_LOAD64(), MIR_TY_I64(), slot, 0, 0)
+        let _fbr = mir_br_cmp(mut m, fast_hdr, MIR_CMP_SLT(), fcur, end, fast_body, fast_done)
+
+        let fav = mir_append(mut m, fast_body, MIR_OP_FLOAD64_IDX(), MIR_TY_F64(), a_row, fcur, 0)
+        let ffac = mir_append(mut m, fast_body, MIR_OP_VDUP_F64(), MIR_TY_V128(), fav, 0, 0)
+        let fbp = mir_append(mut m, fast_body, MIR_OP_LOAD64(), MIR_TY_PTR(), bp_slot, 0, 0)
+        var fcols = Vec.new()
+        for k in 0..pairs.len() { fcols.push(mir_append(mut m, fast_body, MIR_OP_VLOAD128(), MIR_TY_V128(), fbp, k * 16, 0)) }
+        for k in 0..pairs.len() {
+            let acc = mir_append(mut m, fast_body, MIR_OP_VLOAD128(), MIR_TY_V128(), pairs[k], 0, 0)
+            let next = mir_append(mut m, fast_body, MIR_OP_VFMLA_2D(), MIR_TY_V128(), acc, ffac, fcols[k])
+            let _save = mir_append(mut m, fast_body, MIR_OP_VSTORE128(), MIR_TY_VOID(), pairs[k], next, 0)
+        }
+        let fbp_next = mir_append(mut m, fast_body, MIR_OP_ADD(), MIR_TY_PTR(), fbp, b_stride_bytes, 0)
+        let _wbp1 = mir_append(mut m, fast_body, MIR_OP_STORE64(), MIR_TY_VOID(), bp_slot, fbp_next, 0)
+        let finc = mir_binop(mut m, fast_body, MIR_OP_ADD(), fcur, c1)
+        let _wf1 = mir_append(mut m, fast_body, MIR_OP_STORE64(), MIR_TY_VOID(), slot, finc, 0)
+        let _jfback = mir_jmp(mut m, fast_body, fast_hdr)
+
+        let p_end = mir_binop(mut m, fast_done, MIR_OP_ADD(), p0, mir_binop(mut m, fast_done, MIR_OP_MUL(), cnt, stride_v))
+        let _wp_end = mir_append(mut m, fast_done, MIR_OP_STORE64(), MIR_TY_VOID(), ctx.var_ptr[pi], p_end, 0)
+        let _jfd = mir_jmp(mut m, fast_done, done)
+    } else {
+        let _j = mir_jmp(mut m, pre, hdr)
+    }
     let cur = mir_append(mut m, hdr, MIR_OP_LOAD64(), MIR_TY_I64(), slot, 0, 0)
     let _guard = mir_br_cmp(mut m, hdr, MIR_CMP_SLT(), cur, end, body, done)
     let saved = ctx.var_names.len()
@@ -3355,6 +3485,601 @@ fn low_try_dot_columns(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, iv
             let v = mir_append(mut m, done, MIR_OP_VEXT_F64(), MIR_TY_F64(), xy, lane, 0)
             let _unpack = mir_append(mut m, done, MIR_OP_FSTORE64(), MIR_TY_VOID(), sums[k * 2 + lane], v, 0)
         }
+    }
+    true
+}
+
+fn low_expr_may_mutate_any(prog: AstProgram, eid: i64, forbid: StrVec) -> bool {
+    if eid < 0 { return false }
+    let k = prog.expr_kind[eid]
+    if k == AST_EXPR_INT() || k == AST_EXPR_FLOAT() || k == AST_EXPR_BOOL() || k == AST_EXPR_STR() || k == AST_EXPR_VAR() {
+        return false
+    }
+    if k == AST_EXPR_UNOP() { return low_expr_may_mutate_any(prog, prog.expr_b[eid], forbid) }
+    if k == AST_EXPR_CAST() { return low_expr_may_mutate_any(prog, prog.expr_a[eid], forbid) }
+    if k == AST_EXPR_BINOP() || k == AST_EXPR_INDEX() {
+        return low_expr_may_mutate_any(prog, prog.expr_b[eid], forbid) ||
+               low_expr_may_mutate_any(prog, prog.expr_c[eid], forbid) ||
+               (k == AST_EXPR_INDEX() && low_expr_may_mutate_any(prog, prog.expr_a[eid], forbid))
+    }
+    if k == AST_EXPR_FIELD() { return low_expr_may_mutate_any(prog, prog.expr_a[eid], forbid) }
+    if k == AST_EXPR_CALL() {
+        let aoff = prog.expr_b[eid]
+        let cnt = prog.pool[aoff]
+        for i in 0..cnt {
+            if prog.pool[aoff + 2 + i * 2] != 0 { return true }
+            if low_expr_may_mutate_any(prog, prog.pool[aoff + 1 + i * 2], forbid) { return true }
+        }
+        return false
+    }
+    if k == AST_EXPR_METHOD() {
+        let mname = prog.str_pool[prog.expr_b[eid]]
+        if !str.eq(mname, "len") && !str.eq(mname, "byte_at") { return true }
+        let recv = prog.expr_a[eid]
+        let aoff = prog.expr_c[eid]
+        let cnt = prog.pool[aoff]
+        for i in 0..cnt {
+            if prog.pool[aoff + 2 + i * 2] != 0 { return true }
+            if low_expr_may_mutate_any(prog, prog.pool[aoff + 1 + i * 2], forbid) { return true }
+        }
+        return low_expr_may_mutate_any(prog, recv, forbid)
+    }
+    true
+}
+
+fn low_stmt_safe_for_row_tile(prog: AstProgram, ctx: LowerCtx, st: i64, forbid: StrVec, mut written_ptrs: Vec[i64], depth: i64) -> bool {
+    if depth > 2 { return false }
+    let sk = prog.stmt_kind[st]
+    if sk == AST_STMT_BREAK() || sk == AST_STMT_CONTINUE() || sk == AST_STMT_RETURN() { return false }
+    if sk == AST_STMT_ASSIGN() {
+        let nm = prog.str_pool[prog.stmt_a[st]]
+        for fi in 0..forbid.len() { if str.eq(nm, forbid[fi]) { return false } }
+        return !low_expr_may_mutate_any(prog, prog.stmt_c[st], forbid)
+    }
+    if sk == AST_STMT_INDEX_ASSIGN() || sk == AST_STMT_FIELD_ASSIGN() {
+        var root = prog.stmt_a[st]
+        while prog.expr_kind[root] == AST_EXPR_FIELD() || prog.expr_kind[root] == AST_EXPR_INDEX() {
+            root = prog.expr_a[root]
+        }
+        if prog.expr_kind[root] == AST_EXPR_VAR() {
+            let nm = prog.str_pool[prog.expr_a[root]]
+            for fi in 0..forbid.len() { if str.eq(nm, forbid[fi]) { return false } }
+            let vi = low_var_find(ctx, nm)
+            if vi < 0 { return false }
+            if low_is_owned_container(ctx.var_ty_k[vi]) {
+                let vp = ctx.var_ptr[vi]
+                var dup = false
+                for wi in 0..written_ptrs.len() { if written_ptrs[wi] == vp { dup = true; break } }
+                if !dup { written_ptrs.push(vp) }
+            }
+            if sk == AST_STMT_INDEX_ASSIGN() && low_expr_may_mutate_any(prog, prog.stmt_b[st], forbid) { return false }
+            if low_expr_may_mutate_any(prog, prog.stmt_a[st], forbid) { return false }
+            return !low_expr_may_mutate_any(prog, prog.stmt_d[st], forbid)
+        }
+        return false
+    }
+    if sk == AST_STMT_LET() { return !low_expr_may_mutate_any(prog, prog.stmt_d[st], forbid) }
+    if sk == AST_STMT_EXPR() { return !low_expr_may_mutate_any(prog, prog.stmt_a[st], forbid) }
+    if sk == AST_STMT_FOR() {
+        if low_expr_may_mutate_any(prog, prog.stmt_b[st], forbid) ||
+           low_expr_may_mutate_any(prog, prog.stmt_c[st], forbid) { return false }
+        let fb = prog.stmt_e[st]
+        if fb < 0 || prog.blk_tail[fb] >= 0 { return false }
+        let fcnt = prog.blk_stmt_cnt[fb]
+        let foff = prog.blk_stmt_off[fb]
+        for fi in 0..fcnt {
+            if !low_stmt_safe_for_row_tile(prog, ctx, prog.pool[foff + fi], forbid, mut written_ptrs, depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+// Pattern F (4x4 NEON f64x2 matmul microkernel):
+// Processes 4 rows of A against 4 columns of B simultaneously (8 v.2d accumulators,
+// 4x fewer B loads, zero inner bounds checks, bit-exact IEEE-754 summation order).
+fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, i_nm: str, start_e: i64, end_e: i64, incl: i64, body_b: i64) -> bool {
+    if ctx.glitchless || incl != 0 { return false }
+    if prog.expr_kind[start_e] != AST_EXPR_INT() || prog.expr_a[start_e] != 0 { return false }
+    if prog.expr_kind[end_e] != AST_EXPR_VAR() { return false }
+    let n_nm = prog.str_pool[prog.expr_a[end_e]]
+    if str.eq(n_nm, i_nm) { return false }
+    let n_idx = low_var_find(ctx, n_nm)
+    if n_idx < 0 || ctx.var_ty_k[n_idx] != AST_TY_I64() { return false }
+
+    let outer_cnt = prog.blk_stmt_cnt[body_b]
+    if (outer_cnt != 3 && outer_cnt != 4) || prog.blk_tail[body_b] >= 0 { return false }
+    let ooff = prog.blk_stmt_off[body_b]
+    let st_row = prog.pool[ooff]
+    let st_j0 = prog.pool[ooff + 1]
+    let st_w4 = prog.pool[ooff + 2]
+    var st_wtail: i64 = -1
+    if outer_cnt == 4 { st_wtail = prog.pool[ooff + 3] }
+
+    if prog.stmt_kind[st_row] != AST_STMT_LET() { return false }
+    let row_nm = prog.str_pool[prog.stmt_a[st_row]]
+    let row_e = prog.stmt_d[st_row]
+    if prog.expr_kind[row_e] != AST_EXPR_BINOP() || prog.expr_a[row_e] != AST_OP_MUL() { return false }
+    if !((low_is_var_named(prog, prog.expr_b[row_e], i_nm) && low_is_var_named(prog, prog.expr_c[row_e], n_nm)) ||
+         (low_is_var_named(prog, prog.expr_c[row_e], i_nm) && low_is_var_named(prog, prog.expr_b[row_e], n_nm))) {
+        return false
+    }
+
+    if prog.stmt_kind[st_j0] != AST_STMT_LET() { return false }
+    let j_nm = prog.str_pool[prog.stmt_a[st_j0]]
+    if str.eq(j_nm, i_nm) || str.eq(j_nm, n_nm) || str.eq(j_nm, row_nm) { return false }
+    let j0_e = prog.stmt_d[st_j0]
+    if prog.expr_kind[j0_e] != AST_EXPR_INT() || prog.expr_a[j0_e] != 0 { return false }
+
+    if prog.stmt_kind[st_w4] != AST_STMT_WHILE() { return false }
+    let w4_cond = prog.stmt_a[st_w4]
+    let w4_blk = prog.stmt_b[st_w4]
+    if prog.expr_kind[w4_cond] != AST_EXPR_BINOP() || prog.expr_a[w4_cond] != AST_OP_LT() { return false }
+    let w4_lhs = prog.expr_b[w4_cond]
+    if prog.expr_kind[w4_lhs] != AST_EXPR_BINOP() || prog.expr_a[w4_lhs] != AST_OP_ADD() { return false }
+    if !low_is_var_named(prog, prog.expr_b[w4_lhs], j_nm) ||
+       prog.expr_kind[prog.expr_c[w4_lhs]] != AST_EXPR_INT() || prog.expr_a[prog.expr_c[w4_lhs]] != 3 ||
+       !low_is_var_named(prog, prog.expr_c[w4_cond], n_nm) { return false }
+
+    let w4_cnt = prog.blk_stmt_cnt[w4_blk]
+    if w4_cnt < 8 || w4_cnt > 12 || prog.blk_tail[w4_blk] >= 0 { return false }
+    let w4_off = prog.blk_stmt_off[w4_blk]
+    var sum_nms = StrVec.new()
+    for si in 0..4 {
+        let ss = prog.pool[w4_off + si]
+        if prog.stmt_kind[ss] != AST_STMT_LET() { return false }
+        let se = prog.stmt_d[ss]
+        if prog.expr_kind[se] != AST_EXPR_FLOAT() || prog.expr_a[se] != 0 { return false }
+        let snm = prog.str_pool[prog.stmt_a[ss]]
+        if str.eq(snm, i_nm) || str.eq(snm, n_nm) || str.eq(snm, row_nm) || str.eq(snm, j_nm) { return false }
+        for sk in 0..si { if str.eq(sum_nms[sk], snm) { return false } }
+        sum_nms.push(snm)
+    }
+    let st_p0 = prog.pool[w4_off + 4]
+    if prog.stmt_kind[st_p0] != AST_STMT_LET() || !low_is_var_named(prog, prog.stmt_d[st_p0], j_nm) { return false }
+    let p_nm = prog.str_pool[prog.stmt_a[st_p0]]
+    let st_fork = prog.pool[w4_off + 5]
+    if prog.stmt_kind[st_fork] != AST_STMT_FOR() || prog.stmt_d[st_fork] != 0 { return false }
+    let k_nm = prog.str_pool[prog.stmt_a[st_fork]]
+    if prog.expr_kind[prog.stmt_b[st_fork]] != AST_EXPR_INT() || prog.expr_a[prog.stmt_b[st_fork]] != 0 ||
+       !low_is_var_named(prog, prog.stmt_c[st_fork], n_nm) { return false }
+    let fk_blk = prog.stmt_e[st_fork]
+    if prog.blk_stmt_cnt[fk_blk] != 6 || prog.blk_tail[fk_blk] >= 0 { return false }
+    let fk_off = prog.blk_stmt_off[fk_blk]
+
+    let fkb0 = prog.pool[fk_off]
+    let fkb5 = prog.pool[fk_off + 5]
+    if prog.stmt_kind[fkb0] != AST_STMT_LET() || prog.stmt_kind[fkb5] != AST_STMT_ASSIGN() ||
+       prog.stmt_b[fkb5] != AST_ASSIGN_ADD() || !str.eq(prog.str_pool[prog.stmt_a[fkb5]], p_nm) ||
+       !low_is_var_named(prog, prog.stmt_c[fkb5], n_nm) { return false }
+    let v_nm = prog.str_pool[prog.stmt_a[fkb0]]
+    let a_idx_e = prog.stmt_d[fkb0]
+    if prog.expr_kind[a_idx_e] != AST_EXPR_INDEX() || prog.expr_kind[prog.expr_a[a_idx_e]] != AST_EXPR_VAR() { return false }
+    let a_nm = prog.str_pool[prog.expr_a[prog.expr_a[a_idx_e]]]
+    let a_vi = low_var_find(ctx, a_nm)
+    if a_vi < 0 || ctx.var_ty_k[a_vi] != AST_TY_VEC_F64() { return false }
+    let a_sub = prog.expr_b[a_idx_e]
+    if prog.expr_kind[a_sub] != AST_EXPR_BINOP() || prog.expr_a[a_sub] != AST_OP_ADD() { return false }
+    if !((low_is_var_named(prog, prog.expr_b[a_sub], row_nm) && low_is_var_named(prog, prog.expr_c[a_sub], k_nm)) ||
+         (low_is_var_named(prog, prog.expr_c[a_sub], row_nm) && low_is_var_named(prog, prog.expr_b[a_sub], k_nm))) {
+        return false
+    }
+
+    var b_nm = ""
+    var b_vi: i64 = -1
+    for si in 0..4 {
+        let fst = prog.pool[fk_off + 1 + si]
+        if prog.stmt_kind[fst] != AST_STMT_ASSIGN() || prog.stmt_b[fst] != AST_ASSIGN_ADD() ||
+           !str.eq(prog.str_pool[prog.stmt_a[fst]], sum_nms[si]) { return false }
+        let mul = prog.stmt_c[fst]
+        if prog.expr_kind[mul] != AST_EXPR_BINOP() || prog.expr_a[mul] != AST_OP_MUL() ||
+           !low_is_var_named(prog, prog.expr_b[mul], v_nm) { return false }
+        let ld = prog.expr_c[mul]
+        if prog.expr_kind[ld] != AST_EXPR_INDEX() || prog.expr_kind[prog.expr_a[ld]] != AST_EXPR_VAR() { return false }
+        let bn = prog.str_pool[prog.expr_a[prog.expr_a[ld]]]
+        let bi = low_var_find(ctx, bn)
+        if bi < 0 || ctx.var_ty_k[bi] != AST_TY_VEC_F64() { return false }
+        if si == 0 { b_nm = bn; b_vi = bi }
+        else if !str.eq(b_nm, bn) { return false }
+        var lsub = prog.expr_b[ld]
+        if si != 0 {
+            if prog.expr_kind[lsub] != AST_EXPR_BINOP() || prog.expr_a[lsub] != AST_OP_ADD() { return false }
+            let dlt = prog.expr_c[lsub]
+            if prog.expr_kind[dlt] != AST_EXPR_INT() || prog.expr_a[dlt] != si { return false }
+            lsub = prog.expr_b[lsub]
+        }
+        if !low_is_var_named(prog, lsub, p_nm) { return false }
+    }
+
+    let st_jstep = prog.pool[w4_off + w4_cnt - 1]
+    if prog.stmt_kind[st_jstep] != AST_STMT_ASSIGN() || prog.stmt_b[st_jstep] != AST_ASSIGN_ADD() ||
+       !str.eq(prog.str_pool[prog.stmt_a[st_jstep]], j_nm) ||
+       prog.expr_kind[prog.stmt_c[st_jstep]] != AST_EXPR_INT() || prog.expr_a[prog.stmt_c[st_jstep]] != 4 {
+        return false
+    }
+
+    var written_ptrs = Vec.new()
+    var forbid = StrVec.new()
+    forbid.push(a_nm); forbid.push(b_nm); forbid.push(n_nm); forbid.push(i_nm); forbid.push(row_nm); forbid.push(j_nm)
+    for epi in 6..(w4_cnt - 1) {
+        if !low_stmt_safe_for_row_tile(prog, ctx, prog.pool[w4_off + epi], forbid, mut written_ptrs, 0) { return false }
+    }
+    if st_wtail >= 0 {
+        if prog.stmt_kind[st_wtail] != AST_STMT_WHILE() { return false }
+        let wtb = prog.stmt_b[st_wtail]
+        if wtb < 0 || prog.blk_tail[wtb] >= 0 { return false }
+        var forbid_t = StrVec.new()
+        forbid_t.push(a_nm); forbid_t.push(b_nm); forbid_t.push(n_nm); forbid_t.push(i_nm); forbid_t.push(row_nm)
+        if low_expr_may_mutate_any(prog, prog.stmt_a[st_wtail], forbid_t) { return false }
+        for ti in 0..prog.blk_stmt_cnt[wtb] {
+            let tst = prog.pool[prog.blk_stmt_off[wtb] + ti]
+            if !low_stmt_safe_for_row_tile(prog, ctx, tst, forbid_t, mut written_ptrs, 0) { return false }
+        }
+    }
+
+    let pre = ctx.cur_blk
+    let a_ptr = ctx.var_ptr[a_vi]
+    let b_ptr = ctx.var_ptr[b_vi]
+    let n_v = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_I64(), ctx.var_ptr[n_idx], 0, 0)
+    let c0 = mir_const_i64(mut m, pre, 0)
+    let c1 = mir_const_i64(mut m, pre, 1)
+    let c3 = mir_const_i64(mut m, pre, 3)
+    let c4 = mir_const_i64(mut m, pre, 4)
+    let c256 = mir_const_i64(mut m, pre, 256)
+    let nn = mir_binop(mut m, pre, MIR_OP_MUL(), n_v, n_v)
+    let a_len = mir_container_len(mut m, pre, a_ptr)
+    let b_len = mir_container_len(mut m, pre, b_ptr)
+
+    var ok4 = mir_binop(mut m, pre, MIR_OP_AND(),
+        mir_cmp(mut m, pre, MIR_CMP_SGE(), n_v, c4),
+        mir_cmp(mut m, pre, MIR_CMP_SLE(), n_v, c256))
+    ok4 = mir_binop(mut m, pre, MIR_OP_AND(), ok4,
+        mir_binop(mut m, pre, MIR_OP_AND(),
+            mir_cmp(mut m, pre, MIR_CMP_SGE(), a_len, nn),
+            mir_cmp(mut m, pre, MIR_CMP_SGE(), b_len, nn)))
+    if written_ptrs.len() > 0 {
+        // Runtime non-aliasing guard: written destination container buffer must not alias a or b!
+        let a_d0 = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_PTR(), a_ptr, 0, 0)
+        let b_d0 = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_PTR(), b_ptr, 0, 0)
+        for wi in 0..written_ptrs.len() {
+            let c_d0 = mir_append(mut m, pre, MIR_OP_LOAD64(), MIR_TY_PTR(), written_ptrs[wi], 0, 0)
+            ok4 = mir_binop(mut m, pre, MIR_OP_AND(), ok4,
+                mir_binop(mut m, pre, MIR_OP_AND(),
+                    mir_cmp(mut m, pre, MIR_CMP_NE(), c_d0, a_d0),
+                    mir_cmp(mut m, pre, MIR_CMP_NE(), c_d0, b_d0)))
+        }
+    }
+
+    let tile = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8192, 16, 0)
+    let i_slot = mir_append(mut m, pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let _wi0 = mir_append(mut m, pre, MIR_OP_STORE64(), MIR_TY_VOID(), i_slot, c0, 0)
+
+    let b_fast_pre = mir_blk_new(mut m, ctx.mir_fid)
+    let b_tail_hdr = mir_blk_new(mut m, ctx.mir_fid)
+    let b_tail_body = mir_blk_new(mut m, ctx.mir_fid)
+    let b_done = mir_blk_new(mut m, ctx.mir_fid)
+    let _br_guard = mir_br(mut m, pre, ok4, b_fast_pre, b_tail_hdr)
+
+    let a_data = mir_append(mut m, b_fast_pre, MIR_OP_LOAD64(), MIR_TY_PTR(), a_ptr, 0, 0)
+    let b_data = mir_append(mut m, b_fast_pre, MIR_OP_LOAD64(), MIR_TY_PTR(), b_ptr, 0, 0)
+    let b_stride = mir_binop(mut m, b_fast_pre, MIR_OP_SHL(), n_v, c3)
+    let fz = mir_append(mut m, b_fast_pre, MIR_OP_CONST_F64(), MIR_TY_F64(), 0, 0, 0)
+    let vz = mir_append(mut m, b_fast_pre, MIR_OP_VDUP_F64(), MIR_TY_V128(), fz, 0, 0)
+    let j_slot = mir_append(mut m, b_fast_pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let k_slot = mir_append(mut m, b_fast_pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let bp_slot = mir_append(mut m, b_fast_pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    var acc_slots = Vec.new()
+    for ai_s in 0..8 { acc_slots.push(mir_append(mut m, b_fast_pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)) }
+    let r_slot = mir_append(mut m, b_fast_pre, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+
+    let b_ihdr = mir_blk_new(mut m, ctx.mir_fid)
+    let b_ibody = mir_blk_new(mut m, ctx.mir_fid)
+    let b_jhdr = mir_blk_new(mut m, ctx.mir_fid)
+    let b_jbody = mir_blk_new(mut m, ctx.mir_fid)
+    let b_khdr = mir_blk_new(mut m, ctx.mir_fid)
+    let b_kbody = mir_blk_new(mut m, ctx.mir_fid)
+    let b_kdone = mir_blk_new(mut m, ctx.mir_fid)
+    let b_jdone = mir_blk_new(mut m, ctx.mir_fid)
+    let b_rhdr = mir_blk_new(mut m, ctx.mir_fid)
+    let b_rbody = mir_blk_new(mut m, ctx.mir_fid)
+    let b_istep = mir_blk_new(mut m, ctx.mir_fid)
+    let _j_fp = mir_jmp(mut m, b_fast_pre, b_ihdr)
+
+    let icur = mir_append(mut m, b_ihdr, MIR_OP_LOAD64(), MIR_TY_I64(), i_slot, 0, 0)
+    let ip3 = mir_binop(mut m, b_ihdr, MIR_OP_ADD(), icur, c3)
+    let _bri = mir_br_cmp(mut m, b_ihdr, MIR_CMP_SLT(), ip3, n_v, b_ibody, b_tail_hdr)
+
+    let row0_idx = mir_binop(mut m, b_ibody, MIR_OP_MUL(), icur, n_v)
+    let a_r0 = mir_append(mut m, b_ibody, MIR_OP_ADD(), MIR_TY_PTR(), a_data, mir_binop(mut m, b_ibody, MIR_OP_SHL(), row0_idx, c3), 0)
+    let a_r1 = mir_append(mut m, b_ibody, MIR_OP_ADD(), MIR_TY_PTR(), a_r0, b_stride, 0)
+    let a_r2 = mir_append(mut m, b_ibody, MIR_OP_ADD(), MIR_TY_PTR(), a_r1, b_stride, 0)
+    let a_r3 = mir_append(mut m, b_ibody, MIR_OP_ADD(), MIR_TY_PTR(), a_r2, b_stride, 0)
+    let _wj0 = mir_append(mut m, b_ibody, MIR_OP_STORE64(), MIR_TY_VOID(), j_slot, c0, 0)
+    let _j_ib = mir_jmp(mut m, b_ibody, b_jhdr)
+
+    let jcur = mir_append(mut m, b_jhdr, MIR_OP_LOAD64(), MIR_TY_I64(), j_slot, 0, 0)
+    let jp3 = mir_binop(mut m, b_jhdr, MIR_OP_ADD(), jcur, c3)
+    let _brj = mir_br_cmp(mut m, b_jhdr, MIR_CMP_SLT(), jp3, n_v, b_jbody, b_jdone)
+
+    for ai_s in 0..8 { let _wz = mir_append(mut m, b_jbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), acc_slots[ai_s], vz, 0) }
+    let _wk0 = mir_append(mut m, b_jbody, MIR_OP_STORE64(), MIR_TY_VOID(), k_slot, c0, 0)
+    let bp0 = mir_append(mut m, b_jbody, MIR_OP_ADD(), MIR_TY_PTR(), b_data, mir_binop(mut m, b_jbody, MIR_OP_SHL(), jcur, c3), 0)
+    let _wbp0 = mir_append(mut m, b_jbody, MIR_OP_STORE64(), MIR_TY_VOID(), bp_slot, bp0, 0)
+    let _j_jb = mir_jmp(mut m, b_jbody, b_khdr)
+
+    let kcur = mir_append(mut m, b_khdr, MIR_OP_LOAD64(), MIR_TY_I64(), k_slot, 0, 0)
+    let _brk = mir_br_cmp(mut m, b_khdr, MIR_CMP_SLT(), kcur, n_v, b_kbody, b_kdone)
+
+    let bp = mir_append(mut m, b_kbody, MIR_OP_LOAD64(), MIR_TY_PTR(), bp_slot, 0, 0)
+    let b0 = mir_append(mut m, b_kbody, MIR_OP_VLOAD128(), MIR_TY_V128(), bp, 0, 0)
+    let b1 = mir_append(mut m, b_kbody, MIR_OP_VLOAD128(), MIR_TY_V128(), bp, 16, 0)
+    var ar_ptrs = Vec.new()
+    ar_ptrs.push(a_r0); ar_ptrs.push(a_r1); ar_ptrs.push(a_r2); ar_ptrs.push(a_r3)
+    for r in 0..4 {
+        let av = mir_append(mut m, b_kbody, MIR_OP_FLOAD64_IDX(), MIR_TY_F64(), ar_ptrs[r], kcur, 0)
+        let fv = mir_append(mut m, b_kbody, MIR_OP_VDUP_F64(), MIR_TY_V128(), av, 0, 0)
+        let ac0 = mir_append(mut m, b_kbody, MIR_OP_VLOAD128(), MIR_TY_V128(), acc_slots[r * 2], 0, 0)
+        let nx0 = mir_append(mut m, b_kbody, MIR_OP_VFMLA_2D(), MIR_TY_V128(), ac0, fv, b0)
+        let _s0 = mir_append(mut m, b_kbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), acc_slots[r * 2], nx0, 0)
+        let ac1 = mir_append(mut m, b_kbody, MIR_OP_VLOAD128(), MIR_TY_V128(), acc_slots[r * 2 + 1], 0, 0)
+        let nx1 = mir_append(mut m, b_kbody, MIR_OP_VFMLA_2D(), MIR_TY_V128(), ac1, fv, b1)
+        let _s1 = mir_append(mut m, b_kbody, MIR_OP_VSTORE128(), MIR_TY_VOID(), acc_slots[r * 2 + 1], nx1, 0)
+    }
+    let bp_nxt = mir_append(mut m, b_kbody, MIR_OP_ADD(), MIR_TY_PTR(), bp, b_stride, 0)
+    let _wbp1 = mir_append(mut m, b_kbody, MIR_OP_STORE64(), MIR_TY_VOID(), bp_slot, bp_nxt, 0)
+    let k_nxt = mir_binop(mut m, b_kbody, MIR_OP_ADD(), kcur, c1)
+    let _wk1 = mir_append(mut m, b_kbody, MIR_OP_STORE64(), MIR_TY_VOID(), k_slot, k_nxt, 0)
+    let _j_kb = mir_jmp(mut m, b_kbody, b_khdr)
+
+    let j_bytes = mir_binop(mut m, b_kdone, MIR_OP_SHL(), jcur, c3)
+    let t_base = mir_append(mut m, b_kdone, MIR_OP_ADD(), MIR_TY_PTR(), tile, j_bytes, 0)
+    for r in 0..4 {
+        let v0 = mir_append(mut m, b_kdone, MIR_OP_VLOAD128(), MIR_TY_V128(), acc_slots[r * 2], 0, 0)
+        let v1 = mir_append(mut m, b_kdone, MIR_OP_VLOAD128(), MIR_TY_V128(), acc_slots[r * 2 + 1], 0, 0)
+        let _st0 = mir_append(mut m, b_kdone, MIR_OP_VSTORE128(), MIR_TY_VOID(), t_base, v0, r * 2048)
+        let _st1 = mir_append(mut m, b_kdone, MIR_OP_VSTORE128(), MIR_TY_VOID(), t_base, v1, r * 2048 + 16)
+    }
+    let j_nxt = mir_binop(mut m, b_kdone, MIR_OP_ADD(), jcur, c4)
+    let _wj1 = mir_append(mut m, b_kdone, MIR_OP_STORE64(), MIR_TY_VOID(), j_slot, j_nxt, 0)
+    let _j_kd = mir_jmp(mut m, b_kdone, b_jhdr)
+
+    let _wr0 = mir_append(mut m, b_jdone, MIR_OP_STORE64(), MIR_TY_VOID(), r_slot, c0, 0)
+    let _j_jd = mir_jmp(mut m, b_jdone, b_rhdr)
+
+    let rcur = mir_append(mut m, b_rhdr, MIR_OP_LOAD64(), MIR_TY_I64(), r_slot, 0, 0)
+    let _brr = mir_br_cmp(mut m, b_rhdr, MIR_CMP_SLT(), rcur, c4, b_rbody, b_istep)
+
+    let saved_r = ctx.var_names.len()
+    let ir_v = mir_binop(mut m, b_rbody, MIR_OP_ADD(), icur, rcur)
+    let ir_slot = mir_append(mut m, b_rbody, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let _wir = mir_append(mut m, b_rbody, MIR_OP_STORE64(), MIR_TY_VOID(), ir_slot, ir_v, 0)
+    let row_r_v = mir_binop(mut m, b_rbody, MIR_OP_MUL(), ir_v, n_v)
+    let row_r_slot = mir_append(mut m, b_rbody, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let _wrr = mir_append(mut m, b_rbody, MIR_OP_STORE64(), MIR_TY_VOID(), row_r_slot, row_r_v, 0)
+    let jr_slot = mir_append(mut m, b_rbody, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let _wjr0 = mir_append(mut m, b_rbody, MIR_OP_STORE64(), MIR_TY_VOID(), jr_slot, c0, 0)
+    low_var_push(mut ctx, i_nm, ir_slot, AST_TY_I64(), -1, 0)
+    low_var_push(mut ctx, row_nm, row_r_slot, AST_TY_I64(), -1, 0)
+    low_var_push(mut ctx, j_nm, jr_slot, AST_TY_I64(), -1, 0)
+
+    let tile_row = mir_append(mut m, b_rbody, MIR_OP_ADD(), MIR_TY_PTR(), tile,
+        mir_binop(mut m, b_rbody, MIR_OP_SHL(), rcur, mir_const_i64(mut m, b_rbody, 11)), 0)
+    let b_ej_hdr = mir_blk_new(mut m, ctx.mir_fid)
+    let b_ej_body = mir_blk_new(mut m, ctx.mir_fid)
+    let b_ej_done = mir_blk_new(mut m, ctx.mir_fid)
+    let _j_rb = mir_jmp(mut m, b_rbody, b_ej_hdr)
+
+    let ej = mir_append(mut m, b_ej_hdr, MIR_OP_LOAD64(), MIR_TY_I64(), jr_slot, 0, 0)
+    let ejp3 = mir_binop(mut m, b_ej_hdr, MIR_OP_ADD(), ej, c3)
+    let _brej = mir_br_cmp(mut m, b_ej_hdr, MIR_CMP_SLT(), ejp3, n_v, b_ej_body, b_ej_done)
+
+    let saved_ej = ctx.var_names.len()
+    let tp = mir_append(mut m, b_ej_body, MIR_OP_ADD(), MIR_TY_PTR(), tile_row, mir_binop(mut m, b_ej_body, MIR_OP_SHL(), ej, c3), 0)
+    for si in 0..4 {
+        let sslot = mir_append(mut m, b_ej_body, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+        let sv = mir_append(mut m, b_ej_body, MIR_OP_FLOAD64(), MIR_TY_F64(), tp, si * 8, 0)
+        let _ws = mir_append(mut m, b_ej_body, MIR_OP_FSTORE64(), MIR_TY_VOID(), sslot, sv, 0)
+        low_var_push(mut ctx, sum_nms[si], sslot, AST_TY_F64(), -1, 0)
+    }
+    ctx.cur_blk = b_ej_body
+    for epi in 6..(w4_cnt - 1) {
+        low_stmt(prog, mut m, mut ctx, prog.pool[w4_off + epi])
+    }
+    low_var_pop_to(mut ctx, saved_ej)
+    let ej_nxt = mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), ej, c4)
+    let _wejn = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), jr_slot, ej_nxt, 0)
+    let _j_ejb = mir_jmp(mut m, ctx.cur_blk, b_ej_hdr)
+
+    ctx.cur_blk = b_ej_done
+    if st_wtail >= 0 {
+        low_stmt(prog, mut m, mut ctx, st_wtail)
+    }
+    low_var_pop_to(mut ctx, saved_r)
+    let r_nxt = mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), rcur, c1)
+    let _wr1 = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), r_slot, r_nxt, 0)
+    let _j_rd = mir_jmp(mut m, ctx.cur_blk, b_rhdr)
+
+    let i_nxt = mir_binop(mut m, b_istep, MIR_OP_ADD(), icur, c4)
+    let _wi1 = mir_append(mut m, b_istep, MIR_OP_STORE64(), MIR_TY_VOID(), i_slot, i_nxt, 0)
+    let _j_is = mir_jmp(mut m, b_istep, b_ihdr)
+
+    let ti = mir_append(mut m, b_tail_hdr, MIR_OP_LOAD64(), MIR_TY_I64(), i_slot, 0, 0)
+    let _brt = mir_br_cmp(mut m, b_tail_hdr, MIR_CMP_SLT(), ti, n_v, b_tail_body, b_done)
+    let saved_t = ctx.var_names.len()
+    low_var_push(mut ctx, i_nm, i_slot, AST_TY_I64(), -1, 0)
+    ctx.cur_blk = b_tail_body
+    let _rt = low_block_opts(prog, mut m, mut ctx, body_b, false)
+    low_var_pop_to(mut ctx, saved_t)
+    let ti_nxt = mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), ti, c1)
+    let _wti = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), i_slot, ti_nxt, 0)
+    let _j_tb = mir_jmp(mut m, ctx.cur_blk, b_tail_hdr)
+
+    ctx.cur_blk = b_done
+    true
+}
+
+// Helper: evaluate a compile-time i64 expression using integer literals, `const`s, and active unrolled loop vars.
+fn low_try_unroll_const_i64(prog: AstProgram, ctx: LowerCtx, eid: i64, mut ok_out: Vec[i64]) -> i64 {
+    if eid < 0 { return 0 }
+    let k = prog.expr_kind[eid]
+    if k == AST_EXPR_INT() {
+        ok_out[0] = 1
+        return prog.expr_a[eid]
+    }
+    if k == AST_EXPR_VAR() {
+        let nm = prog.str_pool[prog.expr_a[eid]]
+        let cur_vi = low_var_find(ctx, nm)
+        var ui = ctx.unroll_names.len() - 1
+        while ui >= 0 {
+            if str.eq(ctx.unroll_names[ui], nm) && cur_vi == ctx.unroll_var_idx[ui] {
+                ok_out[0] = 1
+                return ctx.unroll_vals[ui]
+            }
+            ui -= 1
+        }
+        if cur_vi < 0 {
+            let cid = ast_find_const(prog, nm)
+            if cid >= 0 && prog.const_ty_kind[cid] == AST_TY_I64() {
+                ok_out[0] = 1
+                return prog.const_val_i64[cid]
+            }
+        }
+        return 0
+    }
+    if k == AST_EXPR_BINOP() {
+        let op = prog.expr_a[eid]
+        if op == AST_OP_ADD() || op == AST_OP_SUB() {
+            var ok1 = Vec.zeroed(1)
+            let lv = low_try_unroll_const_i64(prog, ctx, prog.expr_b[eid], mut ok1)
+            if ok1[0] == 0 { return 0 }
+            var ok2 = Vec.zeroed(1)
+            let rv = low_try_unroll_const_i64(prog, ctx, prog.expr_c[eid], mut ok2)
+            if ok2[0] == 0 { return 0 }
+            ok_out[0] = 1
+            if op == AST_OP_ADD() { return lv + rv }
+            return lv - rv
+        }
+    }
+    0
+}
+
+// Strict recursive expression whitelist for tiny-loop unrolling: rejects any block/if/match/race
+// expression that could embed `break`/`continue`/`return` control flow!
+fn low_expr_flat_no_cf(prog: AstProgram, eid: i64, depth: i64) -> bool {
+    if eid < 0 { return true }
+    if depth > 24 { return false }
+    let k = prog.expr_kind[eid]
+    if k == AST_EXPR_INT() || k == AST_EXPR_FLOAT() || k == AST_EXPR_BOOL() ||
+       k == AST_EXPR_STR() || k == AST_EXPR_VAR() {
+        return true
+    }
+    if k == AST_EXPR_UNOP() { return low_expr_flat_no_cf(prog, prog.expr_b[eid], depth + 1) }
+    if k == AST_EXPR_CAST() || k == AST_EXPR_FIELD() {
+        return low_expr_flat_no_cf(prog, prog.expr_a[eid], depth + 1)
+    }
+    if k == AST_EXPR_BINOP() {
+        return low_expr_flat_no_cf(prog, prog.expr_b[eid], depth + 1) &&
+               low_expr_flat_no_cf(prog, prog.expr_c[eid], depth + 1)
+    }
+    if k == AST_EXPR_INDEX() {
+        return low_expr_flat_no_cf(prog, prog.expr_a[eid], depth + 1) &&
+               low_expr_flat_no_cf(prog, prog.expr_b[eid], depth + 1)
+    }
+    if k == AST_EXPR_CALL() {
+        let aoff = prog.expr_b[eid]
+        let cnt = prog.pool[aoff]
+        for i in 0..cnt {
+            if !low_expr_flat_no_cf(prog, prog.pool[aoff + 1 + i * 2], depth + 1) { return false }
+        }
+        return true
+    }
+    if k == AST_EXPR_METHOD() {
+        if !low_expr_flat_no_cf(prog, prog.expr_a[eid], depth + 1) { return false }
+        let aoff = prog.expr_c[eid]
+        let cnt = prog.pool[aoff]
+        for i in 0..cnt {
+            if !low_expr_flat_no_cf(prog, prog.pool[aoff + 1 + i * 2], depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+// Conservative AST cost/safety check for tiny (<= 5 trip) full loop unrolling.
+fn low_blk_tiny_unroll_cost(prog: AstProgram, blk: i64, depth: i64) -> i64 {
+    if blk < 0 || depth > 1 || prog.blk_tail[blk] >= 0 { return -1 }
+    let cnt = prog.blk_stmt_cnt[blk]
+    let off = prog.blk_stmt_off[blk]
+    var cost: i64 = 0
+    for i in 0..cnt {
+        let st = prog.pool[off + i]
+        let sk = prog.stmt_kind[st]
+        if sk == AST_STMT_LET() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_d[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_ASSIGN() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_c[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_INDEX_ASSIGN() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_a[st], 0) ||
+               !low_expr_flat_no_cf(prog, prog.stmt_b[st], 0) ||
+               !low_expr_flat_no_cf(prog, prog.stmt_d[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_FIELD_ASSIGN() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_a[st], 0) ||
+               !low_expr_flat_no_cf(prog, prog.stmt_d[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_EXPR() {
+            if !low_expr_flat_no_cf(prog, prog.stmt_a[st], 0) { return -1 }
+            cost += 1
+        } else if sk == AST_STMT_FOR() && depth == 0 {
+            if !low_expr_flat_no_cf(prog, prog.stmt_b[st], 0) ||
+               !low_expr_flat_no_cf(prog, prog.stmt_c[st], 0) { return -1 }
+            let sub = low_blk_tiny_unroll_cost(prog, prog.stmt_e[st], depth + 1)
+            if sub < 0 || sub > 24 { return -1 }
+            cost += sub * 2
+        } else {
+            return -1
+        }
+        if cost > 128 { return -1 }
+    }
+    cost
+}
+
+// Unroll tiny fixed-count loops (0..=5 iterations, including nested triangular `(i+1)..5`!).
+fn low_try_unroll_tiny_for(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, vnm: str, start_e: i64, end_e: i64, incl: i64, body_b: i64) -> bool {
+    if ctx.glitchless { return false }
+    var ok_lo = Vec.zeroed(1)
+    let lo = low_try_unroll_const_i64(prog, ctx, start_e, mut ok_lo)
+    if ok_lo[0] == 0 { return false }
+    var ok_hi = Vec.zeroed(1)
+    let hi = low_try_unroll_const_i64(prog, ctx, end_e, mut ok_hi)
+    if ok_hi[0] == 0 { return false }
+    if lo < -1000000 || lo > 1000000 || hi < -1000000 || hi > 1000000 { return false }
+    var cnt = hi - lo
+    if incl != 0 { cnt += 1 }
+    if cnt < 0 || cnt > 5 { return false }
+    if cnt == 0 { return true }
+    let cost = low_blk_tiny_unroll_cost(prog, body_b, 0)
+    if cost < 0 || cost * cnt > 256 { return false }
+
+    for k in 0..cnt {
+        let iter_v = lo + k
+        let saved = ctx.var_names.len()
+        let slot = mir_append(mut m, ctx.cur_blk, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+        let _wi = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), slot, mir_const_i64(mut m, ctx.cur_blk, iter_v), 0)
+        low_var_push(mut ctx, vnm, slot, AST_TY_I64(), -1, 0)
+        ctx.unroll_names.push(vnm)
+        ctx.unroll_vals.push(iter_v)
+        ctx.unroll_var_idx.push(saved)
+        let _rb = low_block_opts(prog, mut m, mut ctx, body_b, false)
+        let _un = ctx.unroll_names.pop()
+        let _uv = ctx.unroll_vals.pop()
+        let _ui = ctx.unroll_var_idx.pop()
+        low_emit_scope_frees(prog, mut m, mut ctx, saved, -1)
+        low_var_pop_to(mut ctx, saved)
     }
     true
 }
@@ -4061,6 +4786,8 @@ pub fn low_stmt(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, sid: i64)
             if low_try_neon_affine_push_for(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
             if low_try_neon_mandelbrot_for(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
             if low_try_neon_spectral_dot_for(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
+            if low_try_neon_matmul_4x4(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
+            if low_try_unroll_tiny_for(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
             if low_try_scalar_push_for(prog, mut m, mut ctx, vnm, b, c, d, e) { return }
             sv = low_expr(prog, mut m, mut ctx, b).vid
             ev = low_expr(prog, mut m, mut ctx, c).vid
@@ -4469,6 +5196,9 @@ pub fn lower_single_fn_into(prog: AstProgram, mut m: MirModule, mir_fid: i64, gl
         scalar_push_vec_ptr: -1,
         scalar_push_data: -1,
         scalar_push_len_slot: -1,
+        unroll_names: StrVec.new(),
+        unroll_vals: Vec.new(),
+        unroll_var_idx: Vec.new(),
         glitchless: glitchless,
     }
 
@@ -4611,12 +5341,6 @@ pub fn lower_single_fn_reuse(prog: AstProgram, mut m: MirModule, mir_name: str, 
         ri += 1
     }
     m.orig_inst_cnt = m.inst_op.len()
-}
-
-pub fn lower_single_fn_to_mir(prog: AstProgram, mir_name: str, glitchless: bool) -> MirModule {
-    var m = mir_module_new()
-    lower_single_fn_reuse(prog, mut m, mir_name, glitchless)
-    m
 }
 
 // ---- Lower Entire `AstProgram` into SOA `MirModule` ----

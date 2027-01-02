@@ -1004,10 +1004,20 @@ pub fn a64_patch_b19(mut code: Bytes, patch_off: i64, target_off: i64) {
     code.set_u32_le(patch_off, patched)
 }
 
+// TST Xn, #(1 << bit)  (ANDS XZR, Xn, 1-bit logical immediate, bit in 0..63)
+pub fn a64_tst_bit(rn: i64, bit: i64) -> i64 {
+    let immr = (64 - (bit & 63)) & 63
+    0xF240001F | (immr << 16) | ((rn & 31) << 5)
+}
+
 // Patch TBZ / TBNZ at `patch_off` targeting `target_off`.
 pub fn a64_patch_tbz14(mut code: Bytes, patch_off: i64, target_off: i64) {
-    let orig = a64_read_u32_le(code, patch_off)
     let delta = target_off - patch_off
+    if delta < -32768 || delta > 32764 || (delta & 3) != 0 {
+        std.io.eprintln("tas: internal error: TBZ/TBNZ target exceeds 14-bit range [-32768, 32764]")
+        assert(false)
+    }
+    let orig = a64_read_u32_le(code, patch_off)
     let patched = (orig & 0xFFF8001F) | (((delta >> 2) & 0x3FFF) << 5)
     code.set_u32_le(patch_off, patched)
 }
