@@ -1700,8 +1700,12 @@ fn low_method_inner(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, recv_
     if rv.ty_k == AST_TY_VEC_STRUCT() {
         return low_record_method(prog, mut m, mut ctx, rv, mname, margs)
     }
-    if rv.ty_k == AST_TY_STR() && str.eq(mname, "byte_at") {
-        return low_call_named(prog, mut m, mut ctx, "__tas_str_byte_at", margs, AST_TY_I64(), -1)
+    if rv.ty_k == AST_TY_STR() && str.eq(mname, "byte_at") && cargs.len() == 1 {
+        let length = mir_container_len(mut m, ctx.cur_blk, rv.vid)
+        let _guard = mir_append(mut m, ctx.cur_blk, MIR_OP_BOUNDS(), MIR_TY_VOID(), cargs[0], length, 0)
+        let dptr = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_PTR(), rv.vid, 0, 0)
+        let bv = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD8_IDX(), MIR_TY_I64(), dptr, cargs[0], 0)
+        return LowVal { vid: bv, ty_k: AST_TY_I64(), ty_id: -1 }
     }
     if rv.ty_k == AST_TY_VEC_I64() {
         if str.eq(mname, "push") && cargs.len() == 1 {
@@ -1732,7 +1736,28 @@ fn low_method_inner(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, recv_
             return LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
         }
         if str.eq(mname, "push") { return low_call_named(prog, mut m, mut ctx, "__tas_vec_push", margs, AST_TY_VOID(), -1) }
+        if str.eq(mname, "pop") && cargs.len() == 0 {
+            let vlen = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 8, 0)
+            let c0 = mir_const_i64(mut m, ctx.cur_blk, 0)
+            let b_entry = ctx.cur_blk
+            let b_nonempty = mir_blk_new(mut m, ctx.mir_fid)
+            let b_done = mir_blk_new(mut m, ctx.mir_fid)
+            let _br = mir_br_cmp(mut m, b_entry, MIR_CMP_SGT(), vlen, c0, b_nonempty, b_done)
+            let nl = mir_binop(mut m, b_nonempty, MIR_OP_SUB(), vlen, mir_const_i64(mut m, b_nonempty, 1))
+            let _sl = mir_append(mut m, b_nonempty, MIR_OP_STORE64(), MIR_TY_VOID(), rv.vid, nl, 8)
+            let vdata = mir_append(mut m, b_nonempty, MIR_OP_LOAD64(), MIR_TY_PTR(), rv.vid, 0, 0)
+            let val = mir_append(mut m, b_nonempty, MIR_OP_LOAD64_IDX(), MIR_TY_I64(), vdata, nl, 0)
+            let _j = mir_jmp(mut m, b_nonempty, b_done)
+            ctx.cur_blk = b_done
+            let res = mir_phi2(mut m, b_done, MIR_TY_I64(), b_entry, c0, b_nonempty, val)
+            return LowVal { vid: res, ty_k: AST_TY_I64(), ty_id: -1 }
+        }
         if str.eq(mname, "pop") { return low_call_named(prog, mut m, mut ctx, "__tas_vec_pop", margs, AST_TY_I64(), -1) }
+        if str.eq(mname, "clear") && cargs.len() == 0 {
+            let z = mir_const_i64(mut m, ctx.cur_blk, 0)
+            let _sl = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), rv.vid, z, 8)
+            return LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+        }
         if str.eq(mname, "clear") { return low_call_named(prog, mut m, mut ctx, "__tas_vec_clear", margs, AST_TY_VOID(), -1) }
     }
     if rv.ty_k == AST_TY_VEC_F64() {
@@ -1759,13 +1784,54 @@ fn low_method_inner(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, recv_
             ctx.cur_blk = b_done
             return LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
         }
+        if str.eq(mname, "pop") && cargs.len() == 0 {
+            let vlen = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 8, 0)
+            let c0 = mir_const_i64(mut m, ctx.cur_blk, 0)
+            let f0 = mir_const_f64(mut m, ctx.cur_blk, 0)
+            let b_entry = ctx.cur_blk
+            let b_nonempty = mir_blk_new(mut m, ctx.mir_fid)
+            let b_done = mir_blk_new(mut m, ctx.mir_fid)
+            let _br = mir_br_cmp(mut m, b_entry, MIR_CMP_SGT(), vlen, c0, b_nonempty, b_done)
+            let nl = mir_binop(mut m, b_nonempty, MIR_OP_SUB(), vlen, mir_const_i64(mut m, b_nonempty, 1))
+            let _sl = mir_append(mut m, b_nonempty, MIR_OP_STORE64(), MIR_TY_VOID(), rv.vid, nl, 8)
+            let vdata = mir_append(mut m, b_nonempty, MIR_OP_LOAD64(), MIR_TY_PTR(), rv.vid, 0, 0)
+            let val = mir_append(mut m, b_nonempty, MIR_OP_FLOAD64_IDX(), MIR_TY_F64(), vdata, nl, 0)
+            let _j = mir_jmp(mut m, b_nonempty, b_done)
+            ctx.cur_blk = b_done
+            let res = mir_phi2(mut m, b_done, MIR_TY_F64(), b_entry, f0, b_nonempty, val)
+            return LowVal { vid: res, ty_k: AST_TY_F64(), ty_id: -1 }
+        }
         if str.eq(mname, "pop") {
             let bits = low_call_named(prog, mut m, mut ctx, "__tas_vec_pop", margs, AST_TY_I64(), -1).vid
             return LowVal { vid: mir_append(mut m, ctx.cur_blk, MIR_OP_I64_TO_FBITCAST(), MIR_TY_F64(), bits, 0, 0), ty_k: AST_TY_F64(), ty_id: -1 }
         }
+        if str.eq(mname, "clear") && cargs.len() == 0 {
+            let z = mir_const_i64(mut m, ctx.cur_blk, 0)
+            let _sl = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), rv.vid, z, 8)
+            return LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+        }
         if str.eq(mname, "clear") { return low_call_named(prog, mut m, mut ctx, "__tas_vec_clear", margs, AST_TY_VOID(), -1) }
     }
     if rv.ty_k == AST_TY_BYTES() {
+        if str.eq(mname, "push") && cargs.len() == 1 {
+            // Fast inline Bytes.push(x): if len < cap { data[len] = x; len += 1 } else { __tas_bytes_push(b, x) }
+            let blen = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 8, 0)
+            let bcap = mir_append(mut m, ctx.cur_blk, MIR_OP_LOAD64(), MIR_TY_I64(), rv.vid, 16, 0)
+            let b_fast = mir_blk_new(mut m, ctx.mir_fid)
+            let b_slow = mir_blk_new(mut m, ctx.mir_fid)
+            let b_done = mir_blk_new(mut m, ctx.mir_fid)
+            let _br = mir_br_cmp(mut m, ctx.cur_blk, MIR_CMP_SLT(), blen, bcap, b_fast, b_slow)
+            let bdata = mir_append(mut m, b_fast, MIR_OP_LOAD64(), MIR_TY_PTR(), rv.vid, 0, 0)
+            let _st = mir_append(mut m, b_fast, MIR_OP_STORE8_IDX(), MIR_TY_VOID(), bdata, blen, cargs[0])
+            let nlen = mir_binop(mut m, b_fast, MIR_OP_ADD(), blen, mir_const_i64(mut m, b_fast, 1))
+            let _sl = mir_append(mut m, b_fast, MIR_OP_STORE64(), MIR_TY_VOID(), rv.vid, nlen, 8)
+            let _j1 = mir_jmp(mut m, b_fast, b_done)
+            ctx.cur_blk = b_slow
+            let _sc = low_call_named(prog, mut m, mut ctx, "__tas_bytes_push", margs, AST_TY_VOID(), -1)
+            let _j2 = mir_jmp(mut m, ctx.cur_blk, b_done)
+            ctx.cur_blk = b_done
+            return LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+        }
         if str.eq(mname, "push") { return low_call_named(prog, mut m, mut ctx, "__tas_bytes_push", margs, AST_TY_VOID(), -1) }
         if str.eq(mname, "push_u32_le") { return low_call_named(prog, mut m, mut ctx, "__tas_bytes_push_u32_le", margs, AST_TY_VOID(), -1) }
         if str.eq(mname, "push_u64_le") { return low_call_named(prog, mut m, mut ctx, "__tas_bytes_push_u64_le", margs, AST_TY_VOID(), -1) }
