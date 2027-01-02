@@ -25,6 +25,7 @@ use "macho_emit.tas"
 use "a64_regalloc.tas"
 use "a64_isel.tas"
 use "lower_mir.tas"
+use "cache.tas"
 
 pub fn cli_default_out_path(in_path: str) -> str {
     if str.ends_with(in_path, ".tas") && in_path.len() > 4 {
@@ -89,66 +90,12 @@ pub fn cli_find_stdlib(target_os: i64) -> str {
 pub fn cli_print_usage() {
     std.io.eprintln("TAS 7.114.514 — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
     std.io.eprintln("Usage:")
-    std.io.eprintln("  tas build   <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
-    std.io.eprintln("  tas test    <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--glitchless] [--stdlib <path>]")
-    std.io.eprintln("  tas check   <file.tas> [--target linux-arm64|macos-arm64] [--stdlib <path>] [--no-stdlib]")
+    std.io.eprintln("  tas build   <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test] [--with-tests] [--test-file <tests.tas>] [--fast] [--dev] [--cache-dir <dir>] [--no-cache] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
+    std.io.eprintln("  tas test    <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--fast] [--cache-dir <dir>] [--no-cache] [--glitchless] [--stdlib <path>]")
+    std.io.eprintln("  tas check   <file.tas> [--target linux-arm64|macos-arm64] [--test-file <tests.tas>] [--fast] [--cache-dir <dir>] [--stdlib <path>] [--no-stdlib]")
     std.io.eprintln("  tas inspect <file.tas> [--target linux-arm64|macos-arm64] [--no-pe] [--glitchless] [--elf-mode compact|clean|golf]")
     std.io.eprintln("  tas --version")
-}
-
-// Synthesize a `main() -> i64` function that executes every `test "..."` block in `prog`.
-pub fn cli_synth_test_main(mut prog: AstProgram) {
-    let ntests = prog.test_names.len()
-    var stmts = Vec.new()
-    let fn_println = ast_add_str(mut prog, "println")
-    var i: i64 = 0
-    while i < ntests {
-        let tname = prog.test_names[i]
-        let tblk = prog.test_body_blk[i]
-        stmts.push(ast_new_stmt(mut prog, AST_STMT_BLOCK(), prog.test_line[i], tblk, 0, 0, 0, 0))
-        // println("  PASS  <name>")
-        let msg_id = ast_add_str(mut prog, str.concat("  PASS  ", tname))
-        let msg_e = ast_new_expr(mut prog, AST_EXPR_STR(), 0, msg_id, 0, 0, 0)
-        let aoff = prog.pool.len()
-        prog.pool.push(1)
-        prog.pool.push(msg_e)
-        prog.pool.push(0)
-        let call_e = ast_new_expr(mut prog, AST_EXPR_CALL(), 0, fn_println, aoff, 0, 0)
-        stmts.push(ast_new_stmt(mut prog, AST_STMT_EXPR(), 0, call_e, 0, 0, 0, 0))
-        i += 1
-    }
-    let summary = str.concat(str.from_i64(ntests), str.concat("/", str.concat(str.from_i64(ntests), " tests passed")))
-    let sum_id = ast_add_str(mut prog, summary)
-    let sum_e = ast_new_expr(mut prog, AST_EXPR_STR(), 0, sum_id, 0, 0, 0)
-    let saoff = prog.pool.len()
-    prog.pool.push(1)
-    prog.pool.push(sum_e)
-    prog.pool.push(0)
-    let scall = ast_new_expr(mut prog, AST_EXPR_CALL(), 0, fn_println, saoff, 0, 0)
-    stmts.push(ast_new_stmt(mut prog, AST_STMT_EXPR(), 0, scall, 0, 0, 0, 0))
-
-    let zero_e = ast_new_expr(mut prog, AST_EXPR_INT(), 0, 0, 0, 0, 0)
-    let body = ast_new_block(mut prog, stmts, zero_e)
-
-    let existing = ast_find_fn(prog, "main")
-    if existing >= 0 {
-        prog.fn_body_blk[existing] = body
-        prog.fn_ret_ty_kind[existing] = AST_TY_I64()
-        return
-    }
-    let fid = prog.fn_names.len()
-    prog.fn_names.push("main")
-    prog.fn_map.insert("main", fid)
-    prog.fn_param_off.push(prog.pool.len())
-    prog.fn_param_cnt.push(0)
-    prog.fn_ret_ty_kind.push(AST_TY_I64())
-    prog.fn_ret_ty_id.push(-1)
-    prog.fn_body_blk.push(body)
-    prog.fn_is_pub.push(1)
-    prog.fn_line.push(0)
-    prog.fn_self_mode.push(0)
-    prog.fn_impl_struct.push(-1)
-    prog.fn_impl_type_str.push(-1)
+    std.io.eprintln("  Note: binaries built with --with-tests / --dev run tests when invoked with `--test` or `TAS_RUN_TESTS=1`.")
 }
 
 pub fn cli_dump_mir_summary(m: MirModule) {
@@ -157,13 +104,14 @@ pub fn cli_dump_mir_summary(m: MirModule) {
         str.concat(" blocks, ", str.concat(str.from_i64(m.inst_op.len()), " insts")))))))
 }
 
-// flags bitmask: 1=test_mode, 2=no_pe, 4=glitchless, 8=use_stdlib, 16=emit_mir, 32=check_only
-pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: str, target_os: i64, flags: i64) -> i64 {
+// flags bitmask: 1=test_mode, 2=no_pe, 4=glitchless, 8=use_stdlib, 16=emit_mir, 32=check_only, 64=with_tests, 128=fast
+pub fn compile_native_opts(in_path: str, test_file: str, out_path: str, elf_mode: i64, stdlib_path: str, target_os: i64, flags: i64) -> i64 {
     let test_mode = (flags & 1) != 0
     let no_pe = (flags & 2) != 0
     let glitchless = (flags & 4) != 0
     let use_stdlib = (flags & 8) != 0
     let emit_mir = (flags & 16) != 0
+    let with_tests = (flags & 64) != 0
     var prog = ast_program_new()
     var loaded = StrMap.new()
 
@@ -172,6 +120,13 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
     if perr.len() > 0 {
         std.io.eprintln(str.concat("tas: parse error: ", perr))
         return 1
+    }
+    if test_file.len() > 0 {
+        let terr = parse_file(test_file, mut prog, mut loaded)
+        if terr.len() > 0 {
+            std.io.eprintln(str.concat("tas: parse error: ", terr))
+            return 1
+        }
     }
 
     // Check all declarations before replacing main or optimizing any code.
@@ -197,12 +152,15 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
     if !type_check(mut prog) { return 1 }
     if (flags & 32) != 0 { return 0 }
 
-    if test_mode {
-        cli_synth_test_main(mut prog)
+    if with_tests || test_mode {
+        let dummy_fh = Vec.zeroed(prog.fn_names.len())
+        let dummy_th = Vec.zeroed(prog.test_names.len())
+        var dummy_map = StrMap.new()
+        let _om = cache_synth_tests_and_hashes(mut prog, test_mode, with_tests, has_rt, dummy_fh, dummy_th, mut dummy_map)
     }
 
     // Stage 1/2 supercompilation (or effect scan only under --glitchless)
-    var eff_no_pe = no_pe || test_mode
+    var eff_no_pe = no_pe || test_mode || with_tests
     if glitchless {
         sc_scan_dynamic_effects(mut prog, user_fns)
         eff_no_pe = true
@@ -268,6 +226,10 @@ pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: s
         return 1
     }
     0
+}
+
+pub fn compile_native(in_path: str, out_path: str, elf_mode: i64, stdlib_path: str, target_os: i64, flags: i64) -> i64 {
+    compile_native_opts(in_path, "", out_path, elf_mode, stdlib_path, target_os, flags)
 }
 
 pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64, target_os: i64) -> i64 {
@@ -350,8 +312,14 @@ pub fn main() -> i64 {
     }
 
     var in_path = ""
+    var test_file = ""
     var out_path = ""
     var test_mode = str.eq(cmd, "test")
+    var with_tests = false
+    var fast_mode = false
+    var cache_dir = ""
+    var cache_explicit = false
+    var no_cache = false
     var no_pe = false
     var glitchless = false
     var elf_mode = ELF_MODE_COMPACT()
@@ -377,6 +345,23 @@ pub fn main() -> i64 {
             target_os = parsed_t
         } else if str.eq(a, "--test") {
             test_mode = true
+        } else if str.eq(a, "--with-tests") {
+            with_tests = true
+        } else if str.eq(a, "--test-file") && i + 1 < nargs {
+            i += 1
+            test_file = args.str(i)
+            if !test_mode { with_tests = true }
+        } else if str.eq(a, "--fast") {
+            fast_mode = true
+        } else if str.eq(a, "--dev") {
+            fast_mode = true
+            with_tests = true
+        } else if str.eq(a, "--cache-dir") && i + 1 < nargs {
+            i += 1
+            cache_dir = args.str(i)
+            cache_explicit = true
+        } else if str.eq(a, "--no-cache") {
+            no_cache = true
         } else if str.eq(a, "--no-pe") {
             no_pe = true
         } else if str.eq(a, "--glitchless") || str.eq(a, "--no-deforest") {
@@ -403,7 +388,7 @@ pub fn main() -> i64 {
         return 1
     }
     if out_path.len() == 0 {
-        if test_mode {
+        if test_mode && !with_tests {
             out_path = str.concat(cli_default_out_path(in_path), ".testbin")
         } else {
             out_path = cli_default_out_path(in_path)
@@ -427,5 +412,21 @@ pub fn main() -> i64 {
     if use_stdlib { flags = flags | 8 }
     if emit_mir { flags = flags | 16 }
     if str.eq(cmd, "check") { flags = flags | 32 }
-    compile_native(in_path, out_path, elf_mode, stdlib_path, target_os, flags)
+    if with_tests { flags = flags | 64 }
+    if fast_mode { flags = flags | 128 }
+
+    var use_cache = false
+    if !no_cache {
+        if cache_explicit {
+            use_cache = true
+        } else if fast_mode {
+            use_cache = true
+            cache_dir = ".tas-cache"
+        }
+    }
+    if fast_mode || use_cache {
+        return compile_fast_cached(in_path, test_file, out_path, stdlib_path, target_os, flags,
+                                   cache_dir, use_cache, tas_host_exe_path())
+    }
+    compile_native_opts(in_path, test_file, out_path, elf_mode, stdlib_path, target_os, flags)
 }

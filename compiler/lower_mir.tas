@@ -327,6 +327,48 @@ pub fn low_try_intrinsic_call(prog: AstProgram, mut m: MirModule, mut ctx: Lower
         let empty = Vec.new()
         return low_call_named(prog, mut m, mut ctx, "rt_os_exe_path", empty, AST_TY_STR(), -1)
     }
+    if str.eq(cname, "tas_host_mkdir") && ast_find_fn(prog, "rt_mkdir") >= 0 {
+        var cargs = Vec.new()
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid)
+        return low_call_named(prog, mut m, mut ctx, "rt_mkdir", cargs, AST_TY_I64(), -1)
+    }
+    if str.eq(cname, "tas_host_stat_sig") && ast_find_fn(prog, "rt_stat_sig") >= 0 {
+        var cargs = Vec.new()
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid)
+        return low_call_named(prog, mut m, mut ctx, "rt_stat_sig", cargs, AST_TY_I64(), -1)
+    }
+    if str.eq(cname, "tas_host_rename") && ast_find_fn(prog, "rt_rename") >= 0 {
+        var cargs = Vec.new()
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid)
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 3]).vid)
+        return low_call_named(prog, mut m, mut ctx, "rt_rename", cargs, AST_TY_I64(), -1)
+    }
+    if str.eq(cname, "tas_host_bytes_append_slice") && ast_find_fn(prog, "rt_bytes_append_slice") >= 0 {
+        var cargs = Vec.new()
+        cargs.push(low_lvalue(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid)
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 3]).vid)
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 5]).vid)
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 7]).vid)
+        return low_call_named(prog, mut m, mut ctx, "rt_bytes_append_slice", cargs, AST_TY_VOID(), -1)
+    }
+    if str.eq(cname, "tas_host_bytes_slice_str") && ast_find_fn(prog, "rt_bytes_slice_str") >= 0 {
+        var cargs = Vec.new()
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid)
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 3]).vid)
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 5]).vid)
+        return low_call_named(prog, mut m, mut ctx, "rt_bytes_slice_str", cargs, AST_TY_STR(), -1)
+    }
+    if str.eq(cname, "tas_host_bytes_get_u64") && ast_find_fn(prog, "rt_bytes_get_u64") >= 0 {
+        var cargs = Vec.new()
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid)
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 3]).vid)
+        return low_call_named(prog, mut m, mut ctx, "rt_bytes_get_u64", cargs, AST_TY_I64(), -1)
+    }
+    if str.eq(cname, "tas_host_hash_str") && ast_find_fn(prog, "rt_hash_str") >= 0 {
+        var cargs = Vec.new()
+        cargs.push(low_expr(prog, mut m, mut ctx, prog.pool[aoff + 1]).vid)
+        return low_call_named(prog, mut m, mut ctx, "rt_hash_str", cargs, AST_TY_I64(), -1)
+    }
 
     // 1. Raw OS syscalls: __tas_syscall0..6(nr, a0..a5)
     if str.starts_with(cname, "__tas_syscall") {
@@ -4280,6 +4322,189 @@ pub fn low_block(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, bid: i64
     low_block_opts(prog, mut m, mut ctx, bid, true)
 }
 
+// Lower a single interned function `mir_fid` in `m` from `prog`.
+pub fn lower_single_fn_into(prog: AstProgram, mut m: MirModule, mir_fid: i64, glitchless: bool) {
+    var fname = m.fn_names[mir_fid]
+    if str.eq(fname, "tas_main") { fname = "main" }
+    let fid = ast_find_fn(prog, fname)
+    if fid < 0 { return }
+    m.fn_flags[mir_fid] = 0
+    let entry_b = mir_blk_new(mut m, mir_fid)
+    let rk = prog.fn_ret_ty_kind[fid]
+    let rid = prog.fn_ret_ty_id[fid]
+
+    var ctx = LowerCtx {
+        fid: fid,
+        mir_fid: mir_fid,
+        fn_name: prog.fn_names[fid],
+        body_start_blk: entry_b,
+        cur_blk: entry_b,
+        ret_ty_k: rk,
+        ret_ty_id: rid,
+        sret_val: -1,
+        arena_ptrs: Vec.new(),
+        clock_saves: Vec.new(),
+        param_ptrs: Vec.new(),
+        param_var_cnt: prog.fn_param_cnt[fid],
+        ro_counter: 0,
+        var_names: StrVec.new(),
+        var_ptr: Vec.new(),
+        var_ty_k: Vec.new(),
+        var_ty_id: Vec.new(),
+        var_is_mut: Vec.new(),
+        var_escaped: Vec.new(),
+        loop_brk_blk: Vec.new(),
+        loop_cont_blk: Vec.new(),
+        loop_scope: Vec.new(),
+        scalar_push_vec_ptr: -1,
+        scalar_push_data: -1,
+        scalar_push_len_slot: -1,
+        glitchless: glitchless,
+    }
+
+    // Pre-count total incoming GPR parameters (sret + non-fpvec params) so >8 fp/vec stack args
+    // carry exact 16B-aligned GPR stack byte offset in `m.inst_b[pv]` (100% immune to DCE!).
+    var total_gpr_params: i64 = 0
+    if low_is_agg_type(rk) { total_gpr_params += 1 }
+    let poff = prog.fn_param_off[fid]
+    let pcnt = prog.fn_param_cnt[fid]
+    var gci: i64 = 0
+    while gci < pcnt {
+        let gptk = prog.pool[poff + gci * 4 + 1]
+        let gpmut = prog.pool[poff + gci * 4 + 3]
+        if gpmut != 0 || low_is_agg_type(gptk) || (gptk != AST_TY_V128() && gptk != AST_TY_F64()) {
+            total_gpr_params += 1
+        }
+        gci += 1
+    }
+    var gpr_stk_bytes: i64 = 0
+    if total_gpr_params > 8 {
+        gpr_stk_bytes = (((total_gpr_params - 8) * 8) + 15) & (15 ^ -1)
+    }
+
+    // Bind incoming ABI parameters
+    var gpr_idx: i64 = 0
+    var vec_idx: i64 = 0
+    if low_is_agg_type(rk) {
+        ctx.sret_val = mir_param(mut m, entry_b, gpr_idx, MIR_TY_PTR())
+        gpr_idx += 1
+    }
+    var pi: i64 = 0
+    while pi < pcnt {
+        let pnm = prog.str_pool[prog.pool[poff + pi * 4]]
+        let ptk = prog.pool[poff + pi * 4 + 1]
+        let ptid = prog.pool[poff + pi * 4 + 2]
+        let pmut = prog.pool[poff + pi * 4 + 3]
+
+        if pmut != 0 || low_is_agg_type(ptk) {
+            let pv = mir_param(mut m, entry_b, gpr_idx, MIR_TY_PTR())
+            gpr_idx += 1
+            low_var_push(mut ctx, pnm, pv, ptk, ptid, pmut)
+            ctx.param_ptrs.push(pv)
+        } else if ptk == AST_TY_V128() {
+            let pv = mir_param(mut m, entry_b, vec_idx, MIR_TY_V128())
+            m.inst_b[pv] = gpr_stk_bytes
+            vec_idx += 1
+            let slot = mir_append(mut m, entry_b, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
+            let _s = mir_append(mut m, entry_b, MIR_OP_VSTORE128(), MIR_TY_VOID(), slot, pv, 0)
+            low_var_push(mut ctx, pnm, slot, ptk, ptid, 0)
+            ctx.param_ptrs.push(slot)
+        } else if ptk == AST_TY_F64() {
+            let pv = mir_param(mut m, entry_b, vec_idx, MIR_TY_F64())
+            m.inst_b[pv] = gpr_stk_bytes
+            vec_idx += 1
+            let slot = mir_append(mut m, entry_b, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+            let _s = mir_append(mut m, entry_b, MIR_OP_FSTORE64(), MIR_TY_VOID(), slot, pv, 0)
+            low_var_push(mut ctx, pnm, slot, ptk, ptid, 0)
+            ctx.param_ptrs.push(slot)
+        } else {
+            let pv = mir_param(mut m, entry_b, gpr_idx, MIR_TY_I64())
+            gpr_idx += 1
+            let slot = mir_append(mut m, entry_b, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+            let _s = mir_append(mut m, entry_b, MIR_OP_STORE64(), MIR_TY_VOID(), slot, pv, 0)
+            low_var_push(mut ctx, pnm, slot, ptk, ptid, 0)
+            ctx.param_ptrs.push(slot)
+        }
+        pi += 1
+    }
+
+    // Dedicated body block so self-`become` jumps back cleanly after parameter prologue!
+    let body_b = mir_blk_new(mut m, mir_fid)
+    let _jstart = mir_jmp(mut m, entry_b, body_b)
+    ctx.body_start_blk = body_b
+    ctx.cur_blk = body_b
+
+    // Lower body block (store into `sret` BEFORE popping locals so escaped local tail-exprs clone soundly!)
+    let body_bid = prog.fn_body_blk[fid]
+    let saved_v = ctx.var_names.len()
+    let boff = prog.blk_stmt_off[body_bid]
+    let bcnt = prog.blk_stmt_cnt[body_bid]
+    var bsi: i64 = 0
+    while bsi < bcnt {
+        low_stmt(prog, mut m, mut ctx, prog.pool[boff + bsi])
+        bsi += 1
+    }
+    var res = LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
+    var skip_idx: i64 = -1
+    let btail = prog.blk_tail[body_bid]
+    if btail >= 0 {
+        if ctx.sret_val >= 0 && prog.expr_kind[btail] == AST_EXPR_VAR() {
+            let tidx = low_var_find(ctx, prog.str_pool[prog.expr_a[btail]])
+            if tidx >= saved_v && ctx.var_escaped[tidx] == 0 {
+                skip_idx = tidx
+            }
+        }
+        res = low_expr(prog, mut m, mut ctx, btail)
+    }
+    let body_live = (m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]))
+    if body_live && ctx.sret_val >= 0 && res.vid >= 0 {
+        low_emit_sret_store(prog, mut m, mut ctx, btail, res, rk, rid)
+    } else if body_live && ctx.sret_val < 0 && btail >= 0 && res.vid >= 0 && low_owns_temp(prog, btail, res) {
+        low_drop(prog, mut m, mut ctx, res)
+    }
+    low_emit_scope_frees(prog, mut m, mut ctx, saved_v, skip_idx)
+    low_var_pop_to(mut ctx, saved_v)
+    if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
+        if ctx.sret_val >= 0 && res.vid >= 0 {
+            let _r = mir_ret(mut m, ctx.cur_blk, -1)
+        } else if rk == AST_TY_F64() && res.vid >= 0 {
+            let _r = mir_ret(mut m, ctx.cur_blk, low_coerce_f64(mut m, ctx.cur_blk, res.vid))
+        } else if rk != AST_TY_VOID() && res.vid >= 0 {
+            let _r = mir_ret(mut m, ctx.cur_blk, res.vid)
+        } else {
+            let _r = mir_ret(mut m, ctx.cur_blk, -1)
+        }
+    }
+}
+
+// Lower a single function (`mir_name` = `"tas_main"` or exact AST fn name) into an isolated
+// `MirModule` with function-local `.rodata` symbol names (`.Lfn_<mir_name>_<i>`) and ordered
+// callee list (`m.fn_names[1..]`). Zero global counters — ideal for incremental slice caching.
+pub fn lower_single_fn_to_mir(prog: AstProgram, mir_name: str, glitchless: bool) -> MirModule {
+    var m = mir_module_new()
+    var ast_name = mir_name
+    if str.eq(mir_name, "tas_main") { ast_name = "main" }
+    let fid = ast_find_fn(prog, ast_name)
+    if fid < 0 { return m }
+    let rk = prog.fn_ret_ty_kind[fid]
+    var rmty = low_mir_type_of(rk)
+    var pcnt = prog.fn_param_cnt[fid]
+    if low_is_agg_type(rk) {
+        rmty = MIR_TY_VOID()
+        pcnt += 1
+    }
+    let _f0 = low_intern_fn(mut m, mir_name, pcnt, rmty)
+    lower_single_fn_into(prog, mut m, 0, glitchless)
+    // Scope rodata symbol names locally to this function (never global incrementing ID!)
+    var ri: i64 = 0
+    while ri < m.ro_names.len() {
+        m.ro_names[ri] = str.concat(".Lfn_", str.concat(mir_name, str.concat("_", str.from_i64(ri))))
+        ri += 1
+    }
+    m.orig_inst_cnt = m.inst_op.len()
+    m
+}
+
 // ---- Lower Entire `AstProgram` into SOA `MirModule` ----
 pub fn lower_program_to_mir_opts(prog: AstProgram, glitchless: bool) -> MirModule {
     var m = mir_module_new()
@@ -4297,157 +4522,7 @@ pub fn lower_program_to_mir_opts(prog: AstProgram, glitchless: bool) -> MirModul
     while next_fn < m.fn_names.len() {
         let mir_fid = next_fn
         next_fn += 1
-        var fname = m.fn_names[mir_fid]
-        if str.eq(fname, "tas_main") { fname = "main" }
-        let fid = ast_find_fn(prog, fname)
-        if fid < 0 { continue }
-        m.fn_flags[mir_fid] = 0
-        let entry_b = mir_blk_new(mut m, mir_fid)
-        let rk = prog.fn_ret_ty_kind[fid]
-        let rid = prog.fn_ret_ty_id[fid]
-
-        var ctx = LowerCtx {
-            fid: fid,
-            mir_fid: mir_fid,
-            fn_name: prog.fn_names[fid],
-            body_start_blk: entry_b,
-            cur_blk: entry_b,
-            ret_ty_k: rk,
-            ret_ty_id: rid,
-            sret_val: -1,
-            arena_ptrs: Vec.new(),
-            clock_saves: Vec.new(),
-            param_ptrs: Vec.new(),
-            param_var_cnt: prog.fn_param_cnt[fid],
-            ro_counter: 0,
-            var_names: StrVec.new(),
-            var_ptr: Vec.new(),
-            var_ty_k: Vec.new(),
-            var_ty_id: Vec.new(),
-            var_is_mut: Vec.new(),
-            var_escaped: Vec.new(),
-            loop_brk_blk: Vec.new(),
-            loop_cont_blk: Vec.new(),
-            loop_scope: Vec.new(),
-            scalar_push_vec_ptr: -1,
-            scalar_push_data: -1,
-            scalar_push_len_slot: -1,
-            glitchless: glitchless,
-        }
-
-        // Pre-count total incoming GPR parameters (sret + non-fpvec params) so >8 fp/vec stack args
-        // carry exact 16B-aligned GPR stack byte offset in `m.inst_b[pv]` (100% immune to DCE!).
-        var total_gpr_params: i64 = 0
-        if low_is_agg_type(rk) { total_gpr_params += 1 }
-        let poff = prog.fn_param_off[fid]
-        let pcnt = prog.fn_param_cnt[fid]
-        var gci: i64 = 0
-        while gci < pcnt {
-            let gptk = prog.pool[poff + gci * 4 + 1]
-            let gpmut = prog.pool[poff + gci * 4 + 3]
-            if gpmut != 0 || low_is_agg_type(gptk) || (gptk != AST_TY_V128() && gptk != AST_TY_F64()) {
-                total_gpr_params += 1
-            }
-            gci += 1
-        }
-        var gpr_stk_bytes: i64 = 0
-        if total_gpr_params > 8 {
-            gpr_stk_bytes = (((total_gpr_params - 8) * 8) + 15) & (15 ^ -1)
-        }
-
-        // Bind incoming ABI parameters
-        var gpr_idx: i64 = 0
-        var vec_idx: i64 = 0
-        if low_is_agg_type(rk) {
-            ctx.sret_val = mir_param(mut m, entry_b, gpr_idx, MIR_TY_PTR())
-            gpr_idx += 1
-        }
-        var pi: i64 = 0
-        while pi < pcnt {
-            let pnm = prog.str_pool[prog.pool[poff + pi * 4]]
-            let ptk = prog.pool[poff + pi * 4 + 1]
-            let ptid = prog.pool[poff + pi * 4 + 2]
-            let pmut = prog.pool[poff + pi * 4 + 3]
-
-            if pmut != 0 || low_is_agg_type(ptk) {
-                let pv = mir_param(mut m, entry_b, gpr_idx, MIR_TY_PTR())
-                gpr_idx += 1
-                low_var_push(mut ctx, pnm, pv, ptk, ptid, pmut)
-                ctx.param_ptrs.push(pv)
-            } else if ptk == AST_TY_V128() {
-                let pv = mir_param(mut m, entry_b, vec_idx, MIR_TY_V128())
-                m.inst_b[pv] = gpr_stk_bytes
-                vec_idx += 1
-                let slot = mir_append(mut m, entry_b, MIR_OP_ALLOCA(), MIR_TY_PTR(), 16, 16, 0)
-                let _s = mir_append(mut m, entry_b, MIR_OP_VSTORE128(), MIR_TY_VOID(), slot, pv, 0)
-                low_var_push(mut ctx, pnm, slot, ptk, ptid, 0)
-                ctx.param_ptrs.push(slot)
-            } else if ptk == AST_TY_F64() {
-                let pv = mir_param(mut m, entry_b, vec_idx, MIR_TY_F64())
-                m.inst_b[pv] = gpr_stk_bytes
-                vec_idx += 1
-                let slot = mir_append(mut m, entry_b, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
-                let _s = mir_append(mut m, entry_b, MIR_OP_FSTORE64(), MIR_TY_VOID(), slot, pv, 0)
-                low_var_push(mut ctx, pnm, slot, ptk, ptid, 0)
-                ctx.param_ptrs.push(slot)
-            } else {
-                let pv = mir_param(mut m, entry_b, gpr_idx, MIR_TY_I64())
-                gpr_idx += 1
-                let slot = mir_append(mut m, entry_b, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
-                let _s = mir_append(mut m, entry_b, MIR_OP_STORE64(), MIR_TY_VOID(), slot, pv, 0)
-                low_var_push(mut ctx, pnm, slot, ptk, ptid, 0)
-                ctx.param_ptrs.push(slot)
-            }
-            pi += 1
-        }
-
-        // Dedicated body block so self-`become` jumps back cleanly after parameter prologue!
-        let body_b = mir_blk_new(mut m, mir_fid)
-        let _jstart = mir_jmp(mut m, entry_b, body_b)
-        ctx.body_start_blk = body_b
-        ctx.cur_blk = body_b
-
-        // Lower body block (store into `sret` BEFORE popping locals so escaped local tail-exprs clone soundly!)
-        let body_bid = prog.fn_body_blk[fid]
-        let saved_v = ctx.var_names.len()
-        let boff = prog.blk_stmt_off[body_bid]
-        let bcnt = prog.blk_stmt_cnt[body_bid]
-        var bsi: i64 = 0
-        while bsi < bcnt {
-            low_stmt(prog, mut m, mut ctx, prog.pool[boff + bsi])
-            bsi += 1
-        }
-        var res = LowVal { vid: -1, ty_k: AST_TY_VOID(), ty_id: -1 }
-        var skip_idx: i64 = -1
-        let btail = prog.blk_tail[body_bid]
-        if btail >= 0 {
-            if ctx.sret_val >= 0 && prog.expr_kind[btail] == AST_EXPR_VAR() {
-                let tidx = low_var_find(ctx, prog.str_pool[prog.expr_a[btail]])
-                if tidx >= saved_v && ctx.var_escaped[tidx] == 0 {
-                    skip_idx = tidx
-                }
-            }
-            res = low_expr(prog, mut m, mut ctx, btail)
-        }
-        let body_live = (m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]))
-        if body_live && ctx.sret_val >= 0 && res.vid >= 0 {
-            low_emit_sret_store(prog, mut m, mut ctx, btail, res, rk, rid)
-        } else if body_live && ctx.sret_val < 0 && btail >= 0 && res.vid >= 0 && low_owns_temp(prog, btail, res) {
-            low_drop(prog, mut m, mut ctx, res)
-        }
-        low_emit_scope_frees(prog, mut m, mut ctx, saved_v, skip_idx)
-        low_var_pop_to(mut ctx, saved_v)
-        if m.blk_tail[ctx.cur_blk] == -1 || !mir_inst_is_terminator(m.inst_op[m.blk_tail[ctx.cur_blk]]) {
-            if ctx.sret_val >= 0 && res.vid >= 0 {
-                let _r = mir_ret(mut m, ctx.cur_blk, -1)
-            } else if rk == AST_TY_F64() && res.vid >= 0 {
-                let _r = mir_ret(mut m, ctx.cur_blk, low_coerce_f64(mut m, ctx.cur_blk, res.vid))
-            } else if rk != AST_TY_VOID() && res.vid >= 0 {
-                let _r = mir_ret(mut m, ctx.cur_blk, res.vid)
-            } else {
-                let _r = mir_ret(mut m, ctx.cur_blk, -1)
-            }
-        }
+        lower_single_fn_into(prog, mut m, mir_fid, glitchless)
     }
 
     m.orig_inst_cnt = m.inst_op.len()

@@ -1,0 +1,992 @@
+// TAS Route B — Pure .tas Two-Level Incremental Cache (`compiler/cache.tas`)
+//
+// Level 1 (File-level manifest + declaration summaries): `m_<key>.bin`
+//   - Verifies exact content hashes of user files and stat signatures of stdlib files.
+//   - Whole-build up-to-date fast path exits in <1 ms when all inputs and output match.
+//   - Replays unchanged files' declarations as stub AST entries without lexing/parsing/typechecking.
+//   - Falls back cleanly to full parse + typecheck whenever `H_abi` changes or a stub fn misses.
+//
+// Level 2 (Function-level machine code slice pack): `s_<key>.bin`
+//   - Keyed by `(H_abi, fn_name, H_fn)` with symbol-name relocations and function-local rodata
+//     (`.Lfn_<fn>_<i>`, zero global incrementing IDs).
+//   - Deterministic BFS splice guarantees cold `--fast` ELF == warm `--fast` ELF byte-for-byte.
+
+use "ast.tas"
+use "parser.tas"
+use "typeck.tas"
+use "mir.tas"
+use "mir_opt.tas"
+use "elf_emit.tas"
+use "macho_emit.tas"
+use "a64_isel.tas"
+use "lower_mir.tas"
+
+// Host OS/runtime bridges: Stage-0 stubs; redirected to stdlib `rt_*` under native compile.
+pub fn tas_host_mkdir(path: str) -> i64 { -1 }
+pub fn tas_host_stat_sig(path: str) -> i64 { 0 }
+pub fn tas_host_rename(old_p: str, new_p: str) -> i64 { -1 }
+pub fn tas_host_bytes_append_slice(mut dst: Bytes, src: Bytes, off: i64, n: i64) {
+    for i in 0..n { dst.push(src[off + i]) }
+}
+pub fn tas_host_bytes_slice_str(src: Bytes, off: i64, n: i64) -> str {
+    var tmp = Bytes.with_capacity(n)
+    for i in 0..n { tmp.push(src[off + i]) }
+    str.from_bytes(tmp)
+}
+pub fn tas_host_bytes_get_u64(src: Bytes, off: i64) -> i64 {
+    var v: i64 = 0
+    for i in 0..8 { v = v | (src[off + i] << (i * 8)) }
+    v
+}
+pub fn tas_host_hash_str(s: str) -> i64 {
+    var h: i64 = (-3750763034362895579 ^ s.len()) * 1099511628211
+    for i in 0..s.len() { h = (h ^ s.byte_at(i)) * 1099511628211 }
+    h = h ^ ushr(h, 33)
+    if h == 0 { return 1 }
+    h
+}
+
+fn CACHE_MANIFEST_MAGIC() -> i64 { 0x5441534341434832 }
+fn CACHE_SLICE_MAGIC() -> i64    { 0x544153534C494332 }
+fn CACHE_ABI_VER() -> i64        { 711451402 }
+
+fn ch_i64(h: i64, v: i64) -> i64 { (h ^ v) * 1099511628211 }
+fn ch_str(h: i64, s: str) -> i64 { ch_i64(h, tas_host_hash_str(s)) }
+fn ch_fin(h0: i64) -> i64 {
+    var h = (h0 ^ ushr(h0, 33)) * -49064778989728563
+    h = h ^ ushr(h, 33)
+    if h == 0 { return 1 }
+    h
+}
+
+fn cache_hex16(v: i64) -> str {
+    var b = Bytes.with_capacity(16)
+    var sh: i64 = 60
+    while sh >= 0 {
+        let d = ushr(v, sh) & 15
+        if d < 10 { b.push(48 + d) } else { b.push(87 + d) }
+        sh -= 4
+    }
+    str.from_bytes(b)
+}
+
+// ---- Binary Codec ----
+
+struct BinReader {
+    buf: Bytes,
+    pos: i64,
+    ok: i64,
+}
+
+fn br_u64(mut r: BinReader) -> i64 {
+    if r.ok == 0 || r.pos + 8 > r.buf.len() { r.ok = 0; return 0 }
+    let p = r.pos
+    r.pos = p + 8
+    tas_host_bytes_get_u64(r.buf, p)
+}
+
+fn br_str(mut r: BinReader) -> str {
+    let n = br_u64(mut r)
+    if r.ok == 0 || n < 0 || r.pos + n > r.buf.len() { r.ok = 0; return "" }
+    if n == 0 { return "" }
+    let p = r.pos
+    r.pos = p + n
+    tas_host_bytes_slice_str(r.buf, p, n)
+}
+
+fn bw_str(mut b: Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+// ---- Type & ABI Hashing ----
+
+fn cache_type_name(prog: AstProgram, tk: i64, tid: i64) -> str {
+    if tk == AST_TY_STRUCT() || tk == AST_TY_VEC_STRUCT() {
+        if tid >= 0 && tid < prog.struct_names.len() { return prog.struct_names[tid] }
+        if tid <= -2 {
+            let sid = -2 - tid
+            if sid >= 0 && sid < prog.str_pool.len() { return prog.str_pool[sid] }
+        }
+        return ""
+    }
+    if tk == AST_TY_ENUM() && tid >= 0 && tid < prog.enum_names.len() { return prog.enum_names[tid] }
+    if tk == AST_TY_UNKNOWN() && tid >= 0 && tid < prog.str_pool.len() { return prog.str_pool[tid] }
+    ""
+}
+
+fn ch_type(prog: AstProgram, h0: i64, tk: i64, tid: i64) -> i64 {
+    var h = ch_i64(h0, tk)
+    let tnm = cache_type_name(prog, tk, tid)
+    if tnm.len() > 0 { h = ch_str(h, tnm) }
+    h
+}
+
+pub fn cache_hash_abi(prog: AstProgram, target_os: i64, has_rt: bool, glitchless: bool) -> i64 {
+    var fl: i64 = 0
+    if has_rt { fl = fl | 1 }
+    if glitchless { fl = fl | 2 }
+    var h = ch_i64(ch_i64(ch_i64(ch_i64(-3750763034362895579, CACHE_ABI_VER()), target_os), fl), prog.deforested_tree_enum)
+
+    let ns = prog.struct_names.len()
+    h = ch_i64(h, ns)
+    for si in 0..ns {
+        h = ch_i64(ch_str(h, prog.struct_names[si]), prog.struct_byte_size[si])
+        let foff = prog.struct_field_off[si]
+        let fcnt = prog.struct_field_cnt[si]
+        h = ch_i64(h, fcnt)
+        for fi in 0..fcnt {
+            h = ch_type(prog, ch_str(h, prog.str_pool[prog.pool[foff + fi * 3]]), prog.pool[foff + fi * 3 + 1], prog.pool[foff + fi * 3 + 2])
+        }
+    }
+
+    let ne = prog.enum_names.len()
+    h = ch_i64(h, ne)
+    for ei in 0..ne {
+        h = ch_str(h, prog.enum_names[ei])
+        let voff = prog.enum_var_off[ei]
+        let vcnt = prog.enum_var_cnt[ei]
+        h = ch_i64(h, vcnt)
+        for vi in 0..vcnt {
+            h = ch_str(h, prog.str_pool[prog.pool[voff + vi * 3]])
+            let poff = prog.pool[voff + vi * 3 + 1]
+            let pcnt = prog.pool[voff + vi * 3 + 2]
+            h = ch_i64(h, pcnt)
+            for pi in 0..pcnt { h = ch_type(prog, h, prog.pool[poff + pi], prog.pool[poff + pcnt + pi]) }
+        }
+    }
+
+    let nc = prog.const_names.len()
+    h = ch_i64(h, nc)
+    for ci in 0..nc {
+        let ctk = prog.const_ty_kind[ci]
+        h = ch_i64(ch_str(h, prog.const_names[ci]), ctk)
+        if ctk == AST_TY_STR() { h = ch_str(h, prog.str_pool[prog.const_val_i64[ci]]) }
+        else { h = ch_i64(h, prog.const_val_i64[ci]) }
+    }
+
+    let nf = prog.fn_names.len()
+    h = ch_i64(h, nf)
+    for fid in 0..nf {
+        h = ch_i64(ch_type(prog, ch_str(h, prog.fn_names[fid]), prog.fn_ret_ty_kind[fid], prog.fn_ret_ty_id[fid]), prog.fn_self_mode[fid])
+        if prog.fn_impl_struct[fid] >= 0 && prog.fn_impl_struct[fid] < ns { h = ch_str(h, prog.struct_names[prog.fn_impl_struct[fid]]) }
+        else { h = ch_i64(h, -1) }
+        let poff = prog.fn_param_off[fid]
+        let pcnt = prog.fn_param_cnt[fid]
+        h = ch_i64(h, pcnt)
+        for pi in 0..pcnt {
+            h = ch_i64(ch_type(prog, h, prog.pool[poff + pi * 4 + 1], prog.pool[poff + pi * 4 + 2]), prog.pool[poff + pi * 4 + 3])
+        }
+    }
+    ch_fin(h)
+}
+
+// ---- Level 1 Manifest (`m_<key>.bin`) ----
+// `mi.meta` stores 7 i64s per file: [0]=is_std, [1]=stat, [2]=hash, [3]=e_start, [4]=e_end, [5]=p_off, [6]=p_len.
+
+struct ManifestIndex {
+    valid: i64,
+    h_abi: i64,
+    out_stat_sig: i64,
+    out_path: str,
+    raw: Bytes,
+    file_map: StrMap,
+    f_paths: StrVec,
+    meta: Vec[i64],
+}
+
+fn manifest_empty() -> ManifestIndex {
+    ManifestIndex {
+        valid: 0, h_abi: 0, out_stat_sig: 0, out_path: "",
+        raw: Bytes.new(), file_map: StrMap.new(), f_paths: StrVec.new(), meta: Vec.new(),
+    }
+}
+
+fn manifest_load(path: str, compiler_sig: i64) -> ManifestIndex {
+    var mi = manifest_empty()
+    if !std.io.file_exists(path) { return mi }
+    let data = std.io.read_file(path)
+    var r = BinReader { buf: data, pos: 0, ok: 1 }
+    if br_u64(mut r) != CACHE_MANIFEST_MAGIC() || r.ok == 0 { return mi }
+    if br_u64(mut r) != compiler_sig || r.ok == 0 { return mi }
+    mi.raw = data
+    mi.h_abi = br_u64(mut r)
+    mi.out_path = br_str(mut r)
+    mi.out_stat_sig = br_u64(mut r)
+    let nfiles = br_u64(mut r)
+    if r.ok == 0 || nfiles < 0 || nfiles > 100000 { return mi }
+
+    for i in 0..nfiles {
+        let estart = r.pos
+        let fp = br_str(mut r)
+        let is_std = br_u64(mut r)
+        let st = br_u64(mut r)
+        let fh = br_u64(mut r)
+        let plen = br_u64(mut r)
+        let poff = r.pos
+        if r.ok == 0 || plen < 0 || poff + plen > data.len() { return mi }
+        r.pos = poff + plen
+        mi.file_map.insert(fp, i)
+        mi.f_paths.push(fp)
+        mi.meta.push(is_std); mi.meta.push(st); mi.meta.push(fh)
+        mi.meta.push(estart); mi.meta.push(r.pos); mi.meta.push(poff); mi.meta.push(plen)
+    }
+    mi.valid = 1
+    mi
+}
+
+// `fr.meta` stores 20 i64s per file:
+//   [0]=is_std, [1]=stat, [2]=hash, [3]=old_idx,
+//   [4]=u_off, [5]=u_cnt, [6]=m_off, [7]=m_cnt,
+//   [8..9]=s0..s1, [10..11]=e0..e1, [12..13]=c0..c1, [14..15]=im0..im1, [16..17]=fn0..fn1, [18..19]=t0..t1.
+struct FileRec {
+    paths: StrVec,
+    uses_flat: StrVec,
+    mods_flat: StrVec,
+    meta: Vec[i64],
+}
+
+fn cache_encode_type(prog: AstProgram, mut out: Bytes, tk: i64, tid: i64) {
+    out.push_u64_le(tk)
+    bw_str(mut out, cache_type_name(prog, tk, tid))
+}
+
+struct DecType { k: i64, id: i64 }
+
+fn cache_decode_fwd_type(mut prog: AstProgram, mut r: BinReader) -> DecType {
+    let tk = br_u64(mut r)
+    let tnm = br_str(mut r)
+    if tk == AST_TY_STRUCT() || tk == AST_TY_ENUM() {
+        return DecType { k: AST_TY_UNKNOWN(), id: ast_add_str(mut prog, tnm) }
+    }
+    if tk == AST_TY_VEC_STRUCT() {
+        let sid = ast_find_struct(prog, tnm)
+        if sid >= 0 { return DecType { k: tk, id: sid } }
+        if tnm.len() > 0 { return DecType { k: tk, id: -2 - ast_add_str(mut prog, tnm) } }
+        return DecType { k: tk, id: -1 }
+    }
+    if tk == AST_TY_UNKNOWN() && tnm.len() > 0 { return DecType { k: tk, id: ast_add_str(mut prog, tnm) } }
+    DecType { k: tk, id: -1 }
+}
+
+fn cache_push_fn_decl(mut prog: AstProgram, name: str, poff: i64, np: i64,
+                      rtk: i64, rtid: i64, body_blk: i64, is_pub: i64, ln: i64,
+                      smode: i64, impl_sid: i64, it_str_id: i64) {
+    let fid = prog.fn_names.len()
+    prog.fn_names.push(name); prog.fn_map.insert(name, fid)
+    prog.fn_param_off.push(poff); prog.fn_param_cnt.push(np)
+    prog.fn_ret_ty_kind.push(rtk); prog.fn_ret_ty_id.push(rtid)
+    prog.fn_body_blk.push(body_blk); prog.fn_is_pub.push(is_pub); prog.fn_line.push(ln)
+    prog.fn_self_mode.push(smode); prog.fn_impl_struct.push(impl_sid); prog.fn_impl_type_str.push(it_str_id)
+}
+
+fn manifest_replay_file(mi: ManifestIndex, fidx: i64, mut prog: AstProgram,
+                        mut out_uses: StrVec, mut fn_hashes: Vec[i64], mut test_hashes: Vec[i64]) -> bool {
+    let poff_m = mi.meta[fidx * 7 + 5]
+    let plen_m = mi.meta[fidx * 7 + 6]
+    var r = BinReader { buf: mi.raw, pos: poff_m, ok: 1 }
+
+    let nu = br_u64(mut r)
+    for _u in 0..nu { out_uses.push(br_str(mut r)) }
+    let nm = br_u64(mut r)
+    for _m in 0..nm { prog.std_modules.insert(br_str(mut r), 1) }
+
+    let ns = br_u64(mut r)
+    for _s in 0..ns {
+        let sname = br_str(mut r)
+        let bsz = br_u64(mut r)
+        let nf = br_u64(mut r)
+        let foff = prog.pool.len()
+        for _f in 0..nf {
+            let fn_id = ast_add_str(mut prog, br_str(mut r))
+            let dt = cache_decode_fwd_type(mut prog, mut r)
+            prog.pool.push(fn_id); prog.pool.push(dt.k); prog.pool.push(dt.id)
+        }
+        let sid = prog.struct_names.len()
+        prog.struct_names.push(sname); prog.struct_map.insert(sname, sid)
+        prog.struct_field_off.push(foff); prog.struct_field_cnt.push(nf); prog.struct_byte_size.push(bsz)
+    }
+
+    let ne = br_u64(mut r)
+    for _e in 0..ne {
+        let ename = br_str(mut r)
+        let nv = br_u64(mut r)
+        var vmeta = Vec.with_capacity(nv * 3)
+        for _v in 0..nv {
+            let vn_id = ast_add_str(mut prog, br_str(mut r))
+            let np = br_u64(mut r)
+            var pbuf = Vec.with_capacity(np * 2)
+            for _p in 0..np {
+                let dt = cache_decode_fwd_type(mut prog, mut r)
+                pbuf.push(dt.k); pbuf.push(dt.id)
+            }
+            let poff = prog.pool.len()
+            for k in 0..np { prog.pool.push(pbuf[k * 2]) }
+            for k in 0..np { prog.pool.push(pbuf[k * 2 + 1]) }
+            vmeta.push(vn_id); vmeta.push(poff); vmeta.push(np)
+        }
+        let voff = prog.pool.len()
+        for j in 0..vmeta.len() { prog.pool.push(vmeta[j]) }
+        let eid = prog.enum_names.len()
+        prog.enum_names.push(ename); prog.enum_map.insert(ename, eid)
+        prog.enum_var_off.push(voff); prog.enum_var_cnt.push(nv)
+    }
+
+    let nc = br_u64(mut r)
+    for _c in 0..nc {
+        let cname = br_str(mut r)
+        let ctk = br_u64(mut r)
+        let cdty = br_u64(mut r)
+        let cpub = br_u64(mut r)
+        var cval: i64 = 0
+        if ctk == AST_TY_STR() { cval = ast_add_str(mut prog, br_str(mut r)) }
+        else { cval = br_u64(mut r) }
+        let cid = prog.const_names.len()
+        prog.const_names.push(cname); prog.const_map.insert(cname, cid)
+        prog.const_ty_kind.push(ctk); prog.const_decl_ty.push(cdty)
+        prog.const_val_i64.push(cval); prog.const_expr.push(-1)
+        prog.const_is_pub.push(cpub); prog.const_line.push(0); prog.const_state.push(2)
+    }
+
+    let nim = br_u64(mut r)
+    for _im in 0..nim { prog.impl_type_strs.push(ast_add_str(mut prog, br_str(mut r))); prog.impl_lines.push(0) }
+
+    let nfn = br_u64(mut r)
+    for _fn in 0..nfn {
+        let fname = br_str(mut r)
+        let is_pub = br_u64(mut r)
+        let rdt = cache_decode_fwd_type(mut prog, mut r)
+        let smode = br_u64(mut r)
+        let itnm = br_str(mut r)
+        let h_fn = br_u64(mut r)
+        let np = br_u64(mut r)
+        let poff = prog.pool.len()
+        for _p in 0..np {
+            let pn_id = ast_add_str(mut prog, br_str(mut r))
+            let pdt = cache_decode_fwd_type(mut prog, mut r)
+            prog.pool.push(pn_id); prog.pool.push(pdt.k); prog.pool.push(pdt.id); prog.pool.push(br_u64(mut r))
+        }
+        var it_str_id: i64 = -1
+        var impl_sid: i64 = -1
+        if itnm.len() > 0 { it_str_id = ast_add_str(mut prog, itnm); impl_sid = -2 - it_str_id }
+        cache_push_fn_decl(mut prog, fname, poff, np, rdt.k, rdt.id, -1, is_pub, 0, smode, impl_sid, it_str_id)
+        fn_hashes.push(h_fn)
+    }
+
+    let nt = br_u64(mut r)
+    for _t in 0..nt {
+        prog.test_names.push(br_str(mut r)); prog.test_body_blk.push(-1); prog.test_line.push(0)
+        test_hashes.push(br_u64(mut r))
+    }
+    r.ok != 0 && r.pos == poff_m + plen_m
+}
+
+fn manifest_encode_file_payload(prog: AstProgram, fr: FileRec, idx: i64,
+                                fn_hashes: Vec[i64], test_hashes: Vec[i64]) -> Bytes {
+    let mb = idx * 20
+    var out = Bytes.with_capacity(512)
+    let uo = fr.meta[mb + 4]
+    let uc = fr.meta[mb + 5]
+    out.push_u64_le(uc)
+    for i in 0..uc { bw_str(mut out, fr.uses_flat[uo + i]) }
+    let mo = fr.meta[mb + 6]
+    let mc = fr.meta[mb + 7]
+    out.push_u64_le(mc)
+    for i in 0..mc { bw_str(mut out, fr.mods_flat[mo + i]) }
+
+    out.push_u64_le(fr.meta[mb + 9] - fr.meta[mb + 8])
+    for si in fr.meta[mb + 8]..fr.meta[mb + 9] {
+        bw_str(mut out, prog.struct_names[si])
+        out.push_u64_le(prog.struct_byte_size[si])
+        let foff = prog.struct_field_off[si]
+        let fcnt = prog.struct_field_cnt[si]
+        out.push_u64_le(fcnt)
+        for fi in 0..fcnt {
+            bw_str(mut out, prog.str_pool[prog.pool[foff + fi * 3]])
+            cache_encode_type(prog, mut out, prog.pool[foff + fi * 3 + 1], prog.pool[foff + fi * 3 + 2])
+        }
+    }
+
+    out.push_u64_le(fr.meta[mb + 11] - fr.meta[mb + 10])
+    for ei in fr.meta[mb + 10]..fr.meta[mb + 11] {
+        bw_str(mut out, prog.enum_names[ei])
+        let voff = prog.enum_var_off[ei]
+        let vcnt = prog.enum_var_cnt[ei]
+        out.push_u64_le(vcnt)
+        for vi in 0..vcnt {
+            bw_str(mut out, prog.str_pool[prog.pool[voff + vi * 3]])
+            let poff = prog.pool[voff + vi * 3 + 1]
+            let pcnt = prog.pool[voff + vi * 3 + 2]
+            out.push_u64_le(pcnt)
+            for pi in 0..pcnt { cache_encode_type(prog, mut out, prog.pool[poff + pi], prog.pool[poff + pcnt + pi]) }
+        }
+    }
+
+    out.push_u64_le(fr.meta[mb + 13] - fr.meta[mb + 12])
+    for ci in fr.meta[mb + 12]..fr.meta[mb + 13] {
+        bw_str(mut out, prog.const_names[ci])
+        let ctk = prog.const_ty_kind[ci]
+        out.push_u64_le(ctk); out.push_u64_le(prog.const_decl_ty[ci]); out.push_u64_le(prog.const_is_pub[ci])
+        if ctk == AST_TY_STR() { bw_str(mut out, prog.str_pool[prog.const_val_i64[ci]]) }
+        else { out.push_u64_le(prog.const_val_i64[ci]) }
+    }
+
+    out.push_u64_le(fr.meta[mb + 15] - fr.meta[mb + 14])
+    for imi in fr.meta[mb + 14]..fr.meta[mb + 15] { bw_str(mut out, prog.str_pool[prog.impl_type_strs[imi]]) }
+
+    out.push_u64_le(fr.meta[mb + 17] - fr.meta[mb + 16])
+    for fid in fr.meta[mb + 16]..fr.meta[mb + 17] {
+        bw_str(mut out, prog.fn_names[fid])
+        out.push_u64_le(prog.fn_is_pub[fid])
+        cache_encode_type(prog, mut out, prog.fn_ret_ty_kind[fid], prog.fn_ret_ty_id[fid])
+        out.push_u64_le(prog.fn_self_mode[fid])
+        if prog.fn_impl_type_str[fid] >= 0 { bw_str(mut out, prog.str_pool[prog.fn_impl_type_str[fid]]) }
+        else { bw_str(mut out, "") }
+        out.push_u64_le(fn_hashes[fid])
+        let poff = prog.fn_param_off[fid]
+        let pcnt = prog.fn_param_cnt[fid]
+        out.push_u64_le(pcnt)
+        for pi in 0..pcnt {
+            bw_str(mut out, prog.str_pool[prog.pool[poff + pi * 4]])
+            cache_encode_type(prog, mut out, prog.pool[poff + pi * 4 + 1], prog.pool[poff + pi * 4 + 2])
+            out.push_u64_le(prog.pool[poff + pi * 4 + 3])
+        }
+    }
+
+    out.push_u64_le(fr.meta[mb + 19] - fr.meta[mb + 18])
+    for ti in fr.meta[mb + 18]..fr.meta[mb + 19] {
+        bw_str(mut out, prog.test_names[ti])
+        out.push_u64_le(test_hashes[ti])
+    }
+    out
+}
+
+fn manifest_save(path: str, compiler_sig: i64, h_abi: i64, out_path: str, out_stat_sig: i64,
+                 mi: ManifestIndex, prog: AstProgram, fr: FileRec,
+                 fn_hashes: Vec[i64], test_hashes: Vec[i64]) {
+    var out = Bytes.with_capacity(16384)
+    out.push_u64_le(CACHE_MANIFEST_MAGIC())
+    out.push_u64_le(compiler_sig)
+    out.push_u64_le(h_abi)
+    bw_str(mut out, out_path)
+    out.push_u64_le(out_stat_sig)
+    let nf = fr.paths.len()
+    out.push_u64_le(nf)
+    for i in 0..nf {
+        let mb = i * 20
+        let oidx = fr.meta[mb + 3]
+        if oidx >= 0 && mi.valid != 0 {
+            let es = mi.meta[oidx * 7 + 3]
+            tas_host_bytes_append_slice(mut out, mi.raw, es, mi.meta[oidx * 7 + 4] - es)
+        } else {
+            let pay = manifest_encode_file_payload(prog, fr, i, fn_hashes, test_hashes)
+            bw_str(mut out, fr.paths[i])
+            out.push_u64_le(fr.meta[mb])
+            out.push_u64_le(fr.meta[mb + 1])
+            out.push_u64_le(fr.meta[mb + 2])
+            out.push_u64_le(pay.len())
+            out.push_bytes(pay)
+        }
+    }
+    let _ok = std.io.write_bytes(path, out)
+}
+
+// ---- Level 2 Slice Pack (`s_<key>.bin`) ----
+// `sp.meta` stores 5 i64s per slice: [0]=h_fn, [1]=e_start, [2]=e_end, [3]=p_off, [4]=p_len.
+
+struct SlicePack {
+    valid: i64,
+    raw: Bytes,
+    fn_map: StrMap,
+    meta: Vec[i64],
+}
+
+fn slice_pack_empty() -> SlicePack {
+    SlicePack { valid: 0, raw: Bytes.new(), fn_map: StrMap.new(), meta: Vec.new() }
+}
+
+fn slice_pack_load(path: str, want_h_abi: i64) -> SlicePack {
+    var sp = slice_pack_empty()
+    if !std.io.file_exists(path) { return sp }
+    let data = std.io.read_file(path)
+    var r = BinReader { buf: data, pos: 0, ok: 1 }
+    if br_u64(mut r) != CACHE_SLICE_MAGIC() || r.ok == 0 { return sp }
+    if br_u64(mut r) != want_h_abi || r.ok == 0 { return sp }
+    let ns = br_u64(mut r)
+    if r.ok == 0 || ns < 0 || ns > 200000 { return sp }
+    sp.raw = data
+    for i in 0..ns {
+        let es = r.pos
+        let fname = br_str(mut r)
+        let fh = br_u64(mut r)
+        let plen = br_u64(mut r)
+        let poff = r.pos
+        if r.ok == 0 || plen < 0 || poff + plen > data.len() { return sp }
+        r.pos = poff + plen
+        sp.fn_map.insert(fname, i)
+        sp.meta.push(fh); sp.meta.push(es); sp.meta.push(r.pos); sp.meta.push(poff); sp.meta.push(plen)
+    }
+    sp.valid = 1
+    sp
+}
+
+fn slice_pack_splice_hit(sp: SlicePack, idx: i64, fn_name: str, mut img: ElfImage, mut out_callees: StrVec) -> bool {
+    let poff = sp.meta[idx * 5 + 3]
+    let plen = sp.meta[idx * 5 + 4]
+    var r = BinReader { buf: sp.raw, pos: poff, ok: 1 }
+    let end_pos = poff + plen
+
+    let n_ro = br_u64(mut r)
+    for i in 0..n_ro {
+        let rname = str.concat(".Lfn_", str.concat(fn_name, str.concat("_", str.from_i64(i))))
+        let _rs = elf_add_rodata_cstr(mut img, rname, br_str(mut r))
+    }
+
+    let code_len = br_u64(mut r)
+    if r.ok == 0 || code_len < 0 || r.pos + code_len > end_pos { return false }
+    while (img.text.len() & 15) != 0 { a64_emit(mut img.text, a64_nop()) }
+    let base = img.text.len()
+    let _fsym = elf_sym_define(mut img, fn_name, ELF_SEC_TEXT(), base)
+    tas_host_bytes_append_slice(mut img.text, sp.raw, r.pos, code_len)
+    r.pos = r.pos + code_len
+
+    let n_rel = br_u64(mut r)
+    for _j in 0..n_rel {
+        let roff = br_u64(mut r)
+        let rkind = br_u64(mut r)
+        let radd = br_u64(mut r)
+        let sid = elf_sym_intern(mut img, br_str(mut r))
+        elf_add_reloc(mut img, base + roff, rkind, sid, radd)
+    }
+
+    let n_cal = br_u64(mut r)
+    for _k in 0..n_cal { out_callees.push(br_str(mut r)) }
+    r.ok != 0 && r.pos == end_pos
+}
+
+fn slice_encode_entry(sl: FnCodeSlice, h_fn: i64) -> Bytes {
+    var pay = Bytes.with_capacity(sl.code.len() + 128)
+    pay.push_u64_le(sl.ro_strings.len())
+    for i in 0..sl.ro_strings.len() { bw_str(mut pay, sl.ro_strings[i]) }
+    pay.push_u64_le(sl.code.len())
+    pay.push_bytes(sl.code)
+    pay.push_u64_le(sl.rel_off.len())
+    for i in 0..sl.rel_off.len() {
+        pay.push_u64_le(sl.rel_off[i]); pay.push_u64_le(sl.rel_kind[i]); pay.push_u64_le(sl.rel_addend[i])
+        bw_str(mut pay, sl.rel_sym[i])
+    }
+    pay.push_u64_le(sl.callees.len())
+    for i in 0..sl.callees.len() { bw_str(mut pay, sl.callees[i]) }
+
+    var entry = Bytes.with_capacity(pay.len() + 32)
+    bw_str(mut entry, sl.fn_name)
+    entry.push_u64_le(h_fn)
+    entry.push_u64_le(pay.len())
+    entry.push_bytes(pay)
+    entry
+}
+
+// ---- Recursive Level 1 Loader ----
+
+fn fr_push_meta(mut fr: FileRec, path: str, is_std: i64, st: i64, ch: i64, oidx: i64,
+                uo: i64, uc: i64, mo: i64, mc: i64,
+                s0: i64, e0: i64, c0: i64, im0: i64, fn0: i64, t0: i64, prog: AstProgram) {
+    fr.paths.push(path)
+    fr.meta.push(is_std); fr.meta.push(st); fr.meta.push(ch); fr.meta.push(oidx)
+    fr.meta.push(uo); fr.meta.push(uc); fr.meta.push(mo); fr.meta.push(mc)
+    fr.meta.push(s0); fr.meta.push(prog.struct_names.len())
+    fr.meta.push(e0); fr.meta.push(prog.enum_names.len())
+    fr.meta.push(c0); fr.meta.push(prog.const_names.len())
+    fr.meta.push(im0); fr.meta.push(prog.impl_type_strs.len())
+    fr.meta.push(fn0); fr.meta.push(prog.fn_names.len())
+    fr.meta.push(t0); fr.meta.push(prog.test_names.len())
+}
+
+fn cache_load_unit(file_path: str, is_std: i64, umbrella: bool, allow_stubs: bool,
+                   mi: ManifestIndex, dirty_map: StrMap, src_cache_map: StrMap, src_cache_vals: StrVec,
+                   mut prog: AstProgram, mut loaded: StrMap, mut fr: FileRec,
+                   mut fn_hashes: Vec[i64], mut test_hashes: Vec[i64]) -> str {
+    let norm = par_norm_path(file_path)
+    if loaded.has(norm) { return "" }
+    loaded.insert(norm, 1)
+
+    let s0 = prog.struct_names.len()
+    let e0 = prog.enum_names.len()
+    let c0 = prog.const_names.len()
+    let im0 = prog.impl_type_strs.len()
+    let fn0 = prog.fn_names.len()
+    let t0 = prog.test_names.len()
+
+    var uses = StrVec.new()
+    var reused = false
+    if allow_stubs && mi.valid != 0 && mi.file_map.has(norm) {
+        let oidx = mi.file_map.get(norm)
+        if dirty_map.get_or(norm, 1) == 0 && manifest_replay_file(mi, oidx, mut prog, mut uses, mut fn_hashes, mut test_hashes) {
+            fr_push_meta(mut fr, norm, is_std, mi.meta[oidx * 7 + 1], mi.meta[oidx * 7 + 2], oidx,
+                         0, 0, 0, 0, s0, e0, c0, im0, fn0, t0, prog)
+            reused = true
+        }
+    }
+
+    if !reused {
+        var src = ""
+        if src_cache_map.has(norm) { src = src_cache_vals[src_cache_map.get(norm)] }
+        else {
+            if !std.io.file_exists(norm) { return str.concat("cannot open file: ", norm) }
+            src = std.io.read_file_str(norm)
+        }
+        let st = tas_host_stat_sig(norm)
+        var ch: i64 = 0
+        if is_std == 0 { ch = tas_host_hash_str(src) }
+        var mods = StrVec.new()
+        let err = par_parse_single_file(src, norm, mut prog, mut uses, mut mods, true, mut fn_hashes, mut test_hashes)
+        if err.len() > 0 { return err }
+        let uoff = fr.uses_flat.len()
+        for ui in 0..uses.len() { fr.uses_flat.push(uses[ui]) }
+        let moff = fr.mods_flat.len()
+        for mmi in 0..mods.len() { fr.mods_flat.push(mods[mmi]) }
+        fr_push_meta(mut fr, norm, is_std, st, ch, -1, uoff, uses.len(), moff, mods.len(), s0, e0, c0, im0, fn0, t0, prog)
+    }
+
+    let cur_dir = par_dirname(norm)
+    var child_std = is_std
+    if umbrella { child_std = 1 }
+    for ui in 0..uses.len() {
+        let rel = uses[ui]
+        let full = par_join_path(cur_dir, rel)
+        if (!umbrella || par_stdlib_required(prog, rel)) && !loaded.has(full) {
+            if umbrella && str.eq(rel, "std_rand.tas") && (prog.struct_map.has("Rng") || prog.enum_map.has("Rng")) {
+                return "std.rand conflicts with an existing Rng type"
+            }
+            if umbrella && str.eq(rel, "std_date.tas") && (prog.struct_map.has("Date") || prog.enum_map.has("Date")) {
+                return "std.date conflicts with an existing Date type"
+            }
+            let cerr = cache_load_unit(full, child_std, false, allow_stubs, mi, dirty_map,
+                                       src_cache_map, src_cache_vals, mut prog, mut loaded, mut fr,
+                                       mut fn_hashes, mut test_hashes)
+            if cerr.len() > 0 { return cerr }
+        }
+    }
+    ""
+}
+
+// ---- Test Runner Synthesis ----
+
+fn synth_call0(mut prog: AstProgram, name: str) -> i64 {
+    let aoff = prog.pool.len()
+    prog.pool.push(0)
+    ast_new_expr(mut prog, AST_EXPR_CALL(), 0, ast_add_str(mut prog, name), aoff, 0, 0)
+}
+
+fn synth_println_stmt(mut prog: AstProgram, fn_println: i64, msg: str) -> i64 {
+    let msg_e = ast_new_expr(mut prog, AST_EXPR_STR(), 0, ast_add_str(mut prog, msg), 0, 0, 0)
+    let aoff = prog.pool.len()
+    prog.pool.push(1); prog.pool.push(msg_e); prog.pool.push(0)
+    ast_new_stmt(mut prog, AST_STMT_EXPR(), 0, ast_new_expr(mut prog, AST_EXPR_CALL(), 0, fn_println, aoff, 0, 0), 0, 0, 0, 0)
+}
+
+pub fn cache_synth_tests_and_hashes(mut prog: AstProgram, test_mode: bool, with_tests: bool,
+                                    has_rt: bool, fn_hashes: Vec[i64], test_hashes: Vec[i64],
+                                    mut fn_hash_map: StrMap) -> i64 {
+    let real_nf = prog.fn_names.len()
+    for fid in 0..real_nf {
+        let nm = prog.fn_names[fid]
+        let base_h = fn_hashes[fid]
+        if !str.eq(nm, "main") { fn_hash_map.insert(nm, base_h) }
+        else if !with_tests && !test_mode { fn_hash_map.insert("tas_main", ch_fin(ch_str(base_h, "tas_main"))) }
+        else if with_tests { fn_hash_map.insert("__tas_user_main", ch_fin(ch_str(base_h, "__tas_user_main"))) }
+    }
+    if !test_mode && !with_tests { return -1 }
+
+    let ntests = prog.test_names.len()
+    var rstmts = Vec.new()
+    let fn_println = ast_add_str(mut prog, "println")
+    var runner_h = ch_i64(ch_str(-3750763034362895579, "__tas_test_runner"), ntests)
+    for ti in 0..ntests {
+        let tfname = str.concat("__tas_test_fn_", str.from_i64(ti))
+        var body_blk: i64 = -1
+        if prog.test_body_blk[ti] >= 0 {
+            var stmts = Vec.new()
+            stmts.push(ast_new_stmt(mut prog, AST_STMT_BLOCK(), prog.test_line[ti], prog.test_body_blk[ti], 0, 0, 0, 0))
+            body_blk = ast_new_block(mut prog, stmts, -1)
+        }
+        cache_push_fn_decl(mut prog, tfname, prog.pool.len(), 0, AST_TY_VOID(), -1, body_blk, 0, prog.test_line[ti], 0, -1, -1)
+        fn_hash_map.insert(tfname, test_hashes[ti])
+
+        rstmts.push(ast_new_stmt(mut prog, AST_STMT_EXPR(), 0, synth_call0(mut prog, tfname), 0, 0, 0, 0))
+        let tname = prog.test_names[ti]
+        runner_h = ch_str(runner_h, tname)
+        rstmts.push(synth_println_stmt(mut prog, fn_println, str.concat("  PASS  ", tname)))
+    }
+    let summary = str.concat(str.from_i64(ntests), str.concat("/", str.concat(str.from_i64(ntests), " tests passed")))
+    rstmts.push(synth_println_stmt(mut prog, fn_println, summary))
+    let rbody = ast_new_block(mut prog, rstmts, ast_new_expr(mut prog, AST_EXPR_INT(), 0, 0, 0, 0, 0))
+    cache_push_fn_decl(mut prog, "__tas_test_runner", prog.pool.len(), 0, AST_TY_I64(), -1, rbody, 0, 0, 0, -1, -1)
+    fn_hash_map.insert("__tas_test_runner", ch_fin(runner_h))
+
+    let existing = ast_find_fn(prog, "main")
+    let r_call = synth_call0(mut prog, "__tas_test_runner")
+
+    if with_tests && existing >= 0 {
+        let user_rk = prog.fn_ret_ty_kind[existing]
+        prog.fn_names[existing] = "__tas_user_main"
+        prog.fn_map.insert("__tas_user_main", existing)
+
+        var mstmts = Vec.new()
+        if has_rt && ast_find_fn(prog, "__tas_should_run_tests") >= 0 {
+            var tstmts = Vec.new()
+            tstmts.push(ast_new_stmt(mut prog, AST_STMT_RETURN(), 0, r_call, 0, 0, 0, 0))
+            mstmts.push(ast_new_stmt(mut prog, AST_STMT_IF(), 0, synth_call0(mut prog, "__tas_should_run_tests"),
+                                     ast_new_block(mut prog, tstmts, -1), -1, 0, 0))
+        }
+        let um_call = synth_call0(mut prog, "__tas_user_main")
+        var mtail = um_call
+        if user_rk == AST_TY_VOID() {
+            mstmts.push(ast_new_stmt(mut prog, AST_STMT_EXPR(), 0, um_call, 0, 0, 0, 0))
+            mtail = ast_new_expr(mut prog, AST_EXPR_INT(), 0, 0, 0, 0, 0)
+        }
+        cache_push_fn_decl(mut prog, "main", prog.pool.len(), 0, AST_TY_I64(), -1, ast_new_block(mut prog, mstmts, mtail), 1, 0, 0, -1, -1)
+        var mh = ch_i64(ch_str(-3750763034362895579, "tas_main_dual"), user_rk)
+        if has_rt { mh = ch_i64(mh, 1) }
+        fn_hash_map.insert("tas_main", ch_fin(mh))
+        return existing
+    }
+
+    let empty_stmts = Vec.new()
+    let mbody = ast_new_block(mut prog, empty_stmts, r_call)
+    if existing >= 0 {
+        prog.fn_body_blk[existing] = mbody
+        prog.fn_ret_ty_kind[existing] = AST_TY_I64()
+        prog.fn_ret_ty_id[existing] = -1
+    } else {
+        cache_push_fn_decl(mut prog, "main", prog.pool.len(), 0, AST_TY_I64(), -1, mbody, 1, 0, 0, -1, -1)
+    }
+    fn_hash_map.insert("tas_main", ch_fin(ch_str(-3750763034362895579, "tas_main_test")))
+    -1
+}
+
+// ---- Main `--fast` + Two-Level Incremental Cache Driver ----
+
+// Single compilation attempt: returns 0=ok, 1=error, 2=retry without stubs.
+// Keeps a single exit path so `prog` (43 Vecs) and `img` drop glue is emitted only ONCE!
+fn cache_compile_attempt(in_path: str, test_file: str, out_path: str, stdlib_path: str,
+                         target_os: i64, flags: i64, cache_dir: str, use_cache: bool,
+                         compiler_sig: i64, m_path: str, s_path: str, allow_stubs: bool,
+                         mi: ManifestIndex, dirty_map: StrMap, src_cache_map: StrMap, src_cache_vals: StrVec) -> i64 {
+    let test_mode = (flags & 1) != 0
+    let glitchless = (flags & 4) != 0
+    let use_stdlib = (flags & 8) != 0
+    let check_only = (flags & 32) != 0
+    let with_tests = (flags & 64) != 0
+    let fast_mode = (flags & 128) != 0
+
+    var rc: i64 = 0
+    var prog = ast_program_new()
+    var loaded = StrMap.new()
+    var fr = FileRec { paths: StrVec.new(), uses_flat: StrVec.new(), mods_flat: StrVec.new(), meta: Vec.new() }
+    var fn_hashes = Vec.new()
+    var test_hashes = Vec.new()
+
+    var err = cache_load_unit(in_path, 0, false, allow_stubs, mi, dirty_map,
+                              src_cache_map, src_cache_vals, mut prog, mut loaded, mut fr,
+                              mut fn_hashes, mut test_hashes)
+    if err.len() == 0 && test_file.len() > 0 {
+        err = cache_load_unit(test_file, 0, false, allow_stubs, mi, dirty_map,
+                              src_cache_map, src_cache_vals, mut prog, mut loaded, mut fr,
+                              mut fn_hashes, mut test_hashes)
+    }
+    var has_rt = false
+    if err.len() == 0 && use_stdlib {
+        err = cache_load_unit(stdlib_path, 2, true, allow_stubs, mi, dirty_map,
+                              src_cache_map, src_cache_vals, mut prog, mut loaded, mut fr,
+                              mut fn_hashes, mut test_hashes)
+        has_rt = true
+    }
+    if err.len() > 0 {
+        std.io.eprintln(str.concat("tas: parse error: ", err))
+        rc = 1
+    }
+    if rc == 0 {
+        par_resolve_forward_types(mut prog)
+        let cerr = par_eval_consts(mut prog)
+        if cerr.len() > 0 {
+            std.io.eprintln(str.concat("tas: const error: ", cerr))
+            rc = 1
+        }
+    }
+    var h_abi: i64 = 0
+    if rc == 0 {
+        h_abi = cache_hash_abi(prog, target_os, has_rt, glitchless)
+        if allow_stubs && h_abi != mi.h_abi { rc = 2 }
+    }
+    if rc == 0 && !type_check(mut prog) { rc = 1 }
+    if rc == 0 && !check_only {
+        var fn_hash_map = StrMap.new()
+        let orig_main_fid = cache_synth_tests_and_hashes(mut prog, test_mode, with_tests, has_rt,
+                                                         fn_hashes, test_hashes, mut fn_hash_map)
+        var sp = slice_pack_empty()
+        if use_cache && s_path.len() > 0 { sp = slice_pack_load(s_path, h_abi) }
+
+        var img = elf_image_new()
+        if target_os == TARGET_MACOS_ARM64() { macho_emit_darwin_start(mut img, has_rt, has_rt) }
+        else { elf_emit_linux_start(mut img, has_rt, has_rt) }
+
+        var queue = StrVec.new()
+        var seen = StrMap.new()
+        queue.push("tas_main"); seen.insert("tas_main", 1)
+        if ast_find_fn(prog, "__tas_rt_init") >= 0 {
+            queue.push("__tas_rt_init"); seen.insert("__tas_rt_init", 1)
+            queue.push("__tas_rt_fini"); seen.insert("__tas_rt_fini", 1)
+            queue.push("__tas_trap_bounds"); seen.insert("__tas_trap_bounds", 1)
+        }
+
+        var new_pack_buf = Bytes.with_capacity(65536)
+        var new_pack_cnt: i64 = 0
+        var misses: i64 = 0
+        var qi: i64 = 0
+        while qi < queue.len() && rc == 0 {
+            let mname = queue[qi]
+            qi += 1
+            var aname = mname
+            if str.eq(mname, "tas_main") { aname = "main" }
+            let fid = ast_find_fn(prog, aname)
+            if fid < 0 { continue }
+
+            let cur_h = fn_hash_map.get_or(mname, 0)
+            var hit = false
+            if sp.valid != 0 && cur_h != 0 && sp.fn_map.has(mname) {
+                let sidx = sp.fn_map.get(mname)
+                if sp.meta[sidx * 5] == cur_h {
+                    var callees = StrVec.new()
+                    if slice_pack_splice_hit(sp, sidx, mname, mut img, mut callees) {
+                        for ci in 0..callees.len() {
+                            let cn = callees[ci]
+                            if !seen.has(cn) { seen.insert(cn, 1); queue.push(cn) }
+                        }
+                        if use_cache {
+                            let es = sp.meta[sidx * 5 + 1]
+                            tas_host_bytes_append_slice(mut new_pack_buf, sp.raw, es, sp.meta[sidx * 5 + 2] - es)
+                            new_pack_cnt += 1
+                        }
+                        hit = true
+                    }
+                }
+            }
+
+            if !hit {
+                if prog.fn_body_blk[fid] < 0 {
+                    if allow_stubs { rc = 2 } else { rc = 1 }
+                } else {
+                    misses += 1
+                    var mir = lower_single_fn_to_mir(prog, mname, glitchless || fast_mode)
+                    if mir.fn_blk_count.len() > 0 && mir.fn_blk_count[0] > 0 {
+                        mir_sort_rpo_fn(mut mir, 0)
+                        let _pr = mir_opt_mem2reg_fn(mut mir, 0)
+                        let _dc = mir_opt_dce_fn(mut mir, 0)
+                        let sl = isel_emit_fn_slice_target(mir, 0, target_os, fast_mode)
+                        elf_splice_fn_slice(mut img, sl)
+                        for ci in 0..sl.callees.len() {
+                            let cn = sl.callees[ci]
+                            if !seen.has(cn) { seen.insert(cn, 1); queue.push(cn) }
+                        }
+                        if use_cache {
+                            new_pack_buf.push_bytes(slice_encode_entry(sl, cur_h))
+                            new_pack_cnt += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        if rc == 0 {
+            var bin_bytes = Bytes.new()
+            if target_os == TARGET_MACOS_ARM64() { bin_bytes = macho_image_link(mut img) }
+            else { bin_bytes = elf_image_link(mut img) }
+
+            if !std.io.write_exec(out_path, bin_bytes) {
+                std.io.eprintln(str.concat("tas: failed to write ", out_path))
+                rc = 1
+            } else if use_cache && cache_dir.len() > 0 {
+                let _mk = tas_host_mkdir(cache_dir)
+                let out_sig = tas_host_stat_sig(out_path)
+                if misses > 0 || sp.valid == 0 {
+                    var sp_out = Bytes.with_capacity(new_pack_buf.len() + 24)
+                    sp_out.push_u64_le(CACHE_SLICE_MAGIC())
+                    sp_out.push_u64_le(h_abi)
+                    sp_out.push_u64_le(new_pack_cnt)
+                    sp_out.push_bytes(new_pack_buf)
+                    let _sw = std.io.write_bytes(s_path, sp_out)
+                }
+                if orig_main_fid >= 0 { prog.fn_names[orig_main_fid] = "main" }
+                manifest_save(m_path, compiler_sig, h_abi, out_path, out_sig, mi, prog, fr, fn_hashes, test_hashes)
+            }
+        }
+    }
+    rc
+}
+
+pub fn compile_fast_cached(in_path: str, test_file: str, out_path: str, stdlib_path: str,
+                           target_os: i64, flags: i64, cache_dir: str, use_cache: bool,
+                           exe_path: str) -> i64 {
+    let check_only = (flags & 32) != 0
+    var compiler_sig: i64 = 1
+    if exe_path.len() > 0 {
+        let es = tas_host_stat_sig(exe_path)
+        if es != 0 { compiler_sig = es }
+    }
+
+    var m_path = ""
+    var s_path = ""
+    var mi = manifest_empty()
+    var dirty_map = StrMap.new()
+    var src_cache_map = StrMap.new()
+    var src_cache_vals = StrVec.new()
+
+    if use_cache && cache_dir.len() > 0 {
+        let kh = ch_i64(ch_i64(ch_str(ch_str(ch_str(-3750763034362895579, par_norm_path(in_path)),
+                 par_norm_path(test_file)), par_norm_path(stdlib_path)), target_os), flags & 205)
+        let key = cache_hex16(ch_fin(kh))
+        m_path = str.concat(cache_dir, str.concat("/m_", str.concat(key, ".bin")))
+        s_path = str.concat(cache_dir, str.concat("/s_", str.concat(key, ".bin")))
+        mi = manifest_load(m_path, compiler_sig)
+
+        if mi.valid != 0 {
+            var all_clean = true
+            for fi in 0..mi.f_paths.len() {
+                let fp = mi.f_paths[fi]
+                let mb = fi * 7
+                if mi.meta[mb] != 0 {
+                    let st = tas_host_stat_sig(fp)
+                    if st == 0 || st != mi.meta[mb + 1] { dirty_map.insert(fp, 1); all_clean = false }
+                    else { dirty_map.insert(fp, 0) }
+                } else {
+                    if !std.io.file_exists(fp) { dirty_map.insert(fp, 1); all_clean = false }
+                    else {
+                        let content = std.io.read_file_str(fp)
+                        if tas_host_hash_str(content) != mi.meta[mb + 2] {
+                            dirty_map.insert(fp, 1)
+                            src_cache_map.insert(fp, src_cache_vals.len())
+                            src_cache_vals.push(content)
+                            all_clean = false
+                        } else { dirty_map.insert(fp, 0) }
+                    }
+                }
+            }
+            if all_clean && !check_only && str.eq(mi.out_path, out_path) {
+                let cur_out = tas_host_stat_sig(out_path)
+                if cur_out != 0 && cur_out == mi.out_stat_sig { return 0 }
+            }
+        }
+    }
+
+    let allow_stubs = use_cache && mi.valid != 0
+    let rc = cache_compile_attempt(in_path, test_file, out_path, stdlib_path, target_os, flags,
+                                   cache_dir, use_cache, compiler_sig, m_path, s_path, allow_stubs,
+                                   mi, dirty_map, src_cache_map, src_cache_vals)
+    if rc == 2 {
+        return cache_compile_attempt(in_path, test_file, out_path, stdlib_path, target_os, flags,
+                                     cache_dir, use_cache, compiler_sig, m_path, s_path, false,
+                                     mi, dirty_map, src_cache_map, src_cache_vals)
+    }
+    rc
+}

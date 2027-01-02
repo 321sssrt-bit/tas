@@ -1005,25 +1005,29 @@ pub fn type_check(mut p: AstProgram) -> bool {
             tc_bind(mut t, pname, tc_type(p.pool[off + 1], p.pool[off + 2]), p.pool[off + 3])
         }
         let body = p.fn_body_blk[fid]
-        let got = tc_block(p, mut t, body)
-        // In a procedure a final call may be used solely for its effects.
-        let tail = p.blk_tail[body]
-        let discard = t.result == AST_TY_VOID() && tail >= 0 &&
-            (p.expr_kind[tail] == AST_EXPR_CALL() || p.expr_kind[tail] == AST_EXPR_METHOD())
-        if got != -1 && !discard {
-            var ln = p.fn_line[fid]
-            if p.blk_tail[body] >= 0 { ln = p.expr_line[p.blk_tail[body]] }
-            tc_expect(p, mut t, ln, t.result, got, "return")
+        if body >= 0 {
+            let got = tc_block(p, mut t, body)
+            // In a procedure a final call may be used solely for its effects.
+            let tail = p.blk_tail[body]
+            let discard = t.result == AST_TY_VOID() && tail >= 0 &&
+                (p.expr_kind[tail] == AST_EXPR_CALL() || p.expr_kind[tail] == AST_EXPR_METHOD())
+            if got != -1 && !discard {
+                var ln = p.fn_line[fid]
+                if p.blk_tail[body] >= 0 { ln = p.expr_line[p.blk_tail[body]] }
+                tc_expect(p, mut t, ln, t.result, got, "return")
+            }
+            if t.failed { return false }
         }
-        if t.failed { return false }
         tc_restore(mut t, 0)
     }
     t.cur_fid = -1
     t.result = AST_TY_VOID()
     for i in 0..p.test_names.len() {
-        t.owner = p.test_names[i]
-        let _body = tc_block(p, mut t, p.test_body_blk[i])
-        if t.failed { return false }
+        if p.test_body_blk[i] >= 0 {
+            t.owner = p.test_names[i]
+            let _body = tc_block(p, mut t, p.test_body_blk[i])
+            if t.failed { return false }
+        }
     }
     var i: i64 = 0
     while i < t.branches.len() {

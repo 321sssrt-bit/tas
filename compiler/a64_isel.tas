@@ -685,8 +685,12 @@ fn isel_jump_table(mut code: Bytes, m: MirModule, ra: RegAllocResult, fl: FrameL
 
 // ---- Emit a single MIR function into `ElfImage` for target OS ----
 pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os: i64) {
+    isel_emit_fn_target_opts(m, fid, mut img, target_os, false)
+}
+
+pub fn isel_emit_fn_target_opts(m: MirModule, fid: i64, mut img: ElfImage, target_os: i64, fast: bool) {
     let fname = m.fn_names[fid]
-    let ra = regalloc_fn(m, fid)
+    let ra = regalloc_fn_opts(m, fid, fast)
     let fl = isel_compute_frame(ra)
 
     // Align function entry to 16 bytes for Cortex-X925 instruction fetch
@@ -2151,6 +2155,43 @@ pub fn isel_emit_fn_target(m: MirModule, fid: i64, mut img: ElfImage, target_os:
 
 pub fn isel_emit_fn(m: MirModule, fid: i64, mut img: ElfImage) {
     isel_emit_fn_target(m, fid, mut img, TARGET_LINUX_ARM64())
+}
+
+// Emit a single-function `MirModule` (`fid == 0`) into a standalone position-independent
+// `FnCodeSlice` with symbol-name relocations, local rodata strings, and ordered callees.
+pub fn isel_emit_fn_slice_target(m: MirModule, fid: i64, target_os: i64, fast: bool) -> FnCodeSlice {
+    var local_img = elf_image_new_small()
+    isel_emit_fn_target_opts(m, fid, mut local_img, target_os, fast)
+    var rel_sym = StrVec.with_capacity(local_img.rel_sym.len())
+    var ri: i64 = 0
+    while ri < local_img.rel_sym.len() {
+        rel_sym.push(local_img.sym_names[local_img.rel_sym[ri]])
+        ri += 1
+    }
+    var ro = StrVec.with_capacity(m.ro_strings.len())
+    var si: i64 = 0
+    while si < m.ro_strings.len() {
+        ro.push(m.ro_strings[si])
+        si += 1
+    }
+    var callees = StrVec.new()
+    var ci: i64 = 0
+    while ci < m.fn_names.len() {
+        if ci != fid {
+            callees.push(m.fn_names[ci])
+        }
+        ci += 1
+    }
+    FnCodeSlice {
+        fn_name: m.fn_names[fid],
+        code: local_img.text,
+        ro_strings: ro,
+        rel_off: local_img.rel_off,
+        rel_kind: local_img.rel_kind,
+        rel_sym: rel_sym,
+        rel_addend: local_img.rel_addend,
+        callees: callees,
+    }
 }
 
 // Emit all defined functions in `MirModule` into `ElfImage` for target OS.

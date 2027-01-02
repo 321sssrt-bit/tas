@@ -195,11 +195,17 @@ pub fn __tas_io_read_file_str(path: str) -> str {
 
 fn rt_write_file_mode(path: str, b: RtBytes, mode: i64, do_chmod: bool) -> bool {
     let cpath = __tas_str_data(path)
-    if do_chmod {
+    let is_darwin = rt_os_target() != 0
+    if do_chmod && is_darwin {
         // Unlink existing executable first so macOS AMFI assigns a fresh vnode for the new signature
         rt_os_unlink(cpath)
     }
-    let fd = rt_os_open_create(cpath, mode)
+    var fd = rt_os_open_create(cpath, mode)
+    if fd == -26 && do_chmod && !is_darwin {
+        // Linux ETXTBSY: unlink busy executable and recreate cleanly with 0755
+        rt_os_unlink(cpath)
+        fd = rt_os_open_create(cpath, mode)
+    }
     if fd < 0 { return false }
     var off: i64 = 0
     while off < b.len {
@@ -210,7 +216,7 @@ fn rt_write_file_mode(path: str, b: RtBytes, mode: i64, do_chmod: bool) -> bool 
         }
         off += r
     }
-    if do_chmod {
+    if do_chmod && is_darwin {
         rt_os_fchmod(fd, mode)
     }
     rt_os_close(fd)
@@ -225,4 +231,109 @@ pub fn __tas_io_write_bytes(path: str, b: RtBytes) -> bool {
 pub fn __tas_io_write_exec(path: str, b: RtBytes) -> bool {
     // 0755 = 493
     rt_write_file_mode(path, b, 493, true)
+}
+
+// ---- Host Filesystem & Combined Test-Mode Runtime Helpers ----
+
+pub fn rt_mkdir(path: str) -> i64 {
+    rt_os_mkdir(__tas_str_data(path))
+}
+
+pub fn rt_rename(old_p: str, new_p: str) -> i64 {
+    rt_os_rename(__tas_str_data(old_p), __tas_str_data(new_p))
+}
+
+pub fn rt_bytes_append_slice(mut dst: RtBytes, src: RtBytes, off: i64, n: i64) {
+    if n <= 0 || off < 0 || off + n > src.len { return }
+    let need = dst.len + n
+    if need > dst.cap {
+        __tas_bytes_grow(mut dst, need)
+    }
+    __tas_memcpy(dst.data + dst.len, src.data + off, n)
+    dst.len = need
+}
+
+pub fn rt_bytes_slice_str(src: RtBytes, off: i64, n: i64) -> str {
+    if n <= 0 || off < 0 || off + n > src.len { return "" }
+    __tas_str_from_raw(src.data + off, n)
+}
+
+pub fn rt_bytes_get_u64(src: RtBytes, off: i64) -> i64 {
+    if off < 0 || off + 8 > src.len { return 0 }
+    __tas_load_i64(src.data + off)
+}
+
+pub fn rt_hash_str(s: str) -> i64 {
+    let n = s.len()
+    let p = __tas_str_data(s)
+    var h: i64 = (-3750763034362895579 ^ n) * 1099511628211
+    var i: i64 = 0
+    while i + 8 <= n {
+        h = (h ^ __tas_load_i64(p + i)) * 1099511628211
+        i += 8
+    }
+    while i < n {
+        h = (h ^ __tas_load_u8(p + i)) * 1099511628211
+        i += 1
+    }
+    h = h ^ ushr(h, 33)
+    h = h * -49064778989728563
+    h = h ^ ushr(h, 33)
+    if h == 0 { return 1 }
+    h
+}
+
+pub fn rt_stat_sig(path: str) -> i64 {
+    let buf = __tas_alloca(32)
+    if rt_os_stat_meta(__tas_str_data(path), buf) != 0 {
+        return 0
+    }
+    let sz = __tas_load_i64(buf)
+    let ms = __tas_load_i64(buf + 8)
+    let mn = __tas_load_i64(buf + 16)
+    let ino = __tas_load_i64(buf + 24)
+    var h: i64 = -3750763034362895579 // FNV-1a 64-bit offset basis
+    let prime: i64 = 1099511628211
+    h = (h ^ sz) * prime
+    h = (h ^ ms) * prime
+    h = (h ^ mn) * prime
+    h = (h ^ ino) * prime
+    h = h ^ ushr(h, 33)
+    if h == 0 { return 1 }
+    h
+}
+
+fn rt_cstr_eq_str(cptr: i64, s: str) -> bool {
+    let n = s.len()
+    let sp = __tas_str_data(s)
+    var i: i64 = 0
+    while i < n {
+        if __tas_load_u8(cptr + i) != __tas_load_u8(sp + i) { return false }
+        i += 1
+    }
+    __tas_load_u8(cptr + n) == 0
+}
+
+// Returns true when invoked with first arg `--test` OR `TAS_RUN_TESTS=1` in environment.
+pub fn __tas_should_run_tests() -> bool {
+    let bss = __tas_rt_bss()
+    let argc = __tas_load_i64(bss)
+    let argv = __tas_load_i64(bss + 8)
+    if argc <= 0 || argv == 0 { return false }
+    if argc >= 2 {
+        let a1 = __tas_load_i64(argv + 8)
+        if a1 != 0 && rt_cstr_eq_str(a1, "--test") {
+            return true
+        }
+    }
+    var ep = argv + (argc + 1) * 8
+    while true {
+        let entry = __tas_load_i64(ep)
+        if entry == 0 { break }
+        if rt_cstr_eq_str(entry, "TAS_RUN_TESTS=1") {
+            return true
+        }
+        ep += 8
+    }
+    false
 }

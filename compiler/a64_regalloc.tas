@@ -270,6 +270,10 @@ pub fn ra_inst_may_use(m: MirModule, id: i64, target: i64) -> bool {
 
 // Perform loop-depth-weighted linear-scan register allocation for function `fid`.
 pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
+    regalloc_fn_opts(m, fid, false)
+}
+
+pub fn regalloc_fn_opts(m: MirModule, fid: i64, fast: bool) -> RegAllocResult {
     let b0 = m.fn_blk_start[fid]
     let bn = m.fn_blk_count[fid]
 
@@ -493,7 +497,7 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
                     if pred_b >= pb_scan && pvi >= 0 && pvi < span && phi_coalesce[pvi] == -1 {
                         phi_coalesce[pvi] = pid
                         // Check if `pv` can safely reuse `pid`'s live register in-place on pure backedge `pred_b -> pb_scan`!
-                        if pv >= 0 && m.inst_blk[pv] == pred_b && m.inst_ty[pv] == m.inst_ty[pid] &&
+                        if !fast && pv >= 0 && m.inst_blk[pv] == pred_b && m.inst_ty[pv] == m.inst_ty[pid] &&
                            (ra_can_reuse_dying_src(m.inst_op[pv]) ||
                             (m.inst_op[pv] == MIR_OP_VFMLA_2D() && m.inst_a[pv] == pid)) &&
                            m.blk_succ0[pred_b] == pb_scan && m.blk_succ1[pred_b] == -1 &&
@@ -580,6 +584,8 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
     var callee_gpr_mask: i64 = 0
     var callee_vec_mask: i64 = 0
     var spill_bytes: i64 = 0
+    var call_cursor: i64 = 0
+    let ncalls = call_positions.len()
 
     var vi: i64 = 0
     while vi < fn_vals.len() {
@@ -636,16 +642,13 @@ pub fn regalloc_fn(m: MirModule, fid: i64) -> RegAllocResult {
             }
         }
 
-        // Determine if interval crosses any OP_CALL strictly inside (s, e)
+        // Determine if interval crosses any OP_CALL strictly inside (s, e) in O(1) amortized time
+        while call_cursor < ncalls && call_positions[call_cursor] <= s {
+            call_cursor += 1
+        }
         var crosses_call: i64 = 0
-        var ci: i64 = 0
-        while ci < call_positions.len() {
-            let cp = call_positions[ci]
-            if cp > s && cp < e {
-                crosses_call = 1
-                break
-            }
-            ci += 1
+        if call_cursor < ncalls && call_positions[call_cursor] < e {
+            crosses_call = 1
         }
 
         var eff_hint = iv_hint[vl]

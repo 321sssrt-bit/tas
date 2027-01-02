@@ -46,6 +46,7 @@ pub struct ElfImage {
 
     // Symbol table (SOA + StrMap lookup)
     sym_map: StrMap,
+    sym_names: StrVec,
     sym_sec: Vec[i64],
     sym_off: Vec[i64],
     sym_defined: Vec[i64],
@@ -78,13 +79,14 @@ pub fn elf_pad_bytes(mut b: Bytes, align: i64) {
     }
 }
 
-pub fn elf_image_new() -> ElfImage {
+pub fn elf_image_new_cap(text_cap: i64, ro_cap: i64, data_cap: i64) -> ElfImage {
     ElfImage {
-        text: Bytes.with_capacity(4096),
-        rodata: Bytes.with_capacity(1024),
-        data: Bytes.with_capacity(256),
+        text: Bytes.with_capacity(text_cap),
+        rodata: Bytes.with_capacity(ro_cap),
+        data: Bytes.with_capacity(data_cap),
         bss_size: 0,
         sym_map: StrMap.new(),
+        sym_names: StrVec.new(),
         sym_sec: Vec.new(),
         sym_off: Vec.new(),
         sym_defined: Vec.new(),
@@ -95,6 +97,14 @@ pub fn elf_image_new() -> ElfImage {
     }
 }
 
+pub fn elf_image_new() -> ElfImage {
+    elf_image_new_cap(4096, 1024, 256)
+}
+
+pub fn elf_image_new_small() -> ElfImage {
+    elf_image_new_cap(256, 0, 0)
+}
+
 // Get or create a symbol ID by name.
 pub fn elf_sym_intern(mut img: ElfImage, name: str) -> i64 {
     if img.sym_map.has(name) {
@@ -102,6 +112,7 @@ pub fn elf_sym_intern(mut img: ElfImage, name: str) -> i64 {
     }
     let id = img.sym_sec.len()
     img.sym_map.insert(name, id)
+    img.sym_names.push(name)
     img.sym_sec.push(ELF_SEC_TEXT())
     img.sym_off.push(0)
     img.sym_defined.push(0)
@@ -145,6 +156,41 @@ pub fn elf_add_reloc(mut img: ElfImage, text_off: i64, kind: i64, sym_id: i64, a
     img.rel_kind.push(kind)
     img.rel_sym.push(sym_id)
     img.rel_addend.push(addend)
+}
+
+// Position-independent per-function compiled code slice for incremental caching.
+// Stores ONLY symbol-name relocations and function-local rodata (never global IDs).
+pub struct FnCodeSlice {
+    fn_name: str,
+    code: Bytes,
+    ro_strings: StrVec,
+    rel_off: Vec[i64],
+    rel_kind: Vec[i64],
+    rel_sym: StrVec,
+    rel_addend: Vec[i64],
+    callees: StrVec,
+}
+
+// Deterministically splice a `FnCodeSlice` (freshly compiled or cached) into `ElfImage`.
+pub fn elf_splice_fn_slice(mut img: ElfImage, sl: FnCodeSlice) {
+    var ri: i64 = 0
+    while ri < sl.ro_strings.len() {
+        let rname = str.concat(".Lfn_", str.concat(sl.fn_name, str.concat("_", str.from_i64(ri))))
+        let _rs = elf_add_rodata_cstr(mut img, rname, sl.ro_strings[ri])
+        ri += 1
+    }
+    while (img.text.len() & 15) != 0 {
+        a64_emit(mut img.text, a64_nop())
+    }
+    let base = img.text.len()
+    let _fsym = elf_sym_define(mut img, sl.fn_name, ELF_SEC_TEXT(), base)
+    img.text.push_bytes(sl.code)
+    var i: i64 = 0
+    while i < sl.rel_off.len() {
+        let sid = elf_sym_intern(mut img, sl.rel_sym[i])
+        elf_add_reloc(mut img, base + sl.rel_off[i], sl.rel_kind[i], sid, sl.rel_addend[i])
+        i += 1
+    }
 }
 
 // Emit standard Linux AArch64 `_start` at offset 0 of `.text`.

@@ -170,6 +170,29 @@ pub fn rt_os_unlink(cstr: i64) -> i64 {
     __tas_syscall3(35, -100, cstr, 0)
 }
 
+pub fn rt_os_mkdir(cstr: i64) -> i64 {
+    // SYS_mkdirat = 34, AT_FDCWD = -100, mode = 0755 (493)
+    __tas_syscall3(34, -100, cstr, 493)
+}
+
+pub fn rt_os_rename(old_cstr: i64, new_cstr: i64) -> i64 {
+    // SYS_renameat = 38, AT_FDCWD = -100
+    __tas_syscall4(38, -100, old_cstr, -100, new_cstr)
+}
+
+pub fn rt_os_stat_meta(cstr: i64, out_buf: i64) -> i64 {
+    // Linux AArch64 struct stat (128B): ino@8, size@48, mtim.tv_sec@88, mtim.tv_nsec@96
+    // SYS_newfstatat = 79, AT_FDCWD = -100, flags = 0
+    let st = __tas_alloca(128)
+    let rc = __tas_syscall4(79, -100, cstr, st, 0)
+    if rc != 0 { return rc }
+    __tas_store_i64(out_buf, __tas_load_i64(st + 48))
+    __tas_store_i64(out_buf + 8, __tas_load_i64(st + 88))
+    __tas_store_i64(out_buf + 16, __tas_load_i64(st + 96))
+    __tas_store_i64(out_buf + 24, __tas_load_i64(st + 8))
+    0
+}
+
 pub fn rt_os_exit(code: i64) {
     __tas_syscall1(94, code)
 }

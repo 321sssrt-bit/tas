@@ -156,6 +156,28 @@ pub fn rt_os_unlink(cstr: i64) -> i64 {
     __tas_syscall1(10, cstr)
 }
 
+pub fn rt_os_mkdir(cstr: i64) -> i64 {
+    // SYS_mkdir = 136, mode = 0755 (493)
+    __tas_syscall2(136, cstr, 493)
+}
+
+pub fn rt_os_rename(old_cstr: i64, new_cstr: i64) -> i64 {
+    // SYS_rename = 128
+    __tas_syscall2(128, old_cstr, new_cstr)
+}
+
+pub fn rt_os_stat_meta(cstr: i64, out_buf: i64) -> i64 {
+    // Darwin ARM64 struct stat64 (144B): ino@8, mtimespec@48/56, size@96, SYS_stat64 = 338
+    let st = __tas_alloca(160)
+    let rc = __tas_syscall2(338, cstr, st)
+    if rc != 0 { return rc }
+    __tas_store_i64(out_buf, __tas_load_i64(st + 96))
+    __tas_store_i64(out_buf + 8, __tas_load_i64(st + 48))
+    __tas_store_i64(out_buf + 16, __tas_load_i64(st + 56))
+    __tas_store_i64(out_buf + 24, __tas_load_i64(st + 8))
+    0
+}
+
 pub fn rt_os_exit(code: i64) {
     // SYS_exit = 1
     __tas_syscall1(1, code)

@@ -113,6 +113,7 @@ run_native_tests() {
     fi
     echo "  PASS  emitted native loop ELF executed under PATH=/nonexistent (rc=45)"
     bash tests/run_native_safety.sh "$STAGE2"
+    bash tests/run_dev_cache.sh "$STAGE2"
     echo "=== All native zero-toolchain tests PASSED ==="
 }
 
