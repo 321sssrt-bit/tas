@@ -1,0 +1,521 @@
+// Unit tests for VecU32, VecI32, std.simd, std.sort counting sorts, and BucketQueue.
+
+use std.vec32
+use std.simd
+use std.sort
+use std.heap
+
+test "VecU32 constructors, get/set, push/pop, fill, swap, clear, reserve, value clone" {
+    var empty = VecU32.new()
+    assert_eq(empty.len(), 0)
+    assert(empty.is_empty())
+    assert_eq(empty.pop(), 0)
+
+    var v = VecU32.with_capacity(0)
+    assert_eq(v.len(), 0)
+    v.reserve(8)
+    for i in 0..200 {
+        v.push(i * 1000003)
+    }
+    assert_eq(v.len(), 200)
+    assert(!v.is_empty())
+    assert_eq(v.get(0), 0)
+    assert_eq(v.get(1), 1000003)
+    assert_eq(v.get(199), 199 * 1000003)
+
+    // Exact unsigned 32-bit storage & upper-bit truncation
+    v.set(0, 0xFFFFFFFF)
+    v.set(1, 0x80000000)
+    v.set(2, 0x7FFFFFFF)
+    v.set(3, 0x10000002A) // truncates to 42
+    assert_eq(v.get(0), 4294967295)
+    assert_eq(v.get(1), 2147483648)
+    assert_eq(v.get(2), 2147483647)
+    assert_eq(v.get(3), 42)
+
+    v.swap(0, 3)
+    assert_eq(v.get(0), 42)
+    assert_eq(v.get(3), 4294967295)
+
+    // Value semantics: clone is independent
+    var copy = v
+    copy.set(0, 777)
+    assert_eq(v.get(0), 42)
+    assert_eq(copy.get(0), 777)
+    assert_eq(copy.pop(), 199 * 1000003)
+    assert_eq(copy.len(), 199)
+    assert_eq(v.len(), 200)
+
+    // clear + reuse
+    copy.clear()
+    assert(copy.is_empty())
+    copy.push(99)
+    assert_eq(copy.len(), 1)
+    assert_eq(copy.get(0), 99)
+
+    // zeroed & filled across NEON 64B / 16B / 4B tail lengths
+    let z = VecU32.zeroed(73)
+    assert_eq(z.len(), 73)
+    for i in 0..73 { assert_eq(z.get(i), 0) }
+    assert_eq(VecU32.zeroed(0).len(), 0)
+    assert_eq(VecU32.filled(0, 9).len(), 0)
+
+    var sizes = Vec.new()
+    sizes.push(1); sizes.push(3); sizes.push(4); sizes.push(15)
+    sizes.push(16); sizes.push(17); sizes.push(63); sizes.push(64); sizes.push(131)
+    for si in 0..sizes.len() {
+        let sz = sizes[si]
+        var f = VecU32.filled(sz, 0xDEADBEEF)
+        assert_eq(f.len(), sz)
+        for i in 0..sz { assert_eq(f.get(i), 3735928559) }
+        f.fill(0xCAFEBABE)
+        for i in 0..sz { assert_eq(f.get(i), 3405691582) }
+    }
+}
+
+test "VecI32 signed 32-bit sign-extension, push/pop, fill, swap, clone" {
+    var v = VecI32.filled(67, -1)
+    assert_eq(v.len(), 67)
+    for i in 0..67 { assert_eq(v.get(i), -1) }
+    v.set(0, -2147483648)
+    v.set(1, 2147483647)
+    v.set(2, -123456789)
+    v.set(3, 0)
+    assert_eq(v.get(0), -2147483648)
+    assert_eq(v.get(1), 2147483647)
+    assert_eq(v.get(2), -123456789)
+    assert_eq(v.get(3), 0)
+
+    v.push(-42)
+    v.push(0x80000000)
+    assert_eq(v.len(), 69)
+    assert_eq(v.pop(), -2147483648)
+    assert_eq(v.pop(), -42)
+    assert_eq(v.len(), 67)
+
+    var c = v
+    c.fill(-77)
+    assert_eq(v.get(0), -2147483648)
+    assert_eq(c.get(0), -77)
+    assert_eq(c.get(66), -77)
+    c.clear()
+    assert(c.is_empty())
+    assert_eq(c.pop(), 0)
+}
+
+test "std.simd vector arithmetic, bitwise, compare, select, slide, ext, shift, reductions" {
+    var a_buf = Bytes.zeroed(32)
+    var b_buf = Bytes.zeroed(32)
+    for i in 0..32 {
+        a_buf[i] = i + 1
+        b_buf[i] = 10 + (i % 7)
+    }
+
+    let va = std.simd.load_u8x16(a_buf, 0)
+    let vb = std.simd.load_u8x16(b_buf, 0)
+    let vc = std.simd.load_u8x16(a_buf, 16)
+
+    var out = Bytes.zeroed(32)
+    std.simd.store_u8x16(mut out, 0, std.simd.add_u8x16(va, vb))
+    for i in 0..16 {
+        assert_eq(out[i], (a_buf[i] + b_buf[i]) & 255)
+    }
+
+    std.simd.store_u8x16(mut out, 0, std.simd.sub_u8x16(va, vb))
+    for i in 0..16 {
+        assert_eq(out[i], (a_buf[i] - b_buf[i]) & 255)
+    }
+
+    std.simd.store_u8x16(mut out, 0, std.simd.qsub_u8x16(va, vb))
+    for i in 0..16 {
+        var exp = a_buf[i] - b_buf[i]
+        if exp < 0 { exp = 0 }
+        assert_eq(out[i], exp)
+    }
+
+    // Bitwise & select
+    let m = std.simd.cmpeq_u8x16(va, std.simd.splat_u8(5))
+    let mask_bits = std.simd.movemask_nibble(m)
+    assert(mask_bits != 0)
+    assert_eq(ushr(ctz(mask_bits), 2), 4) // a_buf[4] == 5
+
+    let sel = std.simd.select_v128(m, std.simd.splat_u8(99), va)
+    std.simd.store_u8x16(mut out, 0, sel)
+    for i in 0..16 {
+        if i == 4 { assert_eq(out[i], 99) } else { assert_eq(out[i], a_buf[i]) }
+    }
+
+    // and / or / xor / bic
+    let x1 = std.simd.splat_u8(0xAA)
+    let x2 = std.simd.splat_u8(0x0F)
+    std.simd.store_u8x16(mut out, 0, std.simd.and_v128(x1, x2))
+    assert_eq(out[0], 0x0A)
+    std.simd.store_u8x16(mut out, 0, std.simd.or_v128(x1, x2))
+    assert_eq(out[0], 0xAF)
+    std.simd.store_u8x16(mut out, 0, std.simd.xor_v128(x1, x2))
+    assert_eq(out[0], 0xA5)
+    std.simd.store_u8x16(mut out, 0, std.simd.bic_v128(x1, x2))
+    assert_eq(out[0], 0xA0)
+
+    // Comparisons: cmpgt_u8x16, cmpgt_i8x16, cmpge_i8x16, cmplt0_i8x16
+    let v_lo = std.simd.splat_u8(10)
+    let v_hi = std.simd.splat_u8(200)
+    std.simd.store_u8x16(mut out, 0, std.simd.cmpgt_u8x16(v_hi, v_lo))
+    assert_eq(out[0], 255)
+    std.simd.store_u8x16(mut out, 0, std.simd.cmpgt_i8x16(v_hi, v_lo))
+    assert_eq(out[0], 0) // 200 is -56 as signed i8 < 10
+    std.simd.store_u8x16(mut out, 0, std.simd.cmpge_i8x16(v_lo, v_lo))
+    assert_eq(out[0], 255)
+    std.simd.store_u8x16(mut out, 0, std.simd.cmplt0_i8x16(v_hi))
+    assert_eq(out[0], 255)
+    std.simd.store_u8x16(mut out, 0, std.simd.cmplt0_i8x16(v_lo))
+    assert_eq(out[0], 0)
+
+    // tbl1 lookup
+    let idx = std.simd.splat_u8(3)
+    std.simd.store_u8x16(mut out, 0, std.simd.tbl1_u8x16(va, idx))
+    assert_eq(out[0], 4)
+
+    // Sliding window: slide_left1, slide_right1, and ext_u8x16 for all imm 0..15
+    std.simd.store_u8x16(mut out, 0, std.simd.slide_left1_u8x16(va, vc))
+    assert_eq(out[0], 16)
+    for i in 1..16 { assert_eq(out[i], 16 + i) }
+
+    std.simd.store_u8x16(mut out, 0, std.simd.slide_right1_u8x16(va, vc))
+    for i in 0..15 { assert_eq(out[i], i + 2) }
+    assert_eq(out[15], 17)
+
+    for imm in 0..16 {
+        std.simd.store_u8x16(mut out, 0, std.simd.ext_u8x16(va, vc, imm))
+        for j in 0..16 {
+            assert_eq(out[j], a_buf[imm + j])
+        }
+    }
+
+    // Shifts 0..7
+    let vs = std.simd.splat_u8(0x35)
+    for sh in 0..8 {
+        std.simd.store_u8x16(mut out, 0, std.simd.shl_u8x16(vs, sh))
+        assert_eq(out[0], (0x35 << sh) & 255)
+        std.simd.store_u8x16(mut out, 0, std.simd.shr_u8x16(vs, sh))
+        assert_eq(out[0], ushr(0x35, sh))
+    }
+
+    // u32x4 and i64x2 ops & lane extraction
+    let u4a = std.simd.splat_u32(100)
+    let u4b = std.simd.splat_u32(30)
+    let u4s = std.simd.sub_u32x4(u4a, u4b)
+    let u4m = std.simd.umin_u32x4(u4s, std.simd.splat_u32(50))
+    std.simd.store_u8x16(mut out, 0, u4m)
+    assert_eq(out[0], 50)
+    assert_eq(out[4], 50)
+
+    let p = std.simd.from_i64x2(1234567890123, -9876543210)
+    assert_eq(std.simd.lo_i64(p), 1234567890123)
+    assert_eq(std.simd.hi_i64(p), -9876543210)
+    assert_eq(std.simd.extract_i64(p, 0), 1234567890123)
+    assert_eq(std.simd.extract_i64(p, 1), -9876543210)
+    assert_eq(std.simd.sum_i64x2(p), 1234567890123 - 9876543210)
+
+    let p2 = std.simd.add_i64x2(p, std.simd.splat_i64(10))
+    assert_eq(std.simd.lo_i64(p2), 1234567890133)
+    assert_eq(std.simd.hi_i64(p2), -9876543200)
+    let p3 = std.simd.sub_i64x2(p2, std.simd.splat_i64(10))
+    assert_eq(std.simd.lo_i64(p3), 1234567890123)
+
+    // Reductions (including max-byte 16*255 = 4080 > 255)
+    assert_eq(std.simd.sum_u8x16(va), 136) // 1+2+...+16
+    assert_eq(std.simd.sum_u8x16(std.simd.splat_u8(255)), 4080)
+    assert_eq(std.simd.max_u8x16(va), 16)
+    assert_eq(std.simd.max_u8x16(std.simd.splat_u8(255)), 255)
+
+    // load_str_u8x16
+    let s = "0123456789abcdefXYZ"
+    let sv = std.simd.load_str_u8x16(s, 3)
+    std.simd.store_u8x16(mut out, 0, sv)
+    assert_eq(out[0], 51)  // '3'
+    assert_eq(out[15], 90) // 'Z'
+}
+
+test "std.simd bulk Bytes find, count, sum, fill, copy, eq, xor/and/or/add slices" {
+    let empty = Bytes.new()
+    assert_eq(std.simd.bytes_find(empty, 0, 65), -1)
+    assert_eq(std.simd.bytes_count(empty, 65), 0)
+    assert_eq(std.simd.bytes_sum(empty), 0)
+    assert(std.simd.bytes_eq(empty, 0, empty, 0, 0))
+
+    // Cross accumulator flush & >255 sum boundaries
+    var big = Bytes.zeroed(4100)
+    std.simd.bytes_fill(mut big, 0, 4100, 255)
+    assert_eq(std.simd.bytes_sum(big), 4100 * 255)
+    std.simd.bytes_fill(mut big, 0, 4100, 42)
+    assert_eq(std.simd.bytes_count(big, 42), 4100)
+    assert_eq(std.simd.bytes_count(big, 43), 0)
+    assert_eq(std.simd.bytes_sum(big), 4100 * 42)
+
+    // bytes_find across 64B, 16B, and scalar tail boundaries
+    big[0] = 7
+    big[63] = 8
+    big[64] = 9
+    big[4095] = 10
+    big[4099] = 11
+    assert_eq(std.simd.bytes_find(big, 0, 7), 0)
+    assert_eq(std.simd.bytes_find(big, 1, 7), -1)
+    assert_eq(std.simd.bytes_find(big, 0, 8), 63)
+    assert_eq(std.simd.bytes_find(big, 0, 9), 64)
+    assert_eq(std.simd.bytes_find(big, 65, 10), 4095)
+    assert_eq(std.simd.bytes_find(big, 4096, 11), 4099)
+    assert_eq(std.simd.bytes_find(big, 4100, 11), -1)
+
+    // Subslice fill & eq
+    var a = Bytes.zeroed(100)
+    var b = Bytes.zeroed(100)
+    std.simd.bytes_fill(mut a, 5, 73, 0x5A)
+    std.simd.bytes_fill(mut b, 5, 73, 0x5A)
+    assert_eq(a[4], 0)
+    assert_eq(a[5], 0x5A)
+    assert_eq(a[77], 0x5A)
+    assert_eq(a[78], 0)
+    assert(std.simd.bytes_eq(a, 0, b, 0, 100))
+    b[77] = 0x5B
+    assert(!std.simd.bytes_eq(a, 0, b, 0, 100))
+    assert(std.simd.bytes_eq(a, 5, b, 5, 72))
+
+    // Overlapping bytes_copy (forward & backward)
+    var ov = Bytes.zeroed(80)
+    for i in 0..80 { ov[i] = i }
+    std.simd.bytes_copy(mut ov, 10, ov, 0, 40)
+    for i in 0..40 { assert_eq(ov[10 + i], i) }
+    std.simd.bytes_copy(mut ov, 0, ov, 10, 40)
+    for i in 0..40 { assert_eq(ov[i], i) }
+
+    // xor / and / or / add slices (length 85 exercises 64B + 16B + 5B tail)
+    var d = Bytes.zeroed(90)
+    var s = Bytes.zeroed(90)
+    for i in 0..90 {
+        d[i] = (i * 7 + 3) & 255
+        s[i] = (i * 13 + 11) & 255
+    }
+    var dx = d
+    std.simd.bytes_xor_slice(mut dx, 2, s, 3, 85)
+    for i in 0..85 { assert_eq(dx[2 + i], d[2 + i] ^ s[3 + i]) }
+    assert_eq(dx[0], d[0])
+    assert_eq(dx[87], d[87])
+
+    var da = d
+    std.simd.bytes_and_slice(mut da, 2, s, 3, 85)
+    for i in 0..85 { assert_eq(da[2 + i], d[2 + i] & s[3 + i]) }
+
+    var do_ = d
+    std.simd.bytes_or_slice(mut do_, 2, s, 3, 85)
+    for i in 0..85 { assert_eq(do_[2 + i], d[2 + i] | s[3 + i]) }
+
+    var dadd = d
+    std.simd.bytes_add_slice(mut dadd, 2, s, 3, 85)
+    for i in 0..85 { assert_eq(dadd[2 + i], (d[2 + i] + s[3 + i]) & 255) }
+}
+
+test "std.sort small-range i64 and stable counting sort APIs" {
+    // 1. std.sort.i64 12-bit fast path: negative & positive small ranges
+    var neg = Vec.with_capacity(600)
+    var st: i64 = 987654321
+    for i in 0..600 {
+        st = (st * 1664525 + 1013904223) & 4294967295
+        neg.push(-4096 + (st & 4095))
+    }
+    std.sort.i64(mut neg)
+    for i in 1..600 { assert(neg[i - 1] <= neg[i]) }
+
+    var hi_base = Vec.with_capacity(600)
+    for i in 0..600 {
+        st = (st * 1664525 + 1013904223) & 4294967295
+        hi_base.push(1048576 + (st & 4095))
+    }
+    std.sort.i64(mut hi_base)
+    for i in 1..600 { assert(hi_base[i - 1] <= hi_base[i]) }
+
+    // 2. std.sort.counting_by_key: 12-bit key at bit 32, verify EXACT stability!
+    var recs = Vec.with_capacity(1000) // cap == n -> zero-copy swap path
+    for i in 0..1000 {
+        st = (st * 1664525 + 1013904223) & 4294967295
+        let key = ushr(st, 20) & 4095
+        recs.push((key << 32) | i)
+    }
+    std.sort.counting_by_key(mut recs, 32, 4095)
+    for i in 1..1000 {
+        let k0 = ushr(recs[i - 1], 32) & 4095
+        let k1 = ushr(recs[i], 32) & 4095
+        assert(k0 <= k1)
+        if k0 == k1 {
+            // Stable: original index strictly increasing within equal keys
+            assert((recs[i - 1] & 4294967295) < (recs[i] & 4294967295))
+        }
+    }
+
+    // 16-bit key (heap histogram > 4096) & cap > n (memcpy path)
+    var recs16 = Vec.with_capacity(512)
+    for i in 0..300 {
+        st = (st * 1664525 + 1013904223) & 4294967295
+        let key = ushr(st, 16) & 65535
+        recs16.push((key << 32) | i)
+    }
+    std.sort.counting_by_key(mut recs16, 32, 65535)
+    for i in 1..300 {
+        let k0 = ushr(recs16[i - 1], 32) & 65535
+        let k1 = ushr(recs16[i], 32) & 65535
+        assert(k0 <= k1)
+        if k0 == k1 { assert((recs16[i - 1] & 4294967295) < (recs16[i] & 4294967295)) }
+    }
+
+    // 3. std.sort.counting_i64 & std.sort.counting_order
+    var vals = Vec.new()
+    var keys = Vec.new()
+    for i in 0..500 {
+        vals.push(1000 + i)
+        keys.push((i * 37) % 19)
+    }
+    let order = std.sort.counting_order(keys, 19)
+    assert_eq(order.len(), 500)
+    std.sort.counting_i64(mut vals, keys, 19)
+    for i in 0..500 {
+        assert_eq(vals[i], 1000 + order[i])
+        if i > 0 {
+            let k0 = keys[order[i - 1]]
+            let k1 = keys[order[i]]
+            assert(k0 <= k1)
+            if k0 == k1 { assert(order[i - 1] < order[i]) }
+        }
+    }
+
+    // Edge sizes 0 and 1
+    var e0 = Vec.new()
+    std.sort.counting_by_key(mut e0, 0, 255)
+    std.sort.counting_i64(mut e0, e0, 0)
+    assert_eq(std.sort.counting_order(e0, 0).len(), 0)
+    var e1 = Vec.new()
+    e1.push(7)
+    var k1 = Vec.new()
+    k1.push(3)
+    std.sort.counting_i64(mut e1, k1, 5)
+    assert_eq(e1[0], 7)
+    let o1 = std.sort.counting_order(k1, 5)
+    assert_eq(o1.len(), 1)
+    assert_eq(o1[0], 0)
+}
+
+test "BucketQueue wrap-around, free-list reuse, clone, and Dijkstra vs BinaryHeap" {
+    // 1. Single-word ring (max_delta=63 -> 64 slots, wmask=0) wrap-around & non-zero start
+    var q = BucketQueue.new(63)
+    assert(q.is_empty())
+    assert_eq(q.pop(), -1)
+    assert_eq(q.max_delta(), 63)
+
+    q.push(60, 100)
+    q.push(65, 200)
+    q.push(123, 300) // delta = 63 (exact max_delta boundary!)
+    assert_eq(q.len(), 3)
+    assert_eq(q.pop(), 100)
+    assert_eq(q.last_dist(), 60)
+    assert_eq(q.pop(), 200)
+    assert_eq(q.last_dist(), 65)
+    assert_eq(q.pop(), 300)
+    assert_eq(q.last_dist(), 123)
+    assert(q.is_empty())
+
+    // After draining empty, can restart at a lower non-negative distance
+    q.push(5, 77)
+    assert_eq(q.pop(), 77)
+    assert_eq(q.last_dist(), 5)
+
+    // 2. Multi-word ring (max_delta=300 -> 512 slots) with free-list recycling & clone
+    var qm = BucketQueue.with_capacity(300, 32)
+    var d: i64 = 0
+    for step in 0..2000 {
+        qm.push(d + (step % 301), step)
+        if qm.len() > 20 {
+            let _v = qm.pop()
+            assert(qm.last_dist() >= d)
+            d = qm.last_dist()
+        }
+    }
+    var qclone = qm
+    var prev_d = d
+    while !qm.is_empty() {
+        let v1 = qm.pop()
+        let v2 = qclone.pop()
+        assert_eq(v1, v2)
+        assert_eq(qm.last_dist(), qclone.last_dist())
+        assert(qm.last_dist() >= prev_d)
+        prev_d = qm.last_dist()
+    }
+    assert(qclone.is_empty())
+
+    // 3. Exact Dijkstra cross-check against BinaryHeap on 200-node weighted graph
+    let n: i64 = 200
+    var to_arr = VecU32.with_capacity(n * 5)
+    var w_arr = VecU32.with_capacity(n * 5)
+    var st: i64 = 424242
+    for i in 0..n {
+        for j in 0..4 {
+            st = (st * 1664525 + 1013904223) & 4294967295
+            let dst = st % n
+            st = (st * 1664525 + 1013904223) & 4294967295
+            let w = 1 + ushr(st, 24) // 1..256
+            to_arr.push(dst)
+            w_arr.push(w)
+        }
+        to_arr.push(if i + 1 == n { 0 } else { i + 1 })
+        w_arr.push(200)
+    }
+
+    // Reference: BinaryHeap
+    let inf: i64 = 1000000000
+    var ref_d = VecU32.filled(n, inf)
+    ref_d.set(0, 0)
+    var bh = BinaryHeap.with_capacity(n * 2)
+    bh.push(0)
+    while bh.len() > 0 {
+        let p = 0 - bh.pop()
+        let far = p >> 20
+        let u = p & 0xFFFFF
+        if far > ref_d.get(u) { continue }
+        let base = u * 5
+        for j in 0..5 {
+            let v = to_arr.get(base + j)
+            let nd = far + w_arr.get(base + j)
+            if nd < ref_d.get(v) {
+                ref_d.set(v, nd)
+                bh.push(0 - ((nd << 20) | v))
+            }
+        }
+    }
+
+    // Dial's BucketQueue
+    var dial_d = VecU32.filled(n, inf)
+    dial_d.set(0, 0)
+    var bq = BucketQueue.with_capacity(256, n)
+    bq.push(0, 0)
+    while !bq.is_empty() {
+        let u = bq.pop()
+        let far = bq.last_dist()
+        if far > dial_d.get(u) { continue }
+        let base = u * 5
+        for j in 0..5 {
+            let v = to_arr.get(base + j)
+            let nd = far + w_arr.get(base + j)
+            if nd < dial_d.get(v) {
+                dial_d.set(v, nd)
+                bq.push(nd, v)
+            }
+        }
+    }
+
+    for i in 0..n {
+        assert_eq(dial_d.get(i), ref_d.get(i))
+    }
+    bq.clear()
+    assert(bq.is_empty())
+    bq.push(10, 1)
+    assert_eq(bq.pop(), 1)
+    assert_eq(bq.last_dist(), 10)
+}

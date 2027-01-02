@@ -190,6 +190,8 @@ pub fn par_parse_type_fwd(mut p: Parser, mut prog: AstProgram) -> ParsedType {
     if str.eq(name, "RtBinaryHeap") { prog.std_modules.insert("heap", 1) }
     if str.eq(name, "Date") { prog.std_modules.insert("date_type", 1) }
     if str.eq(name, "Rng") { prog.std_modules.insert("rng_type", 1) }
+    if str.eq(name, "VecU32") || str.eq(name, "VecI32") { prog.std_modules.insert("vec32_type", 1) }
+    if str.eq(name, "BucketQueue") { prog.std_modules.insert("heap_type", 1) }
     let sid = ast_find_struct(prog, name)
     if sid >= 0 { return ParsedType { kind: AST_TY_STRUCT(), id: sid } }
     let eid = ast_find_enum(prog, name)
@@ -356,6 +358,8 @@ pub fn par_parse_primary(mut p: Parser, mut prog: AstProgram) -> i64 {
         let name = par_text(p)
         if str.eq(name, "HashMap") || str.eq(name, "RtHashMap") { prog.std_modules.insert("map", 1) }
         if str.eq(name, "BinaryHeap") || str.eq(name, "RtBinaryHeap") { prog.std_modules.insert("heap", 1) }
+        if str.eq(name, "VecU32") || str.eq(name, "VecI32") { prog.std_modules.insert("vec32_type", 1) }
+        if str.eq(name, "BucketQueue") { prog.std_modules.insert("heap_type", 1) }
         // Generic static constructor type: `Vec[f64].zeroed(5)`, `Vec[i64].with_capacity(n)`, `Vec[str].new()`
         if str.eq(name, "Vec") && par_peek_kind(p, 1) == TOK_LBRACKET() {
             par_advance(mut p) // consume 'Vec'
@@ -1616,7 +1620,16 @@ fn par_parse_fn_common(mut p: Parser, mut prog: AstProgram, is_pub: i64, impl_tn
 fn par_stdlib_required(prog: AstProgram, rel: str) -> bool {
     if str.eq(rel, "rt_struct_vec.tas") { return prog.std_modules.has("struct_vec") }
     if str.eq(rel, "std_map.tas") { return prog.std_modules.has("map") }
-    if str.eq(rel, "std_heap.tas") { return prog.std_modules.has("heap") }
+    if str.eq(rel, "std_heap.tas") {
+        return prog.std_modules.has("heap") || (prog.std_modules.has("heap_type") &&
+               !prog.struct_map.has("BucketQueue") && !prog.enum_map.has("BucketQueue"))
+    }
+    if str.eq(rel, "std_vec32.tas") {
+        return prog.std_modules.has("vec32") || (prog.std_modules.has("vec32_type") &&
+               !prog.struct_map.has("VecU32") && !prog.struct_map.has("VecI32") &&
+               !prog.enum_map.has("VecU32") && !prog.enum_map.has("VecI32"))
+    }
+    if str.eq(rel, "std_simd.tas") { return prog.std_modules.has("simd") }
     if str.eq(rel, "std_sha256.tas") { return prog.std_modules.has("crypto") }
     if str.eq(rel, "std_base64.tas") { return prog.std_modules.has("encoding") }
     if str.eq(rel, "std_crc32c.tas") { return prog.std_modules.has("hash") }
@@ -1686,6 +1699,15 @@ fn par_parse_source(src: str, file_path: str, mut prog: AstProgram, mut loaded_f
                     if umbrella && str.eq(rel, "std_date.tas") &&
                        (prog.struct_map.has("Date") || prog.enum_map.has("Date")) {
                         return "std.date conflicts with an existing Date type"
+                    }
+                    if umbrella && str.eq(rel, "std_vec32.tas") &&
+                       (prog.struct_map.has("VecU32") || prog.enum_map.has("VecU32") ||
+                        prog.struct_map.has("VecI32") || prog.enum_map.has("VecI32")) {
+                        return "std.vec32 conflicts with an existing VecU32 or VecI32 type"
+                    }
+                    if umbrella && str.eq(rel, "std_heap.tas") &&
+                       (prog.struct_map.has("BucketQueue") || prog.enum_map.has("BucketQueue")) {
+                        return "std.heap conflicts with an existing BucketQueue type"
                     }
                     loaded_files.insert(full, 1)
                     if !std.io.file_exists(full) {

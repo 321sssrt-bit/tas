@@ -1,0 +1,276 @@
+// TAS Standard Library — Compact 32-bit Contiguous Vectors (`VecU32`, `VecI32`)
+//
+// 4 bytes/element contiguous storage backed by owned `Bytes` (automatic value-clone
+// and scope-exit drop, zero leaks). Hot `get`/`set` are single-block leaf functions
+// using `__tas_bounds` + `__tas_load_u32`/`__tas_store_u32`, which leaf-inline and
+// fold directly to ARM64 `LOAD32_IDX`/`STORE32_IDX` (`ldr/str w, [base, idx, lsl #2]`).
+
+use "rt_alloc.tas"
+use "rt_vec_bytes.tas"
+
+pub struct VecU32 {
+    buf: Bytes,
+    len: i64,
+}
+
+pub struct VecI32 {
+    buf: Bytes,
+    len: i64,
+}
+
+fn vec32_fill_raw(ptr: i64, n: i64, val: i64) {
+    if n <= 0 || ptr == 0 { return }
+    let end = ptr + (n << 2)
+    var p = ptr
+    let end64 = end - 64
+    if p <= end64 {
+        let v = __tas_vdup_4s(val)
+        while p <= end64 {
+            __tas_vstore(p, v)
+            __tas_vstore(p + 16, v)
+            __tas_vstore(p + 32, v)
+            __tas_vstore(p + 48, v)
+            p += 64
+        }
+    }
+    let end16 = end - 16
+    if p <= end16 {
+        let v = __tas_vdup_4s(val)
+        while p <= end16 {
+            __tas_vstore(p, v)
+            p += 16
+        }
+    }
+    while p < end {
+        __tas_store_u32(p, val)
+        p += 4
+    }
+}
+
+impl VecU32 {
+    pub fn new() -> VecU32 {
+        VecU32 { buf: Bytes.new(), len: 0 }
+    }
+
+    pub fn with_capacity(cap: i64) -> VecU32 {
+        if cap < 0 || cap > (1 << 56) { __tas_trap_oom() }
+        if cap == 0 { return VecU32 { buf: Bytes.new(), len: 0 } }
+        VecU32 { buf: Bytes.with_capacity(cap << 2), len: 0 }
+    }
+
+    pub fn zeroed(n: i64) -> VecU32 {
+        if n < 0 || n > (1 << 56) { __tas_trap_oom() }
+        if n == 0 { return VecU32 { buf: Bytes.new(), len: 0 } }
+        VecU32 { buf: Bytes.zeroed(n << 2), len: n }
+    }
+
+    pub fn filled(n: i64, val: i64) -> VecU32 {
+        if n < 0 || n > (1 << 56) { __tas_trap_oom() }
+        if n == 0 { return VecU32 { buf: Bytes.new(), len: 0 } }
+        var b = Bytes.with_capacity(n << 2)
+        let hdr = __tas_addr_of(b)
+        let ptr = __tas_load_i64(hdr)
+        __tas_store_i64(hdr + 8, n << 2)
+        vec32_fill_raw(ptr, n, val)
+        VecU32 { buf: b, len: n }
+    }
+
+    pub fn len(self) -> i64 {
+        self.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(self, idx: i64) -> i64 {
+        __tas_bounds(idx, self.len)
+        __tas_load_u32(__tas_load_i64(__tas_addr_of(self.buf)) + (idx << 2))
+    }
+
+    pub fn set(mut self, idx: i64, val: i64) {
+        __tas_bounds(idx, self.len)
+        __tas_store_u32(__tas_load_i64(__tas_addr_of(self.buf)) + (idx << 2), val)
+    }
+
+    pub fn push(mut self, val: i64) {
+        let hdr = __tas_addr_of(self.buf)
+        let blen = __tas_load_i64(hdr + 8)
+        let bcap = __tas_load_i64(hdr + 16)
+        if blen + 4 > bcap {
+            self.buf.push_u32_le(val)
+            self.len += 1
+            return
+        }
+        __tas_store_u32(__tas_load_i64(hdr) + blen, val)
+        __tas_store_i64(hdr + 8, blen + 4)
+        self.len += 1
+    }
+
+    pub fn pop(mut self) -> i64 {
+        if self.len <= 0 { return 0 }
+        let nl = self.len - 1
+        self.len = nl
+        let hdr = __tas_addr_of(self.buf)
+        let nblen = nl << 2
+        __tas_store_i64(hdr + 8, nblen)
+        __tas_load_u32(__tas_load_i64(hdr) + nblen)
+    }
+
+    pub fn clear(mut self) {
+        self.len = 0
+        __tas_store_i64(__tas_addr_of(self.buf) + 8, 0)
+    }
+
+    pub fn reserve(mut self, need: i64) {
+        if need < 0 || need > (1 << 56) { __tas_trap_oom() }
+        let need_bytes = need << 2
+        let hdr = __tas_addr_of(self.buf)
+        if ugt(need_bytes, __tas_load_i64(hdr + 16)) {
+            var nc = __tas_load_i64(hdr + 16)
+            if nc <= 0 { nc = 64 }
+            while nc < need_bytes {
+                if nc > (1 << 57) {
+                    nc = need_bytes
+                    break
+                }
+                nc = nc << 1
+            }
+            let nd = __tas_realloc(__tas_load_i64(hdr), nc)
+            __tas_store_i64(hdr, nd)
+            __tas_store_i64(hdr + 16, nc)
+        }
+    }
+
+    pub fn fill(mut self, val: i64) {
+        if self.len <= 0 { return }
+        vec32_fill_raw(__tas_load_i64(__tas_addr_of(self.buf)), self.len, val)
+    }
+
+    pub fn swap(mut self, i: i64, j: i64) {
+        __tas_bounds(i, self.len)
+        __tas_bounds(j, self.len)
+        let data = __tas_load_i64(__tas_addr_of(self.buf))
+        let pi = data + (i << 2)
+        let pj = data + (j << 2)
+        let vi = __tas_load_u32(pi)
+        let vj = __tas_load_u32(pj)
+        __tas_store_u32(pi, vj)
+        __tas_store_u32(pj, vi)
+    }
+}
+
+impl VecI32 {
+    pub fn new() -> VecI32 {
+        VecI32 { buf: Bytes.new(), len: 0 }
+    }
+
+    pub fn with_capacity(cap: i64) -> VecI32 {
+        if cap < 0 || cap > (1 << 56) { __tas_trap_oom() }
+        if cap == 0 { return VecI32 { buf: Bytes.new(), len: 0 } }
+        VecI32 { buf: Bytes.with_capacity(cap << 2), len: 0 }
+    }
+
+    pub fn zeroed(n: i64) -> VecI32 {
+        if n < 0 || n > (1 << 56) { __tas_trap_oom() }
+        if n == 0 { return VecI32 { buf: Bytes.new(), len: 0 } }
+        VecI32 { buf: Bytes.zeroed(n << 2), len: n }
+    }
+
+    pub fn filled(n: i64, val: i64) -> VecI32 {
+        if n < 0 || n > (1 << 56) { __tas_trap_oom() }
+        if n == 0 { return VecI32 { buf: Bytes.new(), len: 0 } }
+        var b = Bytes.with_capacity(n << 2)
+        let hdr = __tas_addr_of(b)
+        let ptr = __tas_load_i64(hdr)
+        __tas_store_i64(hdr + 8, n << 2)
+        vec32_fill_raw(ptr, n, val)
+        VecI32 { buf: b, len: n }
+    }
+
+    pub fn len(self) -> i64 {
+        self.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(self, idx: i64) -> i64 {
+        __tas_bounds(idx, self.len)
+        let u = __tas_load_u32(__tas_load_i64(__tas_addr_of(self.buf)) + (idx << 2))
+        (u << 32) >> 32
+    }
+
+    pub fn set(mut self, idx: i64, val: i64) {
+        __tas_bounds(idx, self.len)
+        __tas_store_u32(__tas_load_i64(__tas_addr_of(self.buf)) + (idx << 2), val)
+    }
+
+    pub fn push(mut self, val: i64) {
+        let hdr = __tas_addr_of(self.buf)
+        let blen = __tas_load_i64(hdr + 8)
+        let bcap = __tas_load_i64(hdr + 16)
+        if blen + 4 > bcap {
+            self.buf.push_u32_le(val)
+            self.len += 1
+            return
+        }
+        __tas_store_u32(__tas_load_i64(hdr) + blen, val)
+        __tas_store_i64(hdr + 8, blen + 4)
+        self.len += 1
+    }
+
+    pub fn pop(mut self) -> i64 {
+        if self.len <= 0 { return 0 }
+        let nl = self.len - 1
+        self.len = nl
+        let hdr = __tas_addr_of(self.buf)
+        let nblen = nl << 2
+        __tas_store_i64(hdr + 8, nblen)
+        let u = __tas_load_u32(__tas_load_i64(hdr) + nblen)
+        (u << 32) >> 32
+    }
+
+    pub fn clear(mut self) {
+        self.len = 0
+        __tas_store_i64(__tas_addr_of(self.buf) + 8, 0)
+    }
+
+    pub fn reserve(mut self, need: i64) {
+        if need < 0 || need > (1 << 56) { __tas_trap_oom() }
+        let need_bytes = need << 2
+        let hdr = __tas_addr_of(self.buf)
+        if ugt(need_bytes, __tas_load_i64(hdr + 16)) {
+            var nc = __tas_load_i64(hdr + 16)
+            if nc <= 0 { nc = 64 }
+            while nc < need_bytes {
+                if nc > (1 << 57) {
+                    nc = need_bytes
+                    break
+                }
+                nc = nc << 1
+            }
+            let nd = __tas_realloc(__tas_load_i64(hdr), nc)
+            __tas_store_i64(hdr, nd)
+            __tas_store_i64(hdr + 16, nc)
+        }
+    }
+
+    pub fn fill(mut self, val: i64) {
+        if self.len <= 0 { return }
+        vec32_fill_raw(__tas_load_i64(__tas_addr_of(self.buf)), self.len, val)
+    }
+
+    pub fn swap(mut self, i: i64, j: i64) {
+        __tas_bounds(i, self.len)
+        __tas_bounds(j, self.len)
+        let data = __tas_load_i64(__tas_addr_of(self.buf))
+        let pi = data + (i << 2)
+        let pj = data + (j << 2)
+        let vi = __tas_load_u32(pi)
+        let vj = __tas_load_u32(pj)
+        __tas_store_u32(pi, vj)
+        __tas_store_u32(pj, vi)
+    }
+}

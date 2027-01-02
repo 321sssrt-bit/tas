@@ -513,6 +513,11 @@ pub fn __tas_sort_i64(mut v: RtVec) {
     }
     if diff == 0 { return }
 
+    if ushr(diff, 12) == 0 && n >= 256 {
+        sort_counting_12bit(a, n, first & (4095 ^ -1))
+        return
+    }
+
     if ushr(diff, 31) == 0 && n > 65536 {
         sort_ips4o_128_31bit(a, n)
         return
@@ -527,4 +532,265 @@ pub fn __tas_sort_i64(mut v: RtVec) {
     let scratch = __tas_alloc(scap << 3)
     sort_msd_i64(a, n, top_byte, scratch, scap)
     __tas_free(scratch)
+}
+
+fn sort_counting_12bit(a: i64, n: i64, base: i64) {
+    let cnt = __tas_alloca(16384) // 4096 x u32 (16 KiB, L1-resident)
+    __tas_memzero(cnt, 16384)
+    var pa = a
+    let a_end = a + (n << 3)
+    let a_end16 = a_end - 16
+    while pa <= a_end16 {
+        let p0 = cnt + ((__tas_load_i64(pa) & 4095) << 2)
+        __tas_store_u32(p0, __tas_load_u32(p0) + 1)
+        let p1 = cnt + ((__tas_load_i64(pa + 8) & 4095) << 2)
+        __tas_store_u32(p1, __tas_load_u32(p1) + 1)
+        pa += 16
+    }
+    while pa < a_end {
+        let p = cnt + ((__tas_load_i64(pa) & 4095) << 2)
+        __tas_store_u32(p, __tas_load_u32(p) + 1)
+        pa += 8
+    }
+    var out = a
+    var k: i64 = 0
+    while k < 4096 {
+        var c = __tas_load_u32(cnt + (k << 2))
+        if c != 0 {
+            let val = base | k
+            while c >= 4 {
+                __tas_store_i64(out, val)
+                __tas_store_i64(out + 8, val)
+                __tas_store_i64(out + 16, val)
+                __tas_store_i64(out + 24, val)
+                out += 32
+                c -= 4
+            }
+            while c > 0 {
+                __tas_store_i64(out, val)
+                out += 8
+                c -= 1
+            }
+        }
+        k += 1
+    }
+}
+
+// ---- General-Purpose Stable Counting Sort APIs (`std.sort.*`) ----
+
+fn sort_prefix_u32(cnt: i64, nb: i64) {
+    var sum: i64 = 0
+    var p = cnt
+    let end = cnt + (nb << 2)
+    let end8 = end - 8
+    while p <= end8 {
+        let c0 = __tas_load_u32(p)
+        __tas_store_u32(p, sum)
+        sum += c0
+        let c1 = __tas_load_u32(p + 4)
+        __tas_store_u32(p + 4, sum)
+        sum += c1
+        p += 8
+    }
+    while p < end {
+        let c = __tas_load_u32(p)
+        __tas_store_u32(p, sum)
+        sum += c
+        p += 4
+    }
+}
+
+// Stable counting sort of packed i64 records in `vals` by key `ushr(v, key_shift) & key_mask`.
+// Supports arbitrary shifts 0..63 and masks 0..(2^24 - 1) (e.g. 12-bit: mask=4095, 16-bit: mask=65535).
+pub fn std_sort_counting_by_key(mut vals: Vec[i64], key_shift: i64, key_mask: i64) {
+    if key_shift < 0 || key_shift > 63 || key_mask < 0 || key_mask >= (1 << 24) {
+        __tas_trap_bounds()
+    }
+    let n = vals.len()
+    if n <= 1 || key_mask == 0 { return }
+    if n > 0x7FFFFFFF { __tas_trap_oom() }
+    let nb = key_mask + 1
+    let stack_cnt = __tas_alloca(16384)
+    var cnt = stack_cnt
+    var heap_cnt = false
+    if nb <= 4096 {
+        __tas_memzero(cnt, nb << 2)
+    } else {
+        cnt = __tas_alloc_zeroed(nb << 2)
+        heap_cnt = true
+    }
+
+    let hdr = __tas_addr_of(vals)
+    let data = __tas_load_i64(hdr)
+    let cap = __tas_load_i64(hdr + 16)
+    let end = data + (n << 3)
+    let end16 = end - 16
+    var p = data
+    while p <= end16 {
+        let k0 = ushr(__tas_load_i64(p), key_shift) & key_mask
+        let cp0 = cnt + (k0 << 2)
+        __tas_store_u32(cp0, __tas_load_u32(cp0) + 1)
+        let k1 = ushr(__tas_load_i64(p + 8), key_shift) & key_mask
+        let cp1 = cnt + (k1 << 2)
+        __tas_store_u32(cp1, __tas_load_u32(cp1) + 1)
+        p += 16
+    }
+    while p < end {
+        let k = ushr(__tas_load_i64(p), key_shift) & key_mask
+        let cp = cnt + (k << 2)
+        __tas_store_u32(cp, __tas_load_u32(cp) + 1)
+        p += 8
+    }
+
+    sort_prefix_u32(cnt, nb)
+
+    let tmp = __tas_alloc(n << 3)
+    p = data
+    while p <= end16 {
+        let v0 = __tas_load_i64(p)
+        let v1 = __tas_load_i64(p + 8)
+        let cp0 = cnt + ((ushr(v0, key_shift) & key_mask) << 2)
+        let pos0 = __tas_load_u32(cp0)
+        __tas_store_u32(cp0, pos0 + 1)
+        __tas_store_i64(tmp + (pos0 << 3), v0)
+        let cp1 = cnt + ((ushr(v1, key_shift) & key_mask) << 2)
+        let pos1 = __tas_load_u32(cp1)
+        __tas_store_u32(cp1, pos1 + 1)
+        __tas_store_i64(tmp + (pos1 << 3), v1)
+        p += 16
+    }
+    while p < end {
+        let v = __tas_load_i64(p)
+        let cp = cnt + ((ushr(v, key_shift) & key_mask) << 2)
+        let pos = __tas_load_u32(cp)
+        __tas_store_u32(cp, pos + 1)
+        __tas_store_i64(tmp + (pos << 3), v)
+        p += 8
+    }
+
+    if heap_cnt { __tas_free(cnt) }
+    if cap == n {
+        __tas_free(data)
+        __tas_store_i64(hdr, tmp)
+        __tas_store_i64(hdr + 16, n)
+    } else {
+        __tas_memcpy(data, tmp, n << 3)
+        __tas_free(tmp)
+    }
+}
+
+// Stable counting sort of `vals` in-place by parallel integer keys `0 <= keys[i] < key_bound`.
+pub fn std_sort_counting_i64(mut vals: Vec[i64], keys: Vec[i64], key_bound: i64) {
+    let n = vals.len()
+    if n != keys.len() || key_bound < 0 || key_bound > (1 << 24) {
+        __tas_trap_bounds()
+    }
+    if n == 0 { return }
+    if key_bound == 0 { __tas_trap_bounds() }
+    let khdr = __tas_addr_of(keys)
+    let kdata = __tas_load_i64(khdr)
+    if n == 1 {
+        __tas_bounds(__tas_load_i64(kdata), key_bound)
+        return
+    }
+    if n > 0x7FFFFFFF { __tas_trap_oom() }
+
+    let stack_cnt = __tas_alloca(16384)
+    var cnt = stack_cnt
+    var heap_cnt = false
+    if key_bound <= 4096 {
+        __tas_memzero(cnt, key_bound << 2)
+    } else {
+        cnt = __tas_alloc_zeroed(key_bound << 2)
+        heap_cnt = true
+    }
+
+    var i: i64 = 0
+    while i < n {
+        let k = __tas_load_i64(kdata + (i << 3))
+        __tas_bounds(k, key_bound)
+        let cp = cnt + (k << 2)
+        __tas_store_u32(cp, __tas_load_u32(cp) + 1)
+        i += 1
+    }
+
+    sort_prefix_u32(cnt, key_bound)
+
+    let vhdr = __tas_addr_of(vals)
+    let vdata = __tas_load_i64(vhdr)
+    let vcap = __tas_load_i64(vhdr + 16)
+    let tmp = __tas_alloc(n << 3)
+    i = 0
+    while i < n {
+        let k = __tas_load_i64(kdata + (i << 3))
+        let cp = cnt + (k << 2)
+        let pos = __tas_load_u32(cp)
+        __tas_store_u32(cp, pos + 1)
+        __tas_store_i64(tmp + (pos << 3), __tas_load_i64(vdata + (i << 3)))
+        i += 1
+    }
+
+    if heap_cnt { __tas_free(cnt) }
+    if vcap == n && vdata != kdata {
+        __tas_free(vdata)
+        __tas_store_i64(vhdr, tmp)
+        __tas_store_i64(vhdr + 16, n)
+    } else {
+        __tas_memcpy(vdata, tmp, n << 3)
+        __tas_free(tmp)
+    }
+}
+
+// Returns stable index permutation `order` (length `keys.len()`) sorted by `0 <= keys[i] < key_bound`.
+pub fn std_sort_counting_order(keys: Vec[i64], key_bound: i64) -> Vec[i64] {
+    let n = keys.len()
+    if key_bound < 0 || key_bound > (1 << 24) { __tas_trap_bounds() }
+    if n == 0 { return Vec.new() }
+    if key_bound == 0 { __tas_trap_bounds() }
+    let kdata = __tas_load_i64(__tas_addr_of(keys))
+    if n == 1 {
+        __tas_bounds(__tas_load_i64(kdata), key_bound)
+        var single = Vec.with_capacity(1)
+        single.push(0)
+        return single
+    }
+    if n > 0x7FFFFFFF { __tas_trap_oom() }
+
+    let stack_cnt = __tas_alloca(16384)
+    var cnt = stack_cnt
+    var heap_cnt = false
+    if key_bound <= 4096 {
+        __tas_memzero(cnt, key_bound << 2)
+    } else {
+        cnt = __tas_alloc_zeroed(key_bound << 2)
+        heap_cnt = true
+    }
+
+    var i: i64 = 0
+    while i < n {
+        let k = __tas_load_i64(kdata + (i << 3))
+        __tas_bounds(k, key_bound)
+        let cp = cnt + (k << 2)
+        __tas_store_u32(cp, __tas_load_u32(cp) + 1)
+        i += 1
+    }
+
+    sort_prefix_u32(cnt, key_bound)
+
+    var out = Vec.with_capacity(n)
+    let ohdr = __tas_addr_of(out)
+    let odata = __tas_load_i64(ohdr)
+    __tas_store_i64(ohdr + 8, n)
+    i = 0
+    while i < n {
+        let k = __tas_load_i64(kdata + (i << 3))
+        let cp = cnt + (k << 2)
+        let pos = __tas_load_u32(cp)
+        __tas_store_u32(cp, pos + 1)
+        __tas_store_i64(odata + (pos << 3), i)
+        i += 1
+    }
+
+    if heap_cnt { __tas_free(cnt) }
+    out
 }
