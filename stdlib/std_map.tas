@@ -376,3 +376,244 @@ pub fn __tas_map_values(m: RtHashMap) -> RtVec {
     }
     out
 }
+
+// ---- High-Frequency std.map.* Primitives (Single-Probe Add & Fast Entry Iteration) ----
+
+fn map_rehash_hdr(hdr: i64, new_ng: i64) {
+    var nm = __tas_map_new()
+    map_alloc(mut nm, new_ng)
+    let old_ng = __tas_load_i64(hdr + 16)
+    let old_cap = old_ng << 4
+    let old_ctrl = __tas_load_i64(hdr)
+    let old_slots = __tas_load_i64(hdr + 8)
+    let new_ctrl = nm.ctrl
+    let new_slots = nm.slots
+    let v80 = __tas_vdup_16b(0x80)
+    var i: i64 = 0
+    while i < old_cap {
+        if (__tas_load_u8(old_ctrl + i) & 0x80) == 0 {
+            let sp = old_slots + (i << 4)
+            let k = __tas_load_i64(sp)
+            let v = __tas_load_i64(sp + 8)
+            let h = k * 0xBF58476D1CE4E5B9
+            let h2 = (h ^ ushr(h, 32)) & 0x7F
+            var g = umulh(h, new_ng)
+            while true {
+                let gv = __tas_vload(new_ctrl + (g << 4))
+                let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
+                if em != 0 {
+                    let tz = ctz(em)
+                    let idx = (g << 4) + ushr(tz, 2)
+                    __tas_store_u8(new_ctrl + idx, h2)
+                    let dsp = new_slots + (g << 8) + (tz << 2)
+                    __tas_store_i64(dsp, k)
+                    __tas_store_i64(dsp + 8, v)
+                    nm.len += 1
+                    nm.growth_left -= 1
+                    break
+                }
+                g += 1
+                if g == new_ng { g = 0 }
+            }
+        }
+        i += 1
+    }
+    if old_ctrl != 0 { __tas_free(old_ctrl) }
+    __tas_store_i64(hdr, nm.ctrl)
+    __tas_store_i64(hdr + 8, nm.slots)
+    __tas_store_i64(hdr + 16, nm.num_groups)
+    __tas_store_i64(hdr + 24, nm.len)
+    __tas_store_i64(hdr + 32, nm.growth_left)
+}
+
+fn map_add_rehash(mut m: HashMap, k: i64, delta: i64) -> i64 {
+    let hdr = __tas_addr_of(m)
+    let cur_ng = __tas_load_i64(hdr + 16)
+    let cur_len = __tas_load_i64(hdr + 24)
+    let cap = cur_ng << 4
+    var ng: i64 = 2
+    if cur_ng != 0 {
+        if (cur_len << 1) < cap { ng = cur_ng } else { ng = cur_ng << 1 }
+    }
+    map_rehash_hdr(hdr, ng)
+    std_map_add(mut m, k, delta)
+}
+
+fn map_add_probe(mut m: HashMap, k: i64, delta: i64, g0: i64, h2: i64, fa0: i64) -> i64 {
+    let hdr = __tas_addr_of(m)
+    let ng = __tas_load_i64(hdr + 16)
+    let ctrl = __tas_load_i64(hdr)
+    let slots = __tas_load_i64(hdr + 8)
+    let vh2 = __tas_vdup_16b(h2)
+    let v80 = __tas_vdup_16b(0x80)
+    var g = g0
+    var first_avail = fa0
+    while true {
+        let goff = g << 4
+        let gv = __tas_vload(ctrl + goff)
+        let gslots = slots + (g << 8)
+        var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
+        while eq != 0 {
+            let tz = ctz(eq)
+            let sp = gslots + (tz << 2)
+            if __tas_load_i64(sp) == k {
+                let nv = __tas_load_i64(sp + 8) + delta
+                __tas_store_i64(sp + 8, nv)
+                return nv
+            }
+            eq = eq ^ (15 << tz)
+        }
+        let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
+        if em != 0 {
+            if first_avail < 0 {
+                let tz = ctz(em)
+                __tas_store_u8(ctrl + goff + ushr(tz, 2), h2)
+                let sp = gslots + (tz << 2)
+                __tas_store_i64(sp, k)
+                __tas_store_i64(sp + 8, delta)
+                __tas_store_i64(hdr + 32, __tas_load_i64(hdr + 32) - 1)
+            } else {
+                __tas_store_u8(ctrl + first_avail, h2)
+                let sp = slots + (first_avail << 4)
+                __tas_store_i64(sp, k)
+                __tas_store_i64(sp + 8, delta)
+            }
+            __tas_store_i64(hdr + 24, __tas_load_i64(hdr + 24) + 1)
+            return delta
+        }
+        if first_avail < 0 {
+            let av = __tas_vshrn4_u64(__tas_vcmlt0_16b(gv))
+            if av != 0 {
+                first_avail = goff + ushr(ctz(av), 2)
+            }
+        }
+        g += 1
+        if g == ng { g = 0 }
+    }
+    delta
+}
+
+// Single-probe accumulate: if `k` exists, adds `delta` in-place; else inserts `(k, delta)`.
+// Returns the updated value. Zero-frame leaf fast path on Group 0!
+pub fn std_map_add(mut m: HashMap, k: i64, delta: i64) -> i64 {
+    let hdr = __tas_addr_of(m)
+    let gl = __tas_load_i64(hdr + 32)
+    if gl == 0 {
+        return map_add_rehash(mut m, k, delta)
+    }
+    let cur_len = __tas_load_i64(hdr + 24)
+    let h = k * 0xBF58476D1CE4E5B9
+    let ng = __tas_load_i64(hdr + 16)
+    let g = umulh(h, ng)
+    let h2 = (h ^ ushr(h, 32)) & 0x7F
+    let ctrl = __tas_load_i64(hdr)
+    let slots = __tas_load_i64(hdr + 8)
+    let cgrp = ctrl + (g << 4)
+    let gv = __tas_vload(cgrp)
+    let gslots = slots + (g << 8)
+    let vh2 = __tas_vdup_16b(h2)
+    let v80 = __tas_vdup_16b(0x80)
+    var eq = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, vh2))
+    let em = __tas_vshrn4_u64(__tas_vcmeq_16b(gv, v80))
+    while eq != 0 {
+        let tz = ctz(eq)
+        let sp = gslots + (tz << 2)
+        if __tas_load_i64(sp) == k {
+            let nv = __tas_load_i64(sp + 8) + delta
+            __tas_store_i64(sp + 8, nv)
+            return nv
+        }
+        eq = eq ^ (15 << tz)
+    }
+    if em != 0 {
+        let tz = ctz(em)
+        __tas_store_u8(cgrp + ushr(tz, 2), h2)
+        let sp = gslots + (tz << 2)
+        __tas_store_i64(sp, k)
+        __tas_store_i64(sp + 8, delta)
+        __tas_store_i64(hdr + 24, cur_len + 1)
+        __tas_store_i64(hdr + 32, gl - 1)
+        return delta
+    }
+    var fa: i64 = -1
+    let av = __tas_vshrn4_u64(__tas_vcmlt0_16b(gv))
+    if av != 0 {
+        fa = (g << 4) + ushr(ctz(av), 2)
+    }
+    var g1 = g + 1
+    if g1 == ng { g1 = 0 }
+    map_add_probe(mut m, k, delta, g1, h2, fa)
+}
+
+// Single-pass NEON entry dump: returns flat `[k0, v0, k1, v1, ...]` of length `2 * m.len()`.
+pub fn std_map_entries(m: HashMap) -> Vec[i64] {
+    let hdr = __tas_addr_of(m)
+    let mlen = __tas_load_i64(hdr + 24)
+    if mlen <= 0 { return Vec.new() }
+    let ng = __tas_load_i64(hdr + 16)
+    let ctrl = __tas_load_i64(hdr)
+    let slots = __tas_load_i64(hdr + 8)
+    var out = Vec.with_capacity(mlen << 1)
+    let ohdr = __tas_addr_of(out)
+    let odata = __tas_load_i64(ohdr)
+    var wp = odata
+    let v0 = __tas_vdup_16b(0)
+    var g: i64 = 0
+    while g < ng {
+        let gv = __tas_vload(ctrl + (g << 4))
+        var full = __tas_vshrn4_u64(__tas_vcmge_16b(gv, v0))
+        if full != 0 {
+            let gslots = slots + (g << 8)
+            while full != 0 {
+                let tz = ctz(full)
+                let sp = gslots + (tz << 2)
+                __tas_store_i64(wp, __tas_load_i64(sp))
+                __tas_store_i64(wp + 8, __tas_load_i64(sp + 8))
+                wp += 16
+                full = full ^ (15 << tz)
+            }
+        }
+        g += 1
+    }
+    __tas_store_i64(ohdr + 8, ushr(wp - odata, 3))
+    out
+}
+
+// Zero-alloc NEON slot cursor: returns next occupied slot index `>= slot`, or `-1` at end.
+pub fn std_map_next_slot(m: HashMap, slot: i64) -> i64 {
+    let hdr = __tas_addr_of(m)
+    let ng = __tas_load_i64(hdr + 16)
+    let cap = ng << 4
+    var i = slot
+    if i < 0 { i = 0 }
+    if i >= cap { return -1 }
+    let ctrl = __tas_load_i64(hdr)
+    let v0 = __tas_vdup_16b(0)
+    var g = ushr(i, 4)
+    let rem = i & 15
+    if rem != 0 {
+        let gv = __tas_vload(ctrl + (g << 4))
+        let full = ushr(__tas_vshrn4_u64(__tas_vcmge_16b(gv, v0)), rem << 2)
+        if full != 0 { return i + ushr(ctz(full), 2) }
+        g += 1
+    }
+    while g < ng {
+        let gv = __tas_vload(ctrl + (g << 4))
+        let full = __tas_vshrn4_u64(__tas_vcmge_16b(gv, v0))
+        if full != 0 { return (g << 4) + ushr(ctz(full), 2) }
+        g += 1
+    }
+    -1
+}
+
+pub fn std_map_slot_key(m: HashMap, slot: i64) -> i64 {
+    let hdr = __tas_addr_of(m)
+    __tas_bounds(slot, __tas_load_i64(hdr + 16) << 4)
+    __tas_load_i64(__tas_load_i64(hdr + 8) + (slot << 4))
+}
+
+pub fn std_map_slot_val(m: HashMap, slot: i64) -> i64 {
+    let hdr = __tas_addr_of(m)
+    __tas_bounds(slot, __tas_load_i64(hdr + 16) << 4)
+    __tas_load_i64(__tas_load_i64(hdr + 8) + (slot << 4) + 8)
+}

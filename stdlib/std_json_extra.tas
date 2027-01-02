@@ -34,6 +34,24 @@ fn json_ensure_cap(mut out: Bytes, extra: i64) -> i64 {
 // ---- RFC 8259 JSON Encoding Helpers ----
 
 fn json_push_escaped_raw(mut out: Bytes, sp: i64, n: i64) {
+    if n > 0 {
+        let ohdr = __tas_addr_of(out)
+        let odata = __tas_load_i64(ohdr)
+        let ocap = __tas_load_i64(ohdr + 16)
+        if odata != 0 && ult(sp, odata + ocap) && ugt(sp + n, odata) {
+            let stmp = __tas_alloca(256)
+            var tmp = stmp
+            var heap = false
+            if n > 256 {
+                tmp = __tas_alloc(n)
+                heap = true
+            }
+            __tas_memcpy(tmp, sp, n)
+            json_push_escaped_raw(mut out, tmp, n)
+            if heap { __tas_free(tmp) }
+            return
+        }
+    }
     out.push(34)
     var i: i64 = 0
     var seg = i
@@ -273,6 +291,24 @@ pub fn std_json_read_str_bytes(raw: Bytes, mut pos: i64, mut out: Bytes) -> bool
     }
     pos = i
     if i >= n || __tas_load_u8(base + i) != 34 { return false }
+    if base != 0 && base == __tas_load_i64(__tas_addr_of(out)) {
+        var k = i + 1
+        while k < n {
+            let ch = __tas_load_u8(base + k)
+            if ch == 34 { k += 1; break }
+            if ch == 92 { k += 2 } else { k += 1 }
+        }
+        if k > n { k = n }
+        let slen = k - i
+        var copy_raw = Bytes.with_capacity(slen)
+        let chdr = __tas_addr_of(copy_raw)
+        __tas_memcpy(__tas_load_i64(chdr), base + i, slen)
+        __tas_store_i64(chdr + 8, slen)
+        var sub_pos: i64 = 0
+        let ok = std_json_read_str_bytes(copy_raw, mut sub_pos, mut out)
+        pos = i + sub_pos
+        return ok
+    }
     i += 1
     var seg = i
     while i < n {

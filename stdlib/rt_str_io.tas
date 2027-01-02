@@ -13,13 +13,16 @@ use "rt_alloc.tas"
 pub fn __tas_str_alloc(bytes: i64) -> i64 {
     var need = bytes
     if need < 1 { need = 1 }
-    if need > 16384 {
+    if need > 16360 {
         return __tas_alloc(need)
     }
     let bss = __tas_rt_bss()
     var slab = __tas_load_i64(bss + 32)
     if slab == 0 || __tas_load_i64(slab + 8) + need > __tas_load_i64(slab + 16) {
-        let cap: i64 = 65536
+        // Initial slab fits in the 16 KiB slab class (24 + 16360 = 16384 B) so
+        // startup never triggers a separate 68 KiB mmap; subsequent slabs scale to 64 KiB.
+        var cap: i64 = 16360
+        if slab != 0 { cap = 65536 }
         let ns = __tas_alloc(24 + cap)
         __tas_store_i64(ns, slab)
         __tas_store_i64(ns + 8, 0)

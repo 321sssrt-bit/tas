@@ -1,21 +1,20 @@
 // TAS Standard Library — Compact 32-bit Contiguous Vectors (`VecU32`, `VecI32`)
 //
-// 4 bytes/element contiguous storage backed by owned `Bytes` (automatic value-clone
-// and scope-exit drop, zero leaks). Hot `get`/`set` are single-block leaf functions
-// using `__tas_bounds` + `__tas_load_u32`/`__tas_store_u32`, which leaf-inline and
-// fold directly to ARM64 `LOAD32_IDX`/`STORE32_IDX` (`ldr/str w, [base, idx, lsl #2]`).
+// 4 bytes/element contiguous storage backed solely by owned `Bytes` (automatic
+// value-clone, scope-exit drop, zero leaks, and single-source-of-truth length
+// `buf.len >> 2` so manual struct construction can never desync `len` from `buf`).
+// Hot `get`/`set` are single-block leaf functions using `__tas_bounds` +
+// `__tas_load_u32`/`__tas_store_u32`, folding directly to ARM64 `LOAD32_IDX`/`STORE32_IDX`.
 
 use "rt_alloc.tas"
 use "rt_vec_bytes.tas"
 
 pub struct VecU32 {
     buf: Bytes,
-    len: i64,
 }
 
 pub struct VecI32 {
     buf: Bytes,
-    len: i64,
 }
 
 fn vec32_fill_raw(ptr: i64, n: i64, val: i64) {
@@ -49,76 +48,75 @@ fn vec32_fill_raw(ptr: i64, n: i64, val: i64) {
 
 impl VecU32 {
     pub fn new() -> VecU32 {
-        VecU32 { buf: Bytes.new(), len: 0 }
+        VecU32 { buf: Bytes.new() }
     }
 
     pub fn with_capacity(cap: i64) -> VecU32 {
         if cap < 0 || cap > (1 << 56) { __tas_trap_oom() }
-        if cap == 0 { return VecU32 { buf: Bytes.new(), len: 0 } }
-        VecU32 { buf: Bytes.with_capacity(cap << 2), len: 0 }
+        if cap == 0 { return VecU32 { buf: Bytes.new() } }
+        VecU32 { buf: Bytes.with_capacity(cap << 2) }
     }
 
     pub fn zeroed(n: i64) -> VecU32 {
         if n < 0 || n > (1 << 56) { __tas_trap_oom() }
-        if n == 0 { return VecU32 { buf: Bytes.new(), len: 0 } }
-        VecU32 { buf: Bytes.zeroed(n << 2), len: n }
+        if n == 0 { return VecU32 { buf: Bytes.new() } }
+        VecU32 { buf: Bytes.zeroed(n << 2) }
     }
 
     pub fn filled(n: i64, val: i64) -> VecU32 {
         if n < 0 || n > (1 << 56) { __tas_trap_oom() }
-        if n == 0 { return VecU32 { buf: Bytes.new(), len: 0 } }
+        if n == 0 { return VecU32 { buf: Bytes.new() } }
         var b = Bytes.with_capacity(n << 2)
         let hdr = __tas_addr_of(b)
         let ptr = __tas_load_i64(hdr)
         __tas_store_i64(hdr + 8, n << 2)
         vec32_fill_raw(ptr, n, val)
-        VecU32 { buf: b, len: n }
+        VecU32 { buf: b }
     }
 
     pub fn len(self) -> i64 {
-        self.len
+        ushr(__tas_load_i64(__tas_addr_of(self.buf) + 8), 2)
     }
 
     pub fn is_empty(self) -> bool {
-        self.len == 0
+        ushr(__tas_load_i64(__tas_addr_of(self.buf) + 8), 2) == 0
     }
 
     pub fn get(self, idx: i64) -> i64 {
-        __tas_bounds(idx, self.len)
-        __tas_load_u32(__tas_load_i64(__tas_addr_of(self.buf)) + (idx << 2))
+        let hdr = __tas_addr_of(self.buf)
+        __tas_bounds(idx, ushr(__tas_load_i64(hdr + 8), 2))
+        __tas_load_u32(__tas_load_i64(hdr) + (idx << 2))
     }
 
     pub fn set(mut self, idx: i64, val: i64) {
-        __tas_bounds(idx, self.len)
-        __tas_store_u32(__tas_load_i64(__tas_addr_of(self.buf)) + (idx << 2), val)
+        let hdr = __tas_addr_of(self.buf)
+        __tas_bounds(idx, ushr(__tas_load_i64(hdr + 8), 2))
+        __tas_store_u32(__tas_load_i64(hdr) + (idx << 2), val)
     }
 
     pub fn push(mut self, val: i64) {
         let hdr = __tas_addr_of(self.buf)
-        let blen = __tas_load_i64(hdr + 8)
+        let blen = __tas_load_i64(hdr + 8) & (3 ^ -1)
         let bcap = __tas_load_i64(hdr + 16)
         if blen + 4 > bcap {
+            __tas_store_i64(hdr + 8, blen)
             self.buf.push_u32_le(val)
-            self.len += 1
             return
         }
         __tas_store_u32(__tas_load_i64(hdr) + blen, val)
         __tas_store_i64(hdr + 8, blen + 4)
-        self.len += 1
     }
 
     pub fn pop(mut self) -> i64 {
-        if self.len <= 0 { return 0 }
-        let nl = self.len - 1
-        self.len = nl
         let hdr = __tas_addr_of(self.buf)
-        let nblen = nl << 2
+        let blen = __tas_load_i64(hdr + 8) & (3 ^ -1)
+        if blen <= 0 { return 0 }
+        let nblen = blen - 4
         __tas_store_i64(hdr + 8, nblen)
         __tas_load_u32(__tas_load_i64(hdr) + nblen)
     }
 
     pub fn clear(mut self) {
-        self.len = 0
         __tas_store_i64(__tas_addr_of(self.buf) + 8, 0)
     }
 
@@ -143,14 +141,18 @@ impl VecU32 {
     }
 
     pub fn fill(mut self, val: i64) {
-        if self.len <= 0 { return }
-        vec32_fill_raw(__tas_load_i64(__tas_addr_of(self.buf)), self.len, val)
+        let hdr = __tas_addr_of(self.buf)
+        let n = ushr(__tas_load_i64(hdr + 8), 2)
+        if n <= 0 { return }
+        vec32_fill_raw(__tas_load_i64(hdr), n, val)
     }
 
     pub fn swap(mut self, i: i64, j: i64) {
-        __tas_bounds(i, self.len)
-        __tas_bounds(j, self.len)
-        let data = __tas_load_i64(__tas_addr_of(self.buf))
+        let hdr = __tas_addr_of(self.buf)
+        let n = ushr(__tas_load_i64(hdr + 8), 2)
+        __tas_bounds(i, n)
+        __tas_bounds(j, n)
+        let data = __tas_load_i64(hdr)
         let pi = data + (i << 2)
         let pj = data + (j << 2)
         let vi = __tas_load_u32(pi)
@@ -162,78 +164,77 @@ impl VecU32 {
 
 impl VecI32 {
     pub fn new() -> VecI32 {
-        VecI32 { buf: Bytes.new(), len: 0 }
+        VecI32 { buf: Bytes.new() }
     }
 
     pub fn with_capacity(cap: i64) -> VecI32 {
         if cap < 0 || cap > (1 << 56) { __tas_trap_oom() }
-        if cap == 0 { return VecI32 { buf: Bytes.new(), len: 0 } }
-        VecI32 { buf: Bytes.with_capacity(cap << 2), len: 0 }
+        if cap == 0 { return VecI32 { buf: Bytes.new() } }
+        VecI32 { buf: Bytes.with_capacity(cap << 2) }
     }
 
     pub fn zeroed(n: i64) -> VecI32 {
         if n < 0 || n > (1 << 56) { __tas_trap_oom() }
-        if n == 0 { return VecI32 { buf: Bytes.new(), len: 0 } }
-        VecI32 { buf: Bytes.zeroed(n << 2), len: n }
+        if n == 0 { return VecI32 { buf: Bytes.new() } }
+        VecI32 { buf: Bytes.zeroed(n << 2) }
     }
 
     pub fn filled(n: i64, val: i64) -> VecI32 {
         if n < 0 || n > (1 << 56) { __tas_trap_oom() }
-        if n == 0 { return VecI32 { buf: Bytes.new(), len: 0 } }
+        if n == 0 { return VecI32 { buf: Bytes.new() } }
         var b = Bytes.with_capacity(n << 2)
         let hdr = __tas_addr_of(b)
         let ptr = __tas_load_i64(hdr)
         __tas_store_i64(hdr + 8, n << 2)
         vec32_fill_raw(ptr, n, val)
-        VecI32 { buf: b, len: n }
+        VecI32 { buf: b }
     }
 
     pub fn len(self) -> i64 {
-        self.len
+        ushr(__tas_load_i64(__tas_addr_of(self.buf) + 8), 2)
     }
 
     pub fn is_empty(self) -> bool {
-        self.len == 0
+        ushr(__tas_load_i64(__tas_addr_of(self.buf) + 8), 2) == 0
     }
 
     pub fn get(self, idx: i64) -> i64 {
-        __tas_bounds(idx, self.len)
-        let u = __tas_load_u32(__tas_load_i64(__tas_addr_of(self.buf)) + (idx << 2))
+        let hdr = __tas_addr_of(self.buf)
+        __tas_bounds(idx, ushr(__tas_load_i64(hdr + 8), 2))
+        let u = __tas_load_u32(__tas_load_i64(hdr) + (idx << 2))
         (u << 32) >> 32
     }
 
     pub fn set(mut self, idx: i64, val: i64) {
-        __tas_bounds(idx, self.len)
-        __tas_store_u32(__tas_load_i64(__tas_addr_of(self.buf)) + (idx << 2), val)
+        let hdr = __tas_addr_of(self.buf)
+        __tas_bounds(idx, ushr(__tas_load_i64(hdr + 8), 2))
+        __tas_store_u32(__tas_load_i64(hdr) + (idx << 2), val)
     }
 
     pub fn push(mut self, val: i64) {
         let hdr = __tas_addr_of(self.buf)
-        let blen = __tas_load_i64(hdr + 8)
+        let blen = __tas_load_i64(hdr + 8) & (3 ^ -1)
         let bcap = __tas_load_i64(hdr + 16)
         if blen + 4 > bcap {
+            __tas_store_i64(hdr + 8, blen)
             self.buf.push_u32_le(val)
-            self.len += 1
             return
         }
         __tas_store_u32(__tas_load_i64(hdr) + blen, val)
         __tas_store_i64(hdr + 8, blen + 4)
-        self.len += 1
     }
 
     pub fn pop(mut self) -> i64 {
-        if self.len <= 0 { return 0 }
-        let nl = self.len - 1
-        self.len = nl
         let hdr = __tas_addr_of(self.buf)
-        let nblen = nl << 2
+        let blen = __tas_load_i64(hdr + 8) & (3 ^ -1)
+        if blen <= 0 { return 0 }
+        let nblen = blen - 4
         __tas_store_i64(hdr + 8, nblen)
         let u = __tas_load_u32(__tas_load_i64(hdr) + nblen)
         (u << 32) >> 32
     }
 
     pub fn clear(mut self) {
-        self.len = 0
         __tas_store_i64(__tas_addr_of(self.buf) + 8, 0)
     }
 
@@ -258,14 +259,18 @@ impl VecI32 {
     }
 
     pub fn fill(mut self, val: i64) {
-        if self.len <= 0 { return }
-        vec32_fill_raw(__tas_load_i64(__tas_addr_of(self.buf)), self.len, val)
+        let hdr = __tas_addr_of(self.buf)
+        let n = ushr(__tas_load_i64(hdr + 8), 2)
+        if n <= 0 { return }
+        vec32_fill_raw(__tas_load_i64(hdr), n, val)
     }
 
     pub fn swap(mut self, i: i64, j: i64) {
-        __tas_bounds(i, self.len)
-        __tas_bounds(j, self.len)
-        let data = __tas_load_i64(__tas_addr_of(self.buf))
+        let hdr = __tas_addr_of(self.buf)
+        let n = ushr(__tas_load_i64(hdr + 8), 2)
+        __tas_bounds(i, n)
+        __tas_bounds(j, n)
+        let data = __tas_load_i64(hdr)
         let pi = data + (i << 2)
         let pj = data + (j << 2)
         let vi = __tas_load_u32(pi)

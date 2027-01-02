@@ -21,6 +21,22 @@ fn csv_ensure_cap(mut out: Bytes, extra: i64) -> i64 {
 
 fn csv_push_field_raw(mut out: Bytes, sp: i64, n: i64) {
     if n <= 0 { return }
+    let ohdr0 = __tas_addr_of(out)
+    let odata0 = __tas_load_i64(ohdr0)
+    let ocap0 = __tas_load_i64(ohdr0 + 16)
+    if odata0 != 0 && ult(sp, odata0 + ocap0) && ugt(sp + n, odata0) {
+        let stmp = __tas_alloca(256)
+        var tmp = stmp
+        var heap = false
+        if n > 256 {
+            tmp = __tas_alloc(n)
+            heap = true
+        }
+        __tas_memcpy(tmp, sp, n)
+        csv_push_field_raw(mut out, tmp, n)
+        if heap { __tas_free(tmp) }
+        return
+    }
     var need_quote = false
     var i: i64 = 0
     while i < n {
@@ -104,8 +120,39 @@ fn csv_copy_inline(wp: i64, sp: i64, cnt: i64) {
 }
 
 fn csv_next_quoted(base: i64, n: i64, i0: i64, mut pos: i64, mut out: Bytes) -> i64 {
-    var i = i0
     let ohdr = __tas_addr_of(out)
+    if base != 0 && base == __tas_load_i64(ohdr) {
+        var k = i0
+        while k < n {
+            if __tas_load_u8(base + k) == 34 {
+                if k + 1 < n && __tas_load_u8(base + k + 1) == 34 {
+                    k += 2
+                } else {
+                    k += 1
+                    break
+                }
+            } else {
+                k += 1
+            }
+        }
+        if k < n && __tas_load_u8(base + k) == 44 {
+            k += 1
+        } else {
+            if k < n && __tas_load_u8(base + k) == 13 { k += 1 }
+            if k < n && __tas_load_u8(base + k) == 10 { k += 1 }
+        }
+        let s0 = i0 - 1
+        let slen = k - s0
+        var copy_data = Bytes.with_capacity(slen)
+        let chdr = __tas_addr_of(copy_data)
+        __tas_memcpy(__tas_load_i64(chdr), base + s0, slen)
+        __tas_store_i64(chdr + 8, slen)
+        var sub_pos: i64 = 0
+        let rc = std_csv_next_field(copy_data, mut sub_pos, mut out)
+        pos = s0 + sub_pos
+        return rc
+    }
+    var i = i0
     var seg = i
     while i < n {
         let c = __tas_load_u8(base + i)
@@ -152,10 +199,27 @@ fn csv_next_quoted(base: i64, n: i64, i0: i64, mut pos: i64, mut out: Bytes) -> 
 }
 
 fn csv_next_grow_finish(base: i64, start: i64, cnt: i64, end_pos: i64, rc: i64, mut pos: i64, mut out: Bytes) -> i64 {
-    let wp = csv_ensure_cap(mut out, cnt)
     let ohdr = __tas_addr_of(out)
+    let odata = __tas_load_i64(ohdr)
+    let ocap = __tas_load_i64(ohdr + 16)
     let cur = __tas_load_i64(ohdr + 8)
-    __tas_memcpy(wp, base + start, cnt)
+    let sp = base + start
+    if odata != 0 && ult(sp, odata + ocap) && ugt(sp + cnt, odata) {
+        let stmp = __tas_alloca(256)
+        var tmp = stmp
+        var heap = false
+        if cnt > 256 {
+            tmp = __tas_alloc(cnt)
+            heap = true
+        }
+        __tas_memcpy(tmp, sp, cnt)
+        let wp = csv_ensure_cap(mut out, cnt)
+        __tas_memcpy(wp, tmp, cnt)
+        if heap { __tas_free(tmp) }
+    } else {
+        let wp = csv_ensure_cap(mut out, cnt)
+        __tas_memcpy(wp, sp, cnt)
+    }
     __tas_store_i64(ohdr + 8, cur + cnt)
     pos = end_pos
     rc

@@ -282,3 +282,158 @@ test "std.json skip_value at EOF" {
     pos = 0
     assert(!std.json.skip_value(test_bytes("[1,"), mut pos))
 }
+
+test "std.json P0 same-buffer full-capacity push_escaped and read_str_bytes (no UAF)" {
+    // 1. Small exact-capacity buffer (stack copy path, forces slab realloc)
+    var small = Bytes.with_capacity(16)
+    small.push_str("hi \"tas\"\n\\012345")
+    assert_eq(small.len(), 16)
+    std.json.push_escaped(mut small, small, 0, small.len())
+    assert(str.from_bytes(small) == "hi \"tas\"\n\\012345\"hi \\\"tas\\\"\\n\\\\012345\"")
+
+    // 2. Large exact-capacity buffer (>32 KiB mmap allocation, forces mremap/munmap realloc)
+    var large = Bytes.with_capacity(40000)
+    for i in 0..40000 {
+        if (i & 63) == 0 { large.push(34) }
+        else if (i & 63) == 1 { large.push(92) }
+        else if (i & 63) == 2 { large.push(10) }
+        else { large.push(65 + (i % 26)) }
+    }
+    var ref_out = Bytes.with_capacity(40000)
+    for i in 0..40000 { ref_out.push(large[i]) }
+    let orig = large
+    std.json.push_escaped(mut ref_out, orig, 0, orig.len())
+    std.json.push_escaped(mut large, large, 0, large.len())
+    assert_eq(large.len(), ref_out.len())
+    assert(str.from_bytes(large) == str.from_bytes(ref_out))
+
+    // 3. Same-buffer read_str_bytes at exact capacity (small & >32 KiB)
+    var jsmall = Bytes.with_capacity(16)
+    jsmall.push_str("\"hello\\\"world\\n\"")
+    assert_eq(jsmall.len(), 16)
+    var jpos: i64 = 0
+    assert(std.json.read_str_bytes(jsmall, mut jpos, mut jsmall))
+    assert_eq(jpos, 16)
+    assert(str.from_bytes(jsmall) == "\"hello\\\"world\\n\"hello\"world\n")
+
+    var jbig = Bytes.with_capacity(40002)
+    jbig.push(34)
+    for i in 0..40000 { jbig.push(97 + (i % 26)) }
+    jbig.push(34)
+    var jbpos: i64 = 0
+    assert(std.json.read_str_bytes(jbig, mut jbpos, mut jbig))
+    assert_eq(jbpos, 40002)
+    assert_eq(jbig.len(), 80002)
+    assert_eq(jbig[40002], 97)
+    assert_eq(jbig[80001], 97 + (39999 % 26))
+}
+
+test "std.regex P1 malformed program rejection and linear prefilter defense" {
+    // 1. Truncated / bad mode / bad meta / out-of-range atom bitmasks
+    let short_prog = Vec.zeroed(259)
+    assert(!std.regex.is_valid(short_prog))
+    assert_eq(std.regex.find_from(short_prog, test_bytes("abc"), 0), -1)
+
+    var bad_mode = Vec.zeroed(260)
+    bad_mode[0] = 4
+    assert(!std.regex.is_valid(bad_mode))
+
+    var bad_m = Vec.zeroed(260)
+    bad_m[0] = 1
+    bad_m[3] = 2 // m = 1, requires len >= 261
+    assert(!std.regex.is_valid(bad_m))
+
+    var bad_m64 = Vec.zeroed(400)
+    bad_m64[0] = 1
+    bad_m64[3] = 64 << 1 // m = 64 > 63
+    assert(!std.regex.is_valid(bad_m64))
+
+    var bad_neg_meta = Vec.zeroed(300)
+    bad_neg_meta[0] = 1
+    bad_neg_meta[3] = -2
+    assert(!std.regex.is_valid(bad_neg_meta))
+
+    // Bit >= m set in first / follow
+    var bad_first = Vec.zeroed(261)
+    bad_first[0] = 1
+    bad_first[1] = 2 // atom 1 >= m=1
+    bad_first[3] = 2 // m = 1
+    assert(!std.regex.is_valid(bad_first))
+
+    var bad_fol = Vec.zeroed(261)
+    bad_fol[0] = 1
+    bad_fol[1] = 1
+    bad_fol[2] = 1
+    bad_fol[3] = 2
+    bad_fol[260] = 1 << 5 // follow[0] references atom 5 >= m=1
+    assert(!std.regex.is_valid(bad_fol))
+
+    // Malformed mode-3 prefilter (truncated, req_byte out of 0..255, best_p >= m, bad flags)
+    var bad_pre = std.regex.compile("a.*z")
+    assert(std.regex.is_valid(bad_pre))
+    assert_eq(bad_pre[0], 3)
+    let pre_m = ushr(bad_pre[3], 1)
+    var pre_bad_byte = bad_pre
+    pre_bad_byte[260 + pre_m] = 300
+    assert(!std.regex.is_valid(pre_bad_byte))
+    var pre_bad_p = bad_pre
+    pre_bad_p[260 + pre_m + 1] = pre_m
+    assert(!std.regex.is_valid(pre_bad_p))
+    var pre_bad_fl = bad_pre
+    pre_bad_fl[260 + pre_m + 2] = 8
+    assert(!std.regex.is_valid(pre_bad_fl))
+    var pre_trunc = bad_pre
+    let _ = pre_trunc.pop()
+    assert(!std.regex.is_valid(pre_trunc))
+
+    // Malformed mode-2 DFA (bad k, cls_u8 >= k, start/trans OOB or unaligned)
+    let good_dfa = std.regex.compile("(ab|cd)+")
+    assert(std.regex.is_valid(good_dfa))
+    assert_eq(good_dfa[0], 2)
+    let dfa_m = ushr(good_dfa[3], 1)
+    let dfa_off = 260 + dfa_m
+    var dfa_bad_k = good_dfa
+    dfa_bad_k[dfa_off] = 65
+    assert(!std.regex.is_valid(dfa_bad_k))
+    var dfa_bad_cls = good_dfa
+    dfa_bad_cls[dfa_off + 1] = 0x7F7F7F7F7F7F7F7F // cls byte 127 >= k
+    assert(!std.regex.is_valid(dfa_bad_cls))
+    var dfa_bad_start = good_dfa
+    dfa_bad_start[dfa_off + 33] = 5 // unaligned state offset
+    assert(!std.regex.is_valid(dfa_bad_start))
+    var dfa_bad_trans = good_dfa
+    dfa_bad_trans[dfa_off + 161] = 99999900 // OOB state offset
+    assert(!std.regex.is_valid(dfa_bad_trans))
+    assert_eq(std.regex.find_from(dfa_bad_trans, test_bytes("abcd"), 0), -1)
+    assert_eq(std.regex.find_all(dfa_bad_trans, test_bytes("abcd")).len(), 0)
+
+    // 2. Exactness on tricky overlapping prefilter cases + linear performance on 50,000 'a's
+    let re_ab = std.regex.compile("a[ab]z")
+    let h_ab = std.regex.find_from(re_ab, test_bytes("aaaz"), 0)
+    assert_eq(std.regex.match_start(h_ab), 1)
+    assert_eq(std.regex.match_end(h_ab), 4)
+
+    let re_aab = std.regex.compile("a(ab)*z")
+    let h_aab = std.regex.find_from(re_aab, test_bytes("aabaz"), 0)
+    assert_eq(std.regex.match_start(h_aab), 3)
+    assert_eq(std.regex.match_end(h_aab), 5)
+
+    let n: i64 = 50000
+    var many_a = Bytes.with_capacity(n + 1)
+    for _i in 0..n { many_a.push(97) }
+    let re_star = std.regex.compile("a.*z")
+    let re_plus = std.regex.compile("a.+z")
+    let re_even = std.regex.compile("a(aa)*z")
+    assert_eq(std.regex.find_from(re_star, many_a, 0), -1)
+    assert_eq(std.regex.find_from(re_plus, many_a, 0), -1)
+    assert_eq(std.regex.find_from(re_even, many_a, 0), -1)
+
+    many_a.push(122) // 'z' at index 50000
+    let hs = std.regex.find_from(re_star, many_a, 0)
+    assert_eq(std.regex.match_start(hs), 0)
+    assert_eq(std.regex.match_end(hs), n + 1)
+    // 50000 'a's + 'z': 'a'(1) + 24999*'aa'(49998) + 'z' starts at index 1!
+    let he = std.regex.find_from(re_even, many_a, 0)
+    assert_eq(std.regex.match_start(he), 1)
+    assert_eq(std.regex.match_end(he), n + 1)
+}

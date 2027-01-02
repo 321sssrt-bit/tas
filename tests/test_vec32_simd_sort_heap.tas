@@ -519,3 +519,133 @@ test "BucketQueue wrap-around, free-list reuse, clone, and Dijkstra vs BinaryHea
     assert_eq(bq.pop(), 1)
     assert_eq(bq.last_dist(), 10)
 }
+
+test "std.simd multi-operand helpers add3/add4/or3/or4/and3/xor3" {
+    let v1 = std.simd.splat_u8(10)
+    let v2 = std.simd.splat_u8(20)
+    let v3 = std.simd.splat_u8(30)
+    let v4 = std.simd.splat_u8(40)
+    var out = Bytes.zeroed(16)
+    std.simd.store_u8x16(mut out, 0, std.simd.add3_u8x16(v1, v2, v3))
+    assert_eq(out[0], 60)
+    assert_eq(out[15], 60)
+    std.simd.store_u8x16(mut out, 0, std.simd.add4_u8x16(v1, v2, v3, v4))
+    assert_eq(out[0], 100)
+
+    let u1 = std.simd.splat_u32(1000)
+    let u2 = std.simd.splat_u32(2000)
+    let u3 = std.simd.splat_u32(3000)
+    let u4 = std.simd.splat_u32(4000)
+    std.simd.store_u8x16(mut out, 0, std.simd.add3_u32x4(u1, u2, u3))
+    assert_eq(out[0] | (out[1] << 8), 6000)
+    std.simd.store_u8x16(mut out, 0, std.simd.add4_u32x4(u1, u2, u3, u4))
+    assert_eq(out[0] | (out[1] << 8), 10000)
+
+    let b1 = std.simd.splat_u8(0x01)
+    let b2 = std.simd.splat_u8(0x02)
+    let b3 = std.simd.splat_u8(0x04)
+    let b4 = std.simd.splat_u8(0x08)
+    std.simd.store_u8x16(mut out, 0, std.simd.or3_v128(b1, b2, b3))
+    assert_eq(out[0], 0x07)
+    std.simd.store_u8x16(mut out, 0, std.simd.or4_v128(b1, b2, b3, b4))
+    assert_eq(out[0], 0x0F)
+    std.simd.store_u8x16(mut out, 0, std.simd.and3_v128(std.simd.splat_u8(0xF7), std.simd.splat_u8(0x7F), std.simd.splat_u8(0x3F)))
+    assert_eq(out[0], 0x37)
+    std.simd.store_u8x16(mut out, 0, std.simd.xor3_v128(std.simd.splat_u8(0xAA), std.simd.splat_u8(0x0F), std.simd.splat_u8(0xF0)))
+    assert_eq(out[0], 0x55)
+}
+
+test "std.sort counting_u32_by_key, counting_u32_pairs (>2^20), and counting_u32_order" {
+    // 1. counting_u32_by_key: exact stability, cap==n zero-copy swap & cap>n memcpy & >4096 heap histogram
+    var st: i64 = 1234567
+    var recs = VecU32.with_capacity(1001) // odd length, cap == n
+    for i in 0..1001 {
+        st = (st * 1664525 + 1013904223) & 4294967295
+        let key = ushr(st, 20) & 4095
+        recs.push((key << 20) | i)
+    }
+    std.sort.counting_u32_by_key(mut recs, 20, 4095)
+    for i in 1..1001 {
+        let k0 = ushr(recs.get(i - 1), 20)
+        let k1 = ushr(recs.get(i), 20)
+        assert(k0 <= k1)
+        if k0 == k1 { assert((recs.get(i - 1) & 1048575) < (recs.get(i) & 1048575)) }
+    }
+
+    var recs16 = VecU32.with_capacity(512) // cap > n, 16-bit key (heap histogram)
+    for i in 0..301 {
+        st = (st * 1664525 + 1013904223) & 4294967295
+        let key = ushr(st, 16) & 65535
+        recs16.push((key << 16) | i)
+    }
+    std.sort.counting_u32_by_key(mut recs16, 16, 65535)
+    for i in 1..301 {
+        let k0 = ushr(recs16.get(i - 1), 16)
+        let k1 = ushr(recs16.get(i), 16)
+        assert(k0 <= k1)
+        if k0 == k1 { assert((recs16.get(i - 1) & 65535) < (recs16.get(i) & 65535)) }
+    }
+
+    // 2. counting_u32_pairs & counting_u32_order: edge sizes 0, 1, odd, stability
+    let empty_u32 = VecU32.new()
+    assert_eq(std.sort.counting_u32_pairs(empty_u32, 0).len(), 0)
+    assert_eq(std.sort.counting_u32_order(empty_u32, 0).len(), 0)
+
+    var one = VecU32.with_capacity(1)
+    one.push(7)
+    let p1 = std.sort.counting_u32_pairs(one, 10)
+    assert_eq(p1.len(), 2)
+    assert_eq(p1.get(0), 7)
+    assert_eq(p1.get(1), 0)
+    let o1 = std.sort.counting_u32_order(one, 10)
+    assert_eq(o1.len(), 1)
+    assert_eq(o1.get(0), 0)
+
+    var keys_odd = VecU32.with_capacity(501)
+    for i in 0..501 { keys_odd.push((i * 37) % 19) }
+    let pairs_odd = std.sort.counting_u32_pairs(keys_odd, 19)
+    let ord_odd = std.sort.counting_u32_order(keys_odd, 19)
+    assert_eq(pairs_odd.len(), 1002)
+    assert_eq(ord_odd.len(), 501)
+    for i in 0..501 {
+        let k = pairs_odd.get(i * 2)
+        let idx = pairs_odd.get(i * 2 + 1)
+        assert_eq(idx, ord_odd.get(i))
+        assert_eq(k, keys_odd.get(idx))
+        if i > 0 {
+            let pk = pairs_odd.get((i - 1) * 2)
+            let pi = pairs_odd.get((i - 1) * 2 + 1)
+            assert(pk <= k)
+            if pk == k { assert(pi < idx) }
+        }
+    }
+
+    // 3. Large n = 1,048,577 (> 2^20): verifies 32-bit index stability & exact oracle checksum 0x7bb213e4
+    let n_big: i64 = 1048577
+    var rng_s: i64 = 1
+    var kbig = VecU32.with_capacity(n_big)
+    for i in 0..n_big {
+        rng_s = (rng_s * 1664525 + 1013904223) & 4294967295
+        kbig.push(ushr(rng_s, 20))
+    }
+    let pbig = std.sort.counting_u32_pairs(kbig, 4096)
+    assert_eq(pbig.len(), n_big * 2)
+    var h: i64 = 0
+    var pi: i64 = 0
+    let plen = n_big * 2
+    while pi < plen {
+        let k = pbig.get(pi)
+        let idx = pbig.get(pi + 1)
+        h = (h * 31 + (idx ^ k)) & 4294967295
+        pi += 2
+    }
+    assert_eq(h, 0x7bb213e4)
+
+    // 4. VecU32 odd-byte manual struct literal remains aligned & safe
+    var odd_v = VecU32 { buf: Bytes.zeroed(5) }
+    assert_eq(odd_v.len(), 1)
+    assert_eq(odd_v.get(0), 0)
+    odd_v.push(42)
+    assert_eq(odd_v.len(), 2)
+    assert_eq(odd_v.get(1), 42)
+}

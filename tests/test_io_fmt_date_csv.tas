@@ -183,3 +183,60 @@ test "std.io remove_file" {
     assert(!std.io.file_exists(p))
     assert(!std.io.remove_file(p))
 }
+
+test "std.csv P0 same-buffer full-capacity push_field_bytes and next_field (no UAF)" {
+    // 1. Plain & quoted small exact-capacity same-buffer push_field_bytes
+    var psmall = Bytes.with_capacity(16)
+    psmall.push_str("0123456789abcdef")
+    assert_eq(psmall.len(), 16)
+    std.csv.push_field_bytes(mut psmall, psmall, 0, psmall.len())
+    assert(str.from_bytes(psmall) == "0123456789abcdef0123456789abcdef")
+
+    var qsmall = Bytes.with_capacity(16)
+    qsmall.push_str("a,b\"c\nd,01234567")
+    assert_eq(qsmall.len(), 16)
+    std.csv.push_field_bytes(mut qsmall, qsmall, 0, qsmall.len())
+    assert(str.from_bytes(qsmall) == "a,b\"c\nd,01234567\"a,b\"\"c\nd,01234567\"")
+
+    // 2. Large (>32 KiB mmap realloc) same-buffer push_field_bytes (plain & quoted)
+    var pbig = Bytes.with_capacity(40000)
+    for i in 0..40000 { pbig.push(65 + (i % 26)) }
+    std.csv.push_field_bytes(mut pbig, pbig, 0, pbig.len())
+    assert_eq(pbig.len(), 80000)
+    for i in 0..40000 { assert_eq(pbig[40000 + i], pbig[i]) }
+
+    var qbig = Bytes.with_capacity(40000)
+    for i in 0..40000 {
+        if (i & 127) == 0 { qbig.push(34) }
+        else if (i & 127) == 1 { qbig.push(44) }
+        else { qbig.push(97 + (i % 26)) }
+    }
+    var qref = qbig
+    let qorig = qbig
+    std.csv.push_field_bytes(mut qref, qorig, 0, qorig.len())
+    std.csv.push_field_bytes(mut qbig, qbig, 0, qbig.len())
+    assert_eq(qbig.len(), qref.len())
+    assert(str.from_bytes(qbig) == str.from_bytes(qref))
+
+    // 3. Same-buffer next_field (unquoted grow path & quoted path, >32 KiB)
+    var ucsv = Bytes.with_capacity(40000)
+    for i in 0..39999 { ucsv.push(97 + (i % 26)) }
+    ucsv.push(10)
+    var upos: i64 = 0
+    assert_eq(std.csv.next_field(ucsv, mut upos, mut ucsv), 2)
+    assert_eq(upos, 40000)
+    assert_eq(ucsv.len(), 79999)
+    assert_eq(ucsv[40000], 97)
+    assert_eq(ucsv[79998], 97 + (39998 % 26))
+
+    var qcsv = Bytes.with_capacity(40002)
+    qcsv.push(34)
+    for i in 0..39998 { qcsv.push(65 + (i % 26)) }
+    qcsv.push(34); qcsv.push(34); qcsv.push(34)
+    var qpos: i64 = 0
+    assert_eq(std.csv.next_field(qcsv, mut qpos, mut qcsv), 2)
+    assert_eq(qpos, 40002)
+    assert_eq(qcsv.len(), 40002 + 39999)
+    assert_eq(qcsv[40002], 65)
+    assert_eq(qcsv[40002 + 39998], 34)
+}
