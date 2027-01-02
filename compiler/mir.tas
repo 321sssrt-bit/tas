@@ -277,6 +277,43 @@ pub struct MirModule {
     orig_inst_cnt: i64,
 }
 
+pub fn mir_module_with_capacity(fn_cap: i64, blk_cap: i64, inst_cap: i64, extra_cap: i64) -> MirModule {
+    MirModule {
+        fn_names: StrVec.with_capacity(fn_cap),
+        fn_map: StrMap.new(),
+        fn_entry_blk: Vec.with_capacity(fn_cap),
+        fn_blk_start: Vec.with_capacity(fn_cap),
+        fn_blk_count: Vec.with_capacity(fn_cap),
+        fn_param_count: Vec.with_capacity(fn_cap),
+        fn_ret_ty: Vec.with_capacity(fn_cap),
+        fn_flags: Vec.with_capacity(fn_cap),
+
+        blk_fn: Vec.with_capacity(blk_cap),
+        blk_head: Vec.with_capacity(blk_cap),
+        blk_tail: Vec.with_capacity(blk_cap),
+        blk_succ0: Vec.with_capacity(blk_cap),
+        blk_succ1: Vec.with_capacity(blk_cap),
+        blk_loop_depth: Vec.with_capacity(blk_cap),
+        blk_idom: Vec.with_capacity(blk_cap),
+
+        inst_op: Vec.with_capacity(inst_cap),
+        inst_ty: Vec.with_capacity(inst_cap),
+        inst_a: Vec.with_capacity(inst_cap),
+        inst_b: Vec.with_capacity(inst_cap),
+        inst_c: Vec.with_capacity(inst_cap),
+        inst_blk: Vec.with_capacity(inst_cap),
+        inst_flags: Vec.with_capacity(inst_cap),
+        inst_prev: Vec.with_capacity(inst_cap),
+        inst_next: Vec.with_capacity(inst_cap),
+
+        extra: Vec.with_capacity(extra_cap),
+
+        ro_names: StrVec.new(),
+        ro_strings: StrVec.new(),
+        orig_inst_cnt: 0,
+    }
+}
+
 pub fn mir_module_new() -> MirModule {
     MirModule {
         fn_names: StrVec.new(),
@@ -312,6 +349,40 @@ pub fn mir_module_new() -> MirModule {
         ro_strings: StrVec.new(),
         orig_inst_cnt: 0,
     }
+}
+
+pub fn mir_module_reset(mut m: MirModule) {
+    m.fn_names.clear()
+    m.fn_map = StrMap.new()
+    m.fn_entry_blk.clear()
+    m.fn_blk_start.clear()
+    m.fn_blk_count.clear()
+    m.fn_param_count.clear()
+    m.fn_ret_ty.clear()
+    m.fn_flags.clear()
+
+    m.blk_fn.clear()
+    m.blk_head.clear()
+    m.blk_tail.clear()
+    m.blk_succ0.clear()
+    m.blk_succ1.clear()
+    m.blk_loop_depth.clear()
+    m.blk_idom.clear()
+
+    m.inst_op.clear()
+    m.inst_ty.clear()
+    m.inst_a.clear()
+    m.inst_b.clear()
+    m.inst_c.clear()
+    m.inst_blk.clear()
+    m.inst_flags.clear()
+    m.inst_prev.clear()
+    m.inst_next.clear()
+
+    m.extra.clear()
+    m.ro_names.clear()
+    m.ro_strings.clear()
+    m.orig_inst_cnt = 0
 }
 
 pub fn mir_fn_new(mut m: MirModule, name: str, param_count: i64, ret_ty: i64, is_extern: bool) -> i64 {
@@ -604,6 +675,53 @@ pub fn mir_call(mut m: MirModule, bid: i64, callee_fid: i64, cargs: Vec[i64], re
         m.extra.push(cargs[i])
         i += 1
     }
+    mir_append(mut m, bid, MIR_OP_CALL(), ret_ty, callee_fid, off, 0)
+}
+
+// Zero-alloc call emitters (optional sret >= 0 and/or recv >= 0 prepended directly into `m.extra`).
+pub fn mir_call_raw(mut m: MirModule, bid: i64, callee_fid: i64, sret: i64, recv: i64, cargs: Vec[i64], ret_ty: i64) -> i64 {
+    let off = m.extra.len()
+    var n = cargs.len()
+    if sret >= 0 { n += 1 }
+    if recv >= 0 { n += 1 }
+    m.extra.push(n)
+    if sret >= 0 { m.extra.push(sret) }
+    if recv >= 0 { m.extra.push(recv) }
+    var i: i64 = 0
+    while i < cargs.len() {
+        m.extra.push(cargs[i])
+        i += 1
+    }
+    mir_append(mut m, bid, MIR_OP_CALL(), ret_ty, callee_fid, off, 0)
+}
+
+pub fn mir_call0(mut m: MirModule, bid: i64, callee_fid: i64, ret_ty: i64) -> i64 {
+    let off = m.extra.len()
+    m.extra.push(0)
+    mir_append(mut m, bid, MIR_OP_CALL(), ret_ty, callee_fid, off, 0)
+}
+
+pub fn mir_call1(mut m: MirModule, bid: i64, callee_fid: i64, a0: i64, ret_ty: i64) -> i64 {
+    let off = m.extra.len()
+    m.extra.push(1)
+    m.extra.push(a0)
+    mir_append(mut m, bid, MIR_OP_CALL(), ret_ty, callee_fid, off, 0)
+}
+
+pub fn mir_call2(mut m: MirModule, bid: i64, callee_fid: i64, a0: i64, a1: i64, ret_ty: i64) -> i64 {
+    let off = m.extra.len()
+    m.extra.push(2)
+    m.extra.push(a0)
+    m.extra.push(a1)
+    mir_append(mut m, bid, MIR_OP_CALL(), ret_ty, callee_fid, off, 0)
+}
+
+pub fn mir_call3(mut m: MirModule, bid: i64, callee_fid: i64, a0: i64, a1: i64, a2: i64, ret_ty: i64) -> i64 {
+    let off = m.extra.len()
+    m.extra.push(3)
+    m.extra.push(a0)
+    m.extra.push(a1)
+    m.extra.push(a2)
     mir_append(mut m, bid, MIR_OP_CALL(), ret_ty, callee_fid, off, 0)
 }
 

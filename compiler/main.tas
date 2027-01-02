@@ -116,13 +116,13 @@ pub fn compile_native_opts(in_path: str, test_file: str, out_path: str, elf_mode
     var loaded = StrMap.new()
 
     // Parse user program first (and its `use "rel/path.tas"` dependencies)
-    let perr = parse_file(in_path, mut prog, mut loaded)
+    let perr = par_load_file_raw(in_path, mut prog, mut loaded, false)
     if perr.len() > 0 {
         std.io.eprintln(str.concat("tas: parse error: ", perr))
         return 1
     }
     if test_file.len() > 0 {
-        let terr = parse_file(test_file, mut prog, mut loaded)
+        let terr = par_load_file_raw(test_file, mut prog, mut loaded, false)
         if terr.len() > 0 {
             std.io.eprintln(str.concat("tas: parse error: ", terr))
             return 1
@@ -135,13 +135,14 @@ pub fn compile_native_opts(in_path: str, test_file: str, out_path: str, elf_mode
     // Optionally bundle zero-libc native stdlib (`stdlib/stdlib.tas` or `stdlib/stdlib_darwin.tas`)
     var has_rt = false
     if use_stdlib {
-        let serr = par_load_file(stdlib_path, mut prog, mut loaded, true)
+        let serr = par_load_file_raw(stdlib_path, mut prog, mut loaded, true)
         if serr.len() > 0 {
             std.io.eprintln(str.concat("tas: stdlib parse error: ", serr))
             return 1
         }
         has_rt = true
     }
+    par_resolve_forward_types(mut prog)
 
     let cerr = par_eval_consts(mut prog)
     if cerr.len() > 0 {
@@ -153,10 +154,10 @@ pub fn compile_native_opts(in_path: str, test_file: str, out_path: str, elf_mode
     if (flags & 32) != 0 { return 0 }
 
     if with_tests || test_mode {
-        let dummy_fh = Vec.zeroed(prog.fn_names.len())
-        let dummy_th = Vec.zeroed(prog.test_names.len())
+        let dummy_fh = Vec.new()
+        let dummy_th = Vec.new()
         var dummy_map = StrMap.new()
-        let _om = cache_synth_tests_and_hashes(mut prog, test_mode, with_tests, has_rt, dummy_fh, dummy_th, mut dummy_map)
+        let _om = cache_synth_tests_and_hashes(mut prog, test_mode, with_tests, has_rt, false, dummy_fh, dummy_th, mut dummy_map)
     }
 
     // Stage 1/2 supercompilation (or effect scan only under --glitchless)
