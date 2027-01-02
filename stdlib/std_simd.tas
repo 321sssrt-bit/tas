@@ -1,0 +1,482 @@
+// TAS Standard Library — Safe NEON SIMD (`std.simd`) & Bulk `Bytes` Operations
+//
+// Type-safe, bounds-checked wrappers over ARM64 NEON 128-bit integer vectors (`v128`)
+// and general-purpose vectorized `Bytes` slice kernels. All core vector ops and
+// `load_u8x16`/`store_u8x16` are single-block leaves so the MIR inliner folds them
+// directly into hardware NEON instructions with zero call overhead.
+
+use "rt_alloc.tas"
+use "rt_vec_bytes.tas"
+
+fn simd_check_slice(n: i64, off: i64, count: i64) {
+    if off < 0 || count < 0 || off > n || count > n - off {
+        __tas_trap_bounds()
+    }
+}
+
+// ---- Vector Construction, Lane Extract & Bounds-Checked 16-Byte Load/Store ----
+
+pub fn std_simd_splat_u8(x: i64) -> v128 {
+    __tas_vdup_16b(x)
+}
+
+pub fn std_simd_splat_u32(x: i64) -> v128 {
+    __tas_vdup_4s(x)
+}
+
+pub fn std_simd_splat_i64(x: i64) -> v128 {
+    __tas_vdup_2d(x)
+}
+
+pub fn std_simd_from_i64x2(lo: i64, hi: i64) -> v128 {
+    __tas_vins_i64(__tas_vdup_2d(lo), 1, hi)
+}
+
+pub fn std_simd_lo_i64(v: v128) -> i64 {
+    __tas_vext_i64(v, 0)
+}
+
+pub fn std_simd_hi_i64(v: v128) -> i64 {
+    __tas_vext_i64(v, 1)
+}
+
+pub fn std_simd_extract_i64(v: v128, lane: i64) -> i64 {
+    if lane == 0 { return __tas_vext_i64(v, 0) }
+    if lane == 1 { return __tas_vext_i64(v, 1) }
+    __tas_trap_bounds()
+    0
+}
+
+pub fn std_simd_load_u8x16(b: Bytes, off: i64) -> v128 {
+    let n = b.len()
+    __tas_bounds(off, n)
+    __tas_bounds(off + 15, n)
+    __tas_vload(__tas_load_i64(__tas_addr_of(b)) + off)
+}
+
+pub fn std_simd_store_u8x16(mut b: Bytes, off: i64, v: v128) {
+    let n = b.len()
+    __tas_bounds(off, n)
+    __tas_bounds(off + 15, n)
+    __tas_vstore(__tas_load_i64(__tas_addr_of(b)) + off, v)
+}
+
+pub fn std_simd_load_str_u8x16(s: str, off: i64) -> v128 {
+    let n = s.len()
+    __tas_bounds(off, n)
+    __tas_bounds(off + 15, n)
+    __tas_vload(__tas_str_data(s) + off)
+}
+
+// ---- Elementwise Arithmetic, Bitwise, Compare, Select, Table & Slide ----
+
+pub fn std_simd_add_u8x16(a: v128, b: v128) -> v128 { __tas_vadd_16b(a, b) }
+pub fn std_simd_sub_u8x16(a: v128, b: v128) -> v128 { __tas_vsub_16b(a, b) }
+pub fn std_simd_qsub_u8x16(a: v128, b: v128) -> v128 { __tas_vqsub_16b(a, b) }
+pub fn std_simd_add_u32x4(a: v128, b: v128) -> v128 { __tas_vadd_4s(a, b) }
+pub fn std_simd_sub_u32x4(a: v128, b: v128) -> v128 { __tas_vsub_4s(a, b) }
+pub fn std_simd_umin_u32x4(a: v128, b: v128) -> v128 { __tas_vumin_4s(a, b) }
+pub fn std_simd_add_i64x2(a: v128, b: v128) -> v128 { __tas_vadd_2d(a, b) }
+pub fn std_simd_sub_i64x2(a: v128, b: v128) -> v128 { __tas_vsub_2d(a, b) }
+
+pub fn std_simd_and_v128(a: v128, b: v128) -> v128 { __tas_vand(a, b) }
+pub fn std_simd_or_v128(a: v128, b: v128) -> v128 { __tas_vorr(a, b) }
+pub fn std_simd_xor_v128(a: v128, b: v128) -> v128 { __tas_veor(a, b) }
+pub fn std_simd_bic_v128(a: v128, b: v128) -> v128 { __tas_vbic(a, b) }
+pub fn std_simd_select_v128(mask: v128, if_true: v128, if_false: v128) -> v128 {
+    __tas_vbsl(mask, if_true, if_false)
+}
+
+pub fn std_simd_cmpeq_u8x16(a: v128, b: v128) -> v128 { __tas_vcmeq_16b(a, b) }
+pub fn std_simd_cmpgt_i8x16(a: v128, b: v128) -> v128 { __tas_vcmgt_16b(a, b) }
+pub fn std_simd_cmpgt_u8x16(a: v128, b: v128) -> v128 { __tas_vcmhi_16b(a, b) }
+pub fn std_simd_cmpge_i8x16(a: v128, b: v128) -> v128 { __tas_vcmge_16b(a, b) }
+pub fn std_simd_cmplt0_i8x16(a: v128) -> v128 { __tas_vcmlt0_16b(a) }
+pub fn std_simd_tbl1_u8x16(table: v128, idx: v128) -> v128 { __tas_vtbl1(table, idx) }
+
+// Single-instruction sliding-window helpers:
+//   slide_left1(prev, cur)  = [prev[15], cur[0..15]]  (NEON EXT #15)
+//   slide_right1(cur, next) = [cur[1..16], next[0]]   (NEON EXT #1)
+pub fn std_simd_slide_left1_u8x16(prev: v128, cur: v128) -> v128 {
+    __tas_vext_16b(prev, cur, 15)
+}
+
+pub fn std_simd_slide_right1_u8x16(cur: v128, next: v128) -> v128 {
+    __tas_vext_16b(cur, next, 1)
+}
+
+pub fn std_simd_ext_u8x16(a: v128, b: v128, imm: i64) -> v128 {
+    if imm < 0 || imm > 15 { __tas_trap_bounds() }
+    match imm {
+        0 => a,
+        1 => __tas_vext_16b(a, b, 1),
+        2 => __tas_vext_16b(a, b, 2),
+        3 => __tas_vext_16b(a, b, 3),
+        4 => __tas_vext_16b(a, b, 4),
+        5 => __tas_vext_16b(a, b, 5),
+        6 => __tas_vext_16b(a, b, 6),
+        7 => __tas_vext_16b(a, b, 7),
+        8 => __tas_vext_16b(a, b, 8),
+        9 => __tas_vext_16b(a, b, 9),
+        10 => __tas_vext_16b(a, b, 10),
+        11 => __tas_vext_16b(a, b, 11),
+        12 => __tas_vext_16b(a, b, 12),
+        13 => __tas_vext_16b(a, b, 13),
+        14 => __tas_vext_16b(a, b, 14),
+        _ => __tas_vext_16b(a, b, 15),
+    }
+}
+
+pub fn std_simd_shl_u8x16(v: v128, bits: i64) -> v128 {
+    if bits < 0 || bits > 7 { __tas_trap_bounds() }
+    match bits {
+        0 => v,
+        1 => __tas_vshl_16b(v, 1),
+        2 => __tas_vshl_16b(v, 2),
+        3 => __tas_vshl_16b(v, 3),
+        4 => __tas_vshl_16b(v, 4),
+        5 => __tas_vshl_16b(v, 5),
+        6 => __tas_vshl_16b(v, 6),
+        _ => __tas_vshl_16b(v, 7),
+    }
+}
+
+pub fn std_simd_shr_u8x16(v: v128, bits: i64) -> v128 {
+    if bits < 0 || bits > 7 { __tas_trap_bounds() }
+    match bits {
+        0 => v,
+        1 => __tas_vushr_16b(v, 1),
+        2 => __tas_vushr_16b(v, 2),
+        3 => __tas_vushr_16b(v, 3),
+        4 => __tas_vushr_16b(v, 4),
+        5 => __tas_vushr_16b(v, 5),
+        6 => __tas_vushr_16b(v, 6),
+        _ => __tas_vushr_16b(v, 7),
+    }
+}
+
+// ---- Horizontal Reductions & Bitmask ----
+
+// Exact sum of all 16 unsigned byte lanes (0..4080): splits high/low nibbles so each
+// 16-lane `vaddv_16b` sum is <= 240 (never overflows ARM64 8-bit ADDV B).
+pub fn std_simd_sum_u8x16(v: v128) -> i64 {
+    let hi = __tas_vaddv_16b(__tas_vushr_16b(v, 4))
+    let lo = __tas_vaddv_16b(__tas_vand(v, __tas_vdup_16b(15)))
+    (hi << 4) + lo
+}
+pub fn std_simd_max_u8x16(v: v128) -> i64 { __tas_vumaxv_16b(v) }
+pub fn std_simd_sum_i64x2(v: v128) -> i64 { __tas_vaddp_2d_sum(v) }
+pub fn std_simd_movemask_nibble(v: v128) -> i64 { __tas_vshrn4_u64(v) }
+
+// ---- High-Level Safe Bulk `Bytes` Operations ----
+
+pub fn std_simd_bytes_find(b: Bytes, start: i64, needle: i64) -> i64 {
+    let n = b.len()
+    if start < 0 || start > n { __tas_trap_bounds() }
+    if start == n { return -1 }
+    let base = __tas_load_i64(__tas_addr_of(b))
+    let target = needle & 255
+    let vkey = __tas_vdup_16b(target)
+    var i = start
+    while i + 64 <= n {
+        let m0 = __tas_vcmeq_16b(__tas_vload(base + i), vkey)
+        let m1 = __tas_vcmeq_16b(__tas_vload(base + i + 16), vkey)
+        let m2 = __tas_vcmeq_16b(__tas_vload(base + i + 32), vkey)
+        let m3 = __tas_vcmeq_16b(__tas_vload(base + i + 48), vkey)
+        let any = __tas_vorr(__tas_vorr(m0, m1), __tas_vorr(m2, m3))
+        if __tas_vumaxv_16b(any) != 0 {
+            let k0 = __tas_vshrn4_u64(m0)
+            if k0 != 0 { return i + ushr(ctz(k0), 2) }
+            let k1 = __tas_vshrn4_u64(m1)
+            if k1 != 0 { return i + 16 + ushr(ctz(k1), 2) }
+            let k2 = __tas_vshrn4_u64(m2)
+            if k2 != 0 { return i + 32 + ushr(ctz(k2), 2) }
+            let k3 = __tas_vshrn4_u64(m3)
+            return i + 48 + ushr(ctz(k3), 2)
+        }
+        i += 64
+    }
+    while i + 16 <= n {
+        let m = __tas_vshrn4_u64(__tas_vcmeq_16b(__tas_vload(base + i), vkey))
+        if m != 0 { return i + ushr(ctz(m), 2) }
+        i += 16
+    }
+    while i < n {
+        if __tas_load_u8(base + i) == target { return i }
+        i += 1
+    }
+    -1
+}
+
+pub fn std_simd_bytes_count(b: Bytes, needle: i64) -> i64 {
+    let n = b.len()
+    if n <= 0 { return 0 }
+    let base = __tas_load_i64(__tas_addr_of(b))
+    let target = needle & 255
+    let vkey = __tas_vdup_16b(target)
+    var total: i64 = 0
+    var i: i64 = 0
+    // Accumulate 12 vectors (192 bytes: max total across all 16 lanes = 192 <= 255, exact for ADDV B)
+    while i + 192 <= n {
+        var acc = __tas_vdup_16b(0)
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 16), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 32), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 48), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 64), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 80), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 96), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 112), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 128), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 144), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 160), vkey))
+        acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i + 176), vkey))
+        total += __tas_vaddv_16b(acc)
+        i += 192
+    }
+    if i + 16 <= n {
+        var acc = __tas_vdup_16b(0)
+        while i + 16 <= n {
+            acc = __tas_vsub_16b(acc, __tas_vcmeq_16b(__tas_vload(base + i), vkey))
+            i += 16
+        }
+        total += __tas_vaddv_16b(acc)
+    }
+    while i < n {
+        if __tas_load_u8(base + i) == target { total += 1 }
+        i += 1
+    }
+    total
+}
+
+pub fn std_simd_bytes_sum(b: Bytes) -> i64 {
+    let n = b.len()
+    if n <= 0 { return 0 }
+    let base = __tas_load_i64(__tas_addr_of(b))
+    let m15 = __tas_vdup_16b(15)
+    var hi_sum: i64 = 0
+    var lo_sum: i64 = 0
+    var i: i64 = 0
+    while i + 64 <= n {
+        let v0 = __tas_vload(base + i)
+        let v1 = __tas_vload(base + i + 16)
+        let v2 = __tas_vload(base + i + 32)
+        let v3 = __tas_vload(base + i + 48)
+        hi_sum += __tas_vaddv_16b(__tas_vushr_16b(v0, 4)) + __tas_vaddv_16b(__tas_vushr_16b(v1, 4)) +
+                  __tas_vaddv_16b(__tas_vushr_16b(v2, 4)) + __tas_vaddv_16b(__tas_vushr_16b(v3, 4))
+        lo_sum += __tas_vaddv_16b(__tas_vand(v0, m15)) + __tas_vaddv_16b(__tas_vand(v1, m15)) +
+                  __tas_vaddv_16b(__tas_vand(v2, m15)) + __tas_vaddv_16b(__tas_vand(v3, m15))
+        i += 64
+    }
+    while i + 16 <= n {
+        let v = __tas_vload(base + i)
+        hi_sum += __tas_vaddv_16b(__tas_vushr_16b(v, 4))
+        lo_sum += __tas_vaddv_16b(__tas_vand(v, m15))
+        i += 16
+    }
+    var total = (hi_sum << 4) + lo_sum
+    while i < n {
+        total += __tas_load_u8(base + i)
+        i += 1
+    }
+    total
+}
+
+pub fn std_simd_bytes_fill(mut b: Bytes, start: i64, count: i64, val: i64) {
+    simd_check_slice(b.len(), start, count)
+    if count == 0 { return }
+    let dst = __tas_load_i64(__tas_addr_of(b)) + start
+    let byte = val & 255
+    var p = dst
+    let end = dst + count
+    let end64 = end - 64
+    if p <= end64 {
+        let v = __tas_vdup_16b(byte)
+        while p <= end64 {
+            __tas_vstore(p, v)
+            __tas_vstore(p + 16, v)
+            __tas_vstore(p + 32, v)
+            __tas_vstore(p + 48, v)
+            p += 64
+        }
+    }
+    let end16 = end - 16
+    if p <= end16 {
+        let v = __tas_vdup_16b(byte)
+        while p <= end16 {
+            __tas_vstore(p, v)
+            p += 16
+        }
+    }
+    while p < end {
+        __tas_store_u8(p, byte)
+        p += 1
+    }
+}
+
+pub fn std_simd_bytes_copy(mut dst: Bytes, dst_off: i64, src: Bytes, src_off: i64, count: i64) {
+    simd_check_slice(dst.len(), dst_off, count)
+    simd_check_slice(src.len(), src_off, count)
+    if count == 0 { return }
+    let dp = __tas_load_i64(__tas_addr_of(dst)) + dst_off
+    let sp = __tas_load_i64(__tas_addr_of(src)) + src_off
+    __tas_memmove(dp, sp, count)
+}
+
+pub fn std_simd_bytes_eq(a: Bytes, a_off: i64, b: Bytes, b_off: i64, count: i64) -> bool {
+    simd_check_slice(a.len(), a_off, count)
+    simd_check_slice(b.len(), b_off, count)
+    if count == 0 { return true }
+    let pa = __tas_load_i64(__tas_addr_of(a)) + a_off
+    let pb = __tas_load_i64(__tas_addr_of(b)) + b_off
+    if pa == pb { return true }
+    var i: i64 = 0
+    while i + 64 <= count {
+        let d0 = __tas_veor(__tas_vload(pa + i), __tas_vload(pb + i))
+        let d1 = __tas_veor(__tas_vload(pa + i + 16), __tas_vload(pb + i + 16))
+        let d2 = __tas_veor(__tas_vload(pa + i + 32), __tas_vload(pb + i + 32))
+        let d3 = __tas_veor(__tas_vload(pa + i + 48), __tas_vload(pb + i + 48))
+        let any = __tas_vorr(__tas_vorr(d0, d1), __tas_vorr(d2, d3))
+        if __tas_vumaxv_16b(any) != 0 { return false }
+        i += 64
+    }
+    while i + 16 <= count {
+        if __tas_vumaxv_16b(__tas_veor(__tas_vload(pa + i), __tas_vload(pb + i))) != 0 {
+            return false
+        }
+        i += 16
+    }
+    while i < count {
+        if __tas_load_u8(pa + i) != __tas_load_u8(pb + i) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn std_simd_bytes_xor_slice(mut dst: Bytes, dst_off: i64, src: Bytes, src_off: i64, count: i64) {
+    simd_check_slice(dst.len(), dst_off, count)
+    simd_check_slice(src.len(), src_off, count)
+    if count == 0 { return }
+    let dp = __tas_load_i64(__tas_addr_of(dst)) + dst_off
+    let sp = __tas_load_i64(__tas_addr_of(src)) + src_off
+    if dp > sp && dp < sp + count {
+        var i = count - 1
+        while i >= 0 {
+            __tas_store_u8(dp + i, __tas_load_u8(dp + i) ^ __tas_load_u8(sp + i))
+            i -= 1
+        }
+        return
+    }
+    var i: i64 = 0
+    while i + 64 <= count {
+        __tas_vstore(dp + i,      __tas_veor(__tas_vload(dp + i),      __tas_vload(sp + i)))
+        __tas_vstore(dp + i + 16, __tas_veor(__tas_vload(dp + i + 16), __tas_vload(sp + i + 16)))
+        __tas_vstore(dp + i + 32, __tas_veor(__tas_vload(dp + i + 32), __tas_vload(sp + i + 32)))
+        __tas_vstore(dp + i + 48, __tas_veor(__tas_vload(dp + i + 48), __tas_vload(sp + i + 48)))
+        i += 64
+    }
+    while i + 16 <= count {
+        __tas_vstore(dp + i, __tas_veor(__tas_vload(dp + i), __tas_vload(sp + i)))
+        i += 16
+    }
+    while i < count {
+        __tas_store_u8(dp + i, __tas_load_u8(dp + i) ^ __tas_load_u8(sp + i))
+        i += 1
+    }
+}
+
+pub fn std_simd_bytes_and_slice(mut dst: Bytes, dst_off: i64, src: Bytes, src_off: i64, count: i64) {
+    simd_check_slice(dst.len(), dst_off, count)
+    simd_check_slice(src.len(), src_off, count)
+    if count == 0 { return }
+    let dp = __tas_load_i64(__tas_addr_of(dst)) + dst_off
+    let sp = __tas_load_i64(__tas_addr_of(src)) + src_off
+    if dp > sp && dp < sp + count {
+        var i = count - 1
+        while i >= 0 {
+            __tas_store_u8(dp + i, __tas_load_u8(dp + i) & __tas_load_u8(sp + i))
+            i -= 1
+        }
+        return
+    }
+    var i: i64 = 0
+    while i + 64 <= count {
+        __tas_vstore(dp + i,      __tas_vand(__tas_vload(dp + i),      __tas_vload(sp + i)))
+        __tas_vstore(dp + i + 16, __tas_vand(__tas_vload(dp + i + 16), __tas_vload(sp + i + 16)))
+        __tas_vstore(dp + i + 32, __tas_vand(__tas_vload(dp + i + 32), __tas_vload(sp + i + 32)))
+        __tas_vstore(dp + i + 48, __tas_vand(__tas_vload(dp + i + 48), __tas_vload(sp + i + 48)))
+        i += 64
+    }
+    while i + 16 <= count {
+        __tas_vstore(dp + i, __tas_vand(__tas_vload(dp + i), __tas_vload(sp + i)))
+        i += 16
+    }
+    while i < count {
+        __tas_store_u8(dp + i, __tas_load_u8(dp + i) & __tas_load_u8(sp + i))
+        i += 1
+    }
+}
+
+pub fn std_simd_bytes_or_slice(mut dst: Bytes, dst_off: i64, src: Bytes, src_off: i64, count: i64) {
+    simd_check_slice(dst.len(), dst_off, count)
+    simd_check_slice(src.len(), src_off, count)
+    if count == 0 { return }
+    let dp = __tas_load_i64(__tas_addr_of(dst)) + dst_off
+    let sp = __tas_load_i64(__tas_addr_of(src)) + src_off
+    if dp > sp && dp < sp + count {
+        var i = count - 1
+        while i >= 0 {
+            __tas_store_u8(dp + i, __tas_load_u8(dp + i) | __tas_load_u8(sp + i))
+            i -= 1
+        }
+        return
+    }
+    var i: i64 = 0
+    while i + 64 <= count {
+        __tas_vstore(dp + i,      __tas_vorr(__tas_vload(dp + i),      __tas_vload(sp + i)))
+        __tas_vstore(dp + i + 16, __tas_vorr(__tas_vload(dp + i + 16), __tas_vload(sp + i + 16)))
+        __tas_vstore(dp + i + 32, __tas_vorr(__tas_vload(dp + i + 32), __tas_vload(sp + i + 32)))
+        __tas_vstore(dp + i + 48, __tas_vorr(__tas_vload(dp + i + 48), __tas_vload(sp + i + 48)))
+        i += 64
+    }
+    while i + 16 <= count {
+        __tas_vstore(dp + i, __tas_vorr(__tas_vload(dp + i), __tas_vload(sp + i)))
+        i += 16
+    }
+    while i < count {
+        __tas_store_u8(dp + i, __tas_load_u8(dp + i) | __tas_load_u8(sp + i))
+        i += 1
+    }
+}
+
+pub fn std_simd_bytes_add_slice(mut dst: Bytes, dst_off: i64, src: Bytes, src_off: i64, count: i64) {
+    simd_check_slice(dst.len(), dst_off, count)
+    simd_check_slice(src.len(), src_off, count)
+    if count == 0 { return }
+    let dp = __tas_load_i64(__tas_addr_of(dst)) + dst_off
+    let sp = __tas_load_i64(__tas_addr_of(src)) + src_off
+    if dp > sp && dp < sp + count {
+        var i = count - 1
+        while i >= 0 {
+            __tas_store_u8(dp + i, (__tas_load_u8(dp + i) + __tas_load_u8(sp + i)) & 255)
+            i -= 1
+        }
+        return
+    }
+    var i: i64 = 0
+    while i + 64 <= count {
+        __tas_vstore(dp + i,      __tas_vadd_16b(__tas_vload(dp + i),      __tas_vload(sp + i)))
+        __tas_vstore(dp + i + 16, __tas_vadd_16b(__tas_vload(dp + i + 16), __tas_vload(sp + i + 16)))
+        __tas_vstore(dp + i + 32, __tas_vadd_16b(__tas_vload(dp + i + 32), __tas_vload(sp + i + 32)))
+        __tas_vstore(dp + i + 48, __tas_vadd_16b(__tas_vload(dp + i + 48), __tas_vload(sp + i + 48)))
+        i += 64
+    }
+    while i + 16 <= count {
+        __tas_vstore(dp + i, __tas_vadd_16b(__tas_vload(dp + i), __tas_vload(sp + i)))
+        i += 16
+    }
+    while i < count {
+        __tas_store_u8(dp + i, (__tas_load_u8(dp + i) + __tas_load_u8(sp + i)) & 255)
+        i += 1
+    }
+}

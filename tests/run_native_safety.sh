@@ -96,6 +96,35 @@ for size in 31 33; do
     reject 'index out of bounds' "$exe"
 done
 
+for body in \
+    'var v = VecU32.zeroed(2); let unused = v.get(-1)' \
+    'var v = VecU32.zeroed(2); let unused = v.get(2)' \
+    'var v = VecU32.zeroed(2); v.set(-1, 1)' \
+    'var v = VecU32.zeroed(2); v.set(2, 1)' \
+    'var v = VecI32.zeroed(2); let unused = v.get(-1)' \
+    'var v = VecI32.zeroed(2); let unused = v.get(2)' \
+    'var v = VecI32.zeroed(2); v.set(-1, 1)' \
+    'var v = VecI32.zeroed(2); v.set(2, 1)' \
+    'let b = Bytes.zeroed(15); let unused = std.simd.load_u8x16(b, 0)' \
+    'let b = Bytes.zeroed(16); let unused = std.simd.load_u8x16(b, 1)' \
+    'let b = Bytes.zeroed(16); let unused = std.simd.load_u8x16(b, -1)' \
+    'var b = Bytes.zeroed(16); std.simd.store_u8x16(mut b, 1, std.simd.splat_u8(1))' \
+    'let a = std.simd.splat_u8(1); let unused = std.simd.ext_u8x16(a, a, 16)' \
+    'let a = std.simd.splat_u8(1); let unused = std.simd.extract_i64(a, 2)' \
+    'var b = Bytes.zeroed(16); std.simd.bytes_fill(mut b, 8, 9, 1)' \
+    'let b = Bytes.zeroed(16); let unused = std.simd.bytes_find(b, -1, 0)' \
+    'var v = Vec.zeroed(2); var k = Vec.zeroed(2); k[1] = 5; std.sort.counting_i64(mut v, k, 5)' \
+    'var v = Vec.zeroed(2); var k = Vec.zeroed(2); k[0] = -1; std.sort.counting_i64(mut v, k, 5)' \
+    'var v = Vec.zeroed(2); std.sort.counting_by_key(mut v, 64, 15)' \
+    'var q = BucketQueue.new(10); q.push(5, 1); q.push(4, 2)' \
+    'var q = BucketQueue.new(10); q.push(5, 1); q.push(16, 2)' \
+    'var q = BucketQueue.new(10); q.push(-1, 1)'; do
+    printf 'fn main() -> i64 { %s; 0 }\n' "$body" >"$src"
+    "$tas" build --no-pe "$src" -o "$exe"
+    reject 'index out of bounds' "$exe"
+done
+echo '  PASS  22 VecU32/VecI32/std.simd/std.sort/BucketQueue bounds traps'
+
 # Legacy file I/O and JSON documents work without any of the seven extra files.
 mkdir "$tmp/minimal"
 cp stdlib/rt_*.tas stdlib/stdlib.tas stdlib/std_json.tas "$tmp/minimal/"

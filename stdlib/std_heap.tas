@@ -6,6 +6,7 @@
 //  16: cap
 
 use "rt_alloc.tas"
+use "rt_vec_bytes.tas"
 
 pub struct RtBinaryHeap {
     data: i64,
@@ -213,4 +214,175 @@ pub fn __tas_heap_pop(mut h: RtBinaryHeap) -> i64 {
     }
     __tas_store_i64(db + (i << 3), last)
     top
+}
+
+// ---- Bounded-Weight Circular Bucket Priority Queue (Dial's Algorithm) ----
+//
+// O(1) push/pop for monotone non-negative integer priorities within window
+// `[cur_dist, cur_dist + max_delta]`. Uses power-of-two ring slots with a 64-bit
+// occupancy bitset (`ctz` jump over empty buckets) and a LIFO 32-bit node pool
+// free-list so peak memory tracks live items rather than total pushes.
+
+pub struct BucketQueue {
+    heads: Bytes,
+    bits: Vec[i64],
+    pool_val: Vec[i64],
+    pool_next: Bytes,
+    mask: i64,
+    wmask: i64,
+    max_delta: i64,
+    cur_dist: i64,
+    last_dist: i64,
+    len: i64,
+    free_head: i64,
+}
+
+impl BucketQueue {
+    pub fn with_capacity(max_delta: i64, cap: i64) -> BucketQueue {
+        if max_delta < 0 || max_delta > (1 << 24) { __tas_trap_bounds() }
+        if cap < 0 || cap > (1 << 56) { __tas_trap_oom() }
+        var nslots: i64 = 64
+        let need = max_delta + 1
+        while nslots < need { nslots = nslots << 1 }
+        let hbytes = nslots << 2
+        var heads = Bytes.with_capacity(hbytes)
+        let hhdr = __tas_addr_of(heads)
+        __tas_memset(__tas_load_i64(hhdr), 255, hbytes)
+        __tas_store_i64(hhdr + 8, hbytes)
+        let nwords = ushr(nslots, 6)
+        let bits = Vec.zeroed(nwords)
+        let pool_val = Vec.with_capacity(cap)
+        var pnext = Bytes.new()
+        if cap > 0 { pnext = Bytes.with_capacity(cap << 2) }
+        BucketQueue {
+            heads: heads,
+            bits: bits,
+            pool_val: pool_val,
+            pool_next: pnext,
+            mask: nslots - 1,
+            wmask: nwords - 1,
+            max_delta: max_delta,
+            cur_dist: -1,
+            last_dist: 0,
+            len: 0,
+            free_head: -1,
+        }
+    }
+
+    pub fn new(max_delta: i64) -> BucketQueue {
+        BucketQueue.with_capacity(max_delta, 64)
+    }
+
+    pub fn len(self) -> i64 { self.len }
+    pub fn is_empty(self) -> bool { self.len == 0 }
+    pub fn max_delta(self) -> i64 { self.max_delta }
+    pub fn cur_dist(self) -> i64 { if self.cur_dist < 0 { 0 } else { self.cur_dist } }
+    pub fn last_dist(self) -> i64 { self.last_dist }
+
+    pub fn push(mut self, dist: i64, val: i64) {
+        if dist < 0 { __tas_trap_bounds() }
+        if self.cur_dist < 0 {
+            self.cur_dist = dist
+        } else {
+            let delta = dist - self.cur_dist
+            if delta < 0 || delta > self.max_delta {
+                if self.len == 0 {
+                    self.cur_dist = dist
+                } else {
+                    __tas_trap_bounds()
+                }
+            }
+        }
+        var node: i64 = 0
+        if self.free_head >= 0 {
+            node = self.free_head
+            let pnext_ptr = __tas_load_i64(__tas_addr_of(self.pool_next))
+            self.free_head = (__tas_load_u32(pnext_ptr + (node << 2)) << 32) >> 32
+            __tas_store_i64(__tas_load_i64(__tas_addr_of(self.pool_val)) + (node << 3), val)
+        } else {
+            node = self.pool_val.len()
+            if node >= 0x7FFFFFFF { __tas_trap_oom() }
+            self.pool_val.push(val)
+            let nhdr = __tas_addr_of(self.pool_next)
+            let nblen = __tas_load_i64(nhdr + 8)
+            if nblen + 4 > __tas_load_i64(nhdr + 16) {
+                self.pool_next.push_u32_le(-1)
+            } else {
+                __tas_store_u32(__tas_load_i64(nhdr) + nblen, -1)
+                __tas_store_i64(nhdr + 8, nblen + 4)
+            }
+        }
+        let slot = dist & self.mask
+        let hptr = __tas_load_i64(__tas_addr_of(self.heads))
+        let hp = hptr + (slot << 2)
+        let old_h = (__tas_load_u32(hp) << 32) >> 32
+        let pnext_ptr = __tas_load_i64(__tas_addr_of(self.pool_next))
+        __tas_store_u32(pnext_ptr + (node << 2), old_h)
+        __tas_store_u32(hp, node)
+        if old_h < 0 {
+            let wi = ushr(slot, 6)
+            let bp = __tas_load_i64(__tas_addr_of(self.bits)) + (wi << 3)
+            __tas_store_i64(bp, __tas_load_i64(bp) | (1 << (slot & 63)))
+        }
+        self.len += 1
+    }
+
+    pub fn pop(mut self) -> i64 {
+        if self.len <= 0 { return -1 }
+        let hptr = __tas_load_i64(__tas_addr_of(self.heads))
+        var slot = self.cur_dist & self.mask
+        var hp = hptr + (slot << 2)
+        var node = (__tas_load_u32(hp) << 32) >> 32
+        if node < 0 {
+            let bptr = __tas_load_i64(__tas_addr_of(self.bits))
+            let w0 = ushr(slot, 6)
+            let sh = slot & 63
+            let wval = __tas_load_i64(bptr + (w0 << 3)) & (-1 << sh)
+            if wval != 0 {
+                let ns = (w0 << 6) + ctz(wval)
+                self.cur_dist += ns - slot
+                slot = ns
+            } else {
+                var w = (w0 + 1) & self.wmask
+                while true {
+                    let bw = __tas_load_i64(bptr + (w << 3))
+                    if bw != 0 {
+                        let ns = (w << 6) + ctz(bw)
+                        self.cur_dist += (ns - slot) & self.mask
+                        slot = ns
+                        break
+                    }
+                    w = (w + 1) & self.wmask
+                }
+            }
+            hp = hptr + (slot << 2)
+            node = (__tas_load_u32(hp) << 32) >> 32
+        }
+        let pnext_ptr = __tas_load_i64(__tas_addr_of(self.pool_next))
+        let nxt = (__tas_load_u32(pnext_ptr + (node << 2)) << 32) >> 32
+        __tas_store_u32(hp, nxt)
+        if nxt < 0 {
+            let wi = ushr(slot, 6)
+            let bp = __tas_load_i64(__tas_addr_of(self.bits)) + (wi << 3)
+            __tas_store_i64(bp, __tas_load_i64(bp) & ((1 << (slot & 63)) ^ -1))
+        }
+        __tas_store_u32(pnext_ptr + (node << 2), self.free_head)
+        self.free_head = node
+        self.len -= 1
+        self.last_dist = self.cur_dist
+        __tas_load_i64(__tas_load_i64(__tas_addr_of(self.pool_val)) + (node << 3))
+    }
+
+    pub fn clear(mut self) {
+        let hbytes = (self.mask + 1) << 2
+        __tas_memset(__tas_load_i64(__tas_addr_of(self.heads)), 255, hbytes)
+        let nwords = self.wmask + 1
+        __tas_memzero(__tas_load_i64(__tas_addr_of(self.bits)), nwords << 3)
+        self.pool_val.clear()
+        __tas_store_i64(__tas_addr_of(self.pool_next) + 8, 0)
+        self.cur_dist = -1
+        self.last_dist = 0
+        self.len = 0
+        self.free_head = -1
+    }
 }

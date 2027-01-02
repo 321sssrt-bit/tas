@@ -655,11 +655,9 @@ fn cache_load_unit(file_path: str, is_std: i64, umbrella: bool, allow_stubs: boo
         let rel = uses[ui]
         let full = par_join_path(cur_dir, rel)
         if (!umbrella || par_stdlib_required(prog, rel)) && !loaded.has(full) {
-            if umbrella && str.eq(rel, "std_rand.tas") && (prog.struct_map.has("Rng") || prog.enum_map.has("Rng")) {
-                return "std.rand conflicts with an existing Rng type"
-            }
-            if umbrella && str.eq(rel, "std_date.tas") && (prog.struct_map.has("Date") || prog.enum_map.has("Date")) {
-                return "std.date conflicts with an existing Date type"
+            if umbrella {
+                let conf = par_stdlib_conflict(prog, rel)
+                if conf.len() > 0 { return conf }
             }
             let cerr = cache_load_unit(full, child_std, false, allow_stubs, mi, dirty_map,
                                        src_cache_map, src_cache_vals, mut prog, mut loaded, mut fr,
