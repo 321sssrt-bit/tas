@@ -75,6 +75,11 @@ pub fn rt_os_target() -> i64 {
     0
 }
 
+pub fn rt_os_pid() -> i64 {
+    // Linux AArch64 SYS_getpid = 172
+    __tas_syscall0(172)
+}
+
 pub fn rt_os_page_size() -> i64 {
     4096
 }

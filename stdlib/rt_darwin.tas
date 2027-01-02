@@ -46,6 +46,11 @@ pub fn rt_os_target() -> i64 {
     1
 }
 
+pub fn rt_os_pid() -> i64 {
+    // Darwin ARM64 SYS_getpid = 20
+    __tas_syscall0(20)
+}
+
 pub fn rt_os_page_size() -> i64 {
     16384
 }

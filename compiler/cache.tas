@@ -22,6 +22,7 @@ use "a64_isel.tas"
 use "lower_mir.tas"
 
 // Host OS/runtime bridges: Stage-0 stubs; redirected to stdlib `rt_*` under native compile.
+pub fn tas_host_pid() -> i64 { 0 }
 pub fn tas_host_mkdir(path: str) -> i64 { -1 }
 pub fn tas_host_stat_sig(path: str) -> i64 { 0 }
 pub fn tas_host_rename(old_p: str, new_p: str) -> i64 { -1 }
@@ -89,7 +90,7 @@ fn cache_hex16(v: i64) -> str {
 }
 
 fn cache_write_atomic(path: str, data: Bytes) {
-    let tmp = str.concat(path, ".tmp")
+    let tmp = str.concat(path, str.concat(".tmp.", str.from_i64(tas_host_pid())))
     if std.io.write_bytes(tmp, data) {
         let _rc = tas_host_rename(tmp, path)
     }
@@ -345,10 +346,12 @@ fn slice_validate_payload(raw: Bytes, poff: i64, end_pos: i64) -> bool {
     for _j in 0..n_rel {
         let roff = br_u32(raw, mut r, end_pos)
         let tag = br_u32(raw, mut r, end_pos)
-        if r.ok == 0 || roff < 0 || (roff & 3) != 0 || roff + 4 > code_len { return false }
         let rkind = tag & 7
         let has_add = (tag >> 3) & 1
         let sidx = ushr(tag, 4)
+        var need_bytes: i64 = 4
+        if rkind == ELF_REL_ADRP_ADD() { need_bytes = 8 }
+        if r.ok == 0 || roff < 0 || (roff & 3) != 0 || roff + need_bytes > code_len { return false }
         if rkind < 1 || rkind > 4 || sidx < 0 || sidx >= n_syms { return false }
         if has_add != 0 {
             let _add = br_u64(raw, mut r, end_pos)
@@ -578,18 +581,16 @@ pub fn cache_synth_tests_and_hashes(mut prog: AstProgram, test_mode: bool, with_
     let existing = ast_find_fn(prog, "main")
     let r_call = synth_call0(mut prog, "__tas_test_runner")
 
-    if with_tests && existing >= 0 {
+    if with_tests && existing >= 0 && has_rt && ast_find_fn(prog, "__tas_should_run_tests") >= 0 {
         let user_rk = prog.fn_ret_ty_kind[existing]
         prog.fn_names[existing] = "__tas_user_main"
         prog.fn_map.insert("__tas_user_main", existing)
 
         var mstmts = Vec.new()
-        if has_rt && ast_find_fn(prog, "__tas_should_run_tests") >= 0 {
-            var tstmts = Vec.new()
-            tstmts.push(ast_new_stmt(mut prog, AST_STMT_RETURN(), 0, r_call, 0, 0, 0, 0))
-            mstmts.push(ast_new_stmt(mut prog, AST_STMT_IF(), 0, synth_call0(mut prog, "__tas_should_run_tests"),
-                                     ast_new_block(mut prog, tstmts, -1), -1, 0, 0))
-        }
+        var tstmts = Vec.new()
+        tstmts.push(ast_new_stmt(mut prog, AST_STMT_RETURN(), 0, r_call, 0, 0, 0, 0))
+        mstmts.push(ast_new_stmt(mut prog, AST_STMT_IF(), 0, synth_call0(mut prog, "__tas_should_run_tests"),
+                                 ast_new_block(mut prog, tstmts, -1), -1, 0, 0))
         let um_call = synth_call0(mut prog, "__tas_user_main")
         var mtail = um_call
         if user_rk == AST_TY_VOID() {

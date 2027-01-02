@@ -88,7 +88,7 @@ pub fn cli_find_stdlib(target_os: i64) -> str {
 }
 
 pub fn cli_print_usage() {
-    std.io.eprintln("TAS 7.114.514 — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
+    std.io.eprintln("TAS 8.114.514 — Pure .tas Zero-Toolchain AArch64 Compiler (Linux ELF-64 & macOS Mach-O)")
     std.io.eprintln("Usage:")
     std.io.eprintln("  tas build   <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test] [--with-tests] [--test-file <tests.tas>] [--fast] [--dev] [--cache-dir <dir>] [--no-cache] [--no-pe] [--glitchless|--no-deforest] [--elf-mode compact|clean|golf] [--stdlib <path>] [--no-stdlib] [--emit-mir]")
     std.io.eprintln("  tas test    <file.tas> [-o <out>] [--target linux-arm64|macos-arm64] [--test-file <tests.tas>] [--fast] [--dev] [--cache-dir <dir>] [--no-cache] [--glitchless] [--stdlib <path>]")
@@ -292,7 +292,7 @@ pub fn cmd_inspect(in_path: str, no_pe: bool, glitchless: bool, elf_mode: i64, t
             applied = sc_run_stage12(mut prog, user_fns)
         }
 
-        println(str.concat("TAS 7.114.514 Inspection: ", in_path))
+        println(str.concat("TAS 8.114.514 Inspection: ", in_path))
         println(str.concat("  AST      : ", str.concat(str.from_i64(prog.struct_names.len()),
             str.concat(" struct(s), ", str.concat(str.from_i64(prog.enum_names.len()),
             str.concat(" enum(s), ", str.concat(str.from_i64(prog.fn_names.len()), " fn(s)")))))))
@@ -333,9 +333,9 @@ pub fn main() -> i64 {
     let cmd = args.str(0)
     if str.eq(cmd, "--version") || str.eq(cmd, "-V") {
         if host_target == TARGET_MACOS_ARM64() {
-            println("TAS 7.114.514 (aarch64-macos zero-toolchain)")
+            println("TAS 8.114.514 (aarch64-macos zero-toolchain)")
         } else {
-            println("TAS 7.114.514 (aarch64-linux zero-libc)")
+            println("TAS 8.114.514 (aarch64-linux zero-libc)")
         }
         return 0
     }
@@ -446,6 +446,15 @@ pub fn main() -> i64 {
         if !stdlib_explicit { stdlib_path = cli_find_stdlib(target_os) }
         if !std.io.file_exists(stdlib_path) {
             std.io.eprintln(str.concat("tas: standard library not found (use --stdlib <path> or --no-stdlib): ", stdlib_path))
+            return 1
+        }
+    }
+    if !use_stdlib && with_tests {
+        if run_tests_after {
+            test_mode = true
+            with_tests = false
+        } else {
+            std.io.eprintln("tas: --with-tests requires stdlib (remove --no-stdlib)")
             return 1
         }
     }

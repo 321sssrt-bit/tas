@@ -373,6 +373,9 @@ pub fn low_try_intrinsic_call(prog: AstProgram, mut m: MirModule, mut ctx: Lower
             if str.eq(cname, "tas_host_os_target") && ast_find_fn(prog, "rt_os_target") >= 0 {
                 return low_call_named0(prog, mut m, mut ctx, "rt_os_target", AST_TY_I64(), -1)
             }
+            if str.eq(cname, "tas_host_pid") && ast_find_fn(prog, "rt_os_pid") >= 0 {
+                return low_call_named0(prog, mut m, mut ctx, "rt_os_pid", AST_TY_I64(), -1)
+            }
             if str.eq(cname, "tas_host_exe_path") && ast_find_fn(prog, "rt_os_exe_path") >= 0 {
                 return low_call_named0(prog, mut m, mut ctx, "rt_os_exe_path", AST_TY_STR(), -1)
             }
@@ -3358,9 +3361,11 @@ fn low_try_dot_columns(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx, iv
         else if low_is_var_named(prog, sl, iv) && !low_expr_uses_var(prog, sr, iv) { a_base_e = sr }
     }
     let step_rhs = prog.stmt_c[step]
-    let a_base_pure = (a_base_e == -1) || (a_base_e >= 0 && low_expr_is_pure_no_trap(prog, a_base_e, "", 0))
+    let a_base_pure = (a_base_e == -1) ||
+        (a_base_e >= 0 && !low_expr_uses_var(prog, a_base_e, pos) && low_expr_is_pure_no_trap(prog, a_base_e, "", 0))
     let can_hoist_bce = (a_base_e != -2) && a_base_pure &&
-        !low_expr_uses_var(prog, step_rhs, iv) && low_expr_is_pure_no_trap(prog, step_rhs, "", 0)
+        !low_expr_uses_var(prog, step_rhs, iv) && !low_expr_uses_var(prog, step_rhs, pos) &&
+        low_expr_is_pure_no_trap(prog, step_rhs, "", 0)
 
     let hdr = mir_blk_new(mut m, ctx.mir_fid)
     let body = mir_blk_new(mut m, ctx.mir_fid)
@@ -3534,6 +3539,8 @@ fn low_stmt_safe_for_row_tile(prog: AstProgram, ctx: LowerCtx, st: i64, forbid: 
     if sk == AST_STMT_ASSIGN() {
         let nm = prog.str_pool[prog.stmt_a[st]]
         for fi in 0..forbid.len() { if str.eq(nm, forbid[fi]) { return false } }
+        let avi = low_var_find(ctx, nm)
+        if avi >= 0 && avi < ctx.param_var_cnt && ctx.var_is_mut[avi] != 0 { return false }
         return !low_expr_may_mutate_any(prog, prog.stmt_c[st], forbid)
     }
     if sk == AST_STMT_INDEX_ASSIGN() || sk == AST_STMT_FIELD_ASSIGN() {
@@ -3558,9 +3565,15 @@ fn low_stmt_safe_for_row_tile(prog: AstProgram, ctx: LowerCtx, st: i64, forbid: 
         }
         return false
     }
-    if sk == AST_STMT_LET() { return !low_expr_may_mutate_any(prog, prog.stmt_d[st], forbid) }
+    if sk == AST_STMT_LET() {
+        let lnm = prog.str_pool[prog.stmt_a[st]]
+        for fi in 0..forbid.len() { if str.eq(lnm, forbid[fi]) { return false } }
+        return !low_expr_may_mutate_any(prog, prog.stmt_d[st], forbid)
+    }
     if sk == AST_STMT_EXPR() { return !low_expr_may_mutate_any(prog, prog.stmt_a[st], forbid) }
     if sk == AST_STMT_FOR() {
+        let fnm = prog.str_pool[prog.stmt_a[st]]
+        for fi in 0..forbid.len() { if str.eq(fnm, forbid[fi]) { return false } }
         if low_expr_may_mutate_any(prog, prog.stmt_b[st], forbid) ||
            low_expr_may_mutate_any(prog, prog.stmt_c[st], forbid) { return false }
         let fb = prog.stmt_e[st]
@@ -3588,6 +3601,7 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
     if str.eq(n_nm, i_nm) { return false }
     let n_idx = low_var_find(ctx, n_nm)
     if n_idx < 0 || ctx.var_ty_k[n_idx] != AST_TY_I64() { return false }
+    if n_idx < ctx.param_var_cnt && ctx.var_is_mut[n_idx] != 0 { return false }
 
     let outer_cnt = prog.blk_stmt_cnt[body_b]
     if (outer_cnt != 3 && outer_cnt != 4) || prog.blk_tail[body_b] >= 0 { return false }
@@ -3600,6 +3614,7 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
 
     if prog.stmt_kind[st_row] != AST_STMT_LET() { return false }
     let row_nm = prog.str_pool[prog.stmt_a[st_row]]
+    if str.eq(row_nm, i_nm) || str.eq(row_nm, n_nm) { return false }
     let row_e = prog.stmt_d[st_row]
     if prog.expr_kind[row_e] != AST_EXPR_BINOP() || prog.expr_a[row_e] != AST_OP_MUL() { return false }
     if !((low_is_var_named(prog, prog.expr_b[row_e], i_nm) && low_is_var_named(prog, prog.expr_c[row_e], n_nm)) ||
@@ -3640,9 +3655,13 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
     let st_p0 = prog.pool[w4_off + 4]
     if prog.stmt_kind[st_p0] != AST_STMT_LET() || !low_is_var_named(prog, prog.stmt_d[st_p0], j_nm) { return false }
     let p_nm = prog.str_pool[prog.stmt_a[st_p0]]
+    if str.eq(p_nm, i_nm) || str.eq(p_nm, n_nm) || str.eq(p_nm, row_nm) || str.eq(p_nm, j_nm) { return false }
+    for sk in 0..4 { if str.eq(p_nm, sum_nms[sk]) { return false } }
     let st_fork = prog.pool[w4_off + 5]
     if prog.stmt_kind[st_fork] != AST_STMT_FOR() || prog.stmt_d[st_fork] != 0 { return false }
     let k_nm = prog.str_pool[prog.stmt_a[st_fork]]
+    if str.eq(k_nm, i_nm) || str.eq(k_nm, n_nm) || str.eq(k_nm, row_nm) || str.eq(k_nm, j_nm) || str.eq(k_nm, p_nm) { return false }
+    for sk in 0..4 { if str.eq(k_nm, sum_nms[sk]) { return false } }
     if prog.expr_kind[prog.stmt_b[st_fork]] != AST_EXPR_INT() || prog.expr_a[prog.stmt_b[st_fork]] != 0 ||
        !low_is_var_named(prog, prog.stmt_c[st_fork], n_nm) { return false }
     let fk_blk = prog.stmt_e[st_fork]
@@ -3655,9 +3674,15 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
        prog.stmt_b[fkb5] != AST_ASSIGN_ADD() || !str.eq(prog.str_pool[prog.stmt_a[fkb5]], p_nm) ||
        !low_is_var_named(prog, prog.stmt_c[fkb5], n_nm) { return false }
     let v_nm = prog.str_pool[prog.stmt_a[fkb0]]
+    if str.eq(v_nm, i_nm) || str.eq(v_nm, n_nm) || str.eq(v_nm, row_nm) || str.eq(v_nm, j_nm) ||
+       str.eq(v_nm, p_nm) || str.eq(v_nm, k_nm) { return false }
+    for sk in 0..4 { if str.eq(v_nm, sum_nms[sk]) { return false } }
     let a_idx_e = prog.stmt_d[fkb0]
     if prog.expr_kind[a_idx_e] != AST_EXPR_INDEX() || prog.expr_kind[prog.expr_a[a_idx_e]] != AST_EXPR_VAR() { return false }
     let a_nm = prog.str_pool[prog.expr_a[prog.expr_a[a_idx_e]]]
+    if str.eq(a_nm, i_nm) || str.eq(a_nm, n_nm) || str.eq(a_nm, row_nm) || str.eq(a_nm, j_nm) ||
+       str.eq(a_nm, p_nm) || str.eq(a_nm, k_nm) || str.eq(a_nm, v_nm) { return false }
+    for sk in 0..4 { if str.eq(a_nm, sum_nms[sk]) { return false } }
     let a_vi = low_var_find(ctx, a_nm)
     if a_vi < 0 || ctx.var_ty_k[a_vi] != AST_TY_VEC_F64() { return false }
     let a_sub = prog.expr_b[a_idx_e]
@@ -3679,6 +3704,9 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
         let ld = prog.expr_c[mul]
         if prog.expr_kind[ld] != AST_EXPR_INDEX() || prog.expr_kind[prog.expr_a[ld]] != AST_EXPR_VAR() { return false }
         let bn = prog.str_pool[prog.expr_a[prog.expr_a[ld]]]
+        if str.eq(bn, i_nm) || str.eq(bn, n_nm) || str.eq(bn, row_nm) || str.eq(bn, j_nm) ||
+           str.eq(bn, p_nm) || str.eq(bn, k_nm) || str.eq(bn, v_nm) { return false }
+        for sk in 0..4 { if str.eq(bn, sum_nms[sk]) { return false } }
         let bi = low_var_find(ctx, bn)
         if bi < 0 || ctx.var_ty_k[bi] != AST_TY_VEC_F64() { return false }
         if si == 0 { b_nm = bn; b_vi = bi }
@@ -3883,10 +3911,15 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
         let _ws = mir_append(mut m, b_ej_body, MIR_OP_FSTORE64(), MIR_TY_VOID(), sslot, sv, 0)
         low_var_push(mut ctx, sum_nms[si], sslot, AST_TY_F64(), -1, 0)
     }
+    let p_end_slot = mir_append(mut m, b_ej_body, MIR_OP_ALLOCA(), MIR_TY_PTR(), 8, 8, 0)
+    let p_end_v = mir_binop(mut m, b_ej_body, MIR_OP_ADD(), ej, nn)
+    let _wpe = mir_append(mut m, b_ej_body, MIR_OP_STORE64(), MIR_TY_VOID(), p_end_slot, p_end_v, 0)
+    low_var_push(mut ctx, p_nm, p_end_slot, AST_TY_I64(), -1, 0)
     ctx.cur_blk = b_ej_body
     for epi in 6..(w4_cnt - 1) {
         low_stmt(prog, mut m, mut ctx, prog.pool[w4_off + epi])
     }
+    low_emit_scope_frees(prog, mut m, mut ctx, saved_ej, -1)
     low_var_pop_to(mut ctx, saved_ej)
     let ej_nxt = mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), ej, c4)
     let _wejn = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), jr_slot, ej_nxt, 0)
@@ -3896,6 +3929,7 @@ fn low_try_neon_matmul_4x4(prog: AstProgram, mut m: MirModule, mut ctx: LowerCtx
     if st_wtail >= 0 {
         low_stmt(prog, mut m, mut ctx, st_wtail)
     }
+    low_emit_scope_frees(prog, mut m, mut ctx, saved_r, -1)
     low_var_pop_to(mut ctx, saved_r)
     let r_nxt = mir_binop(mut m, ctx.cur_blk, MIR_OP_ADD(), rcur, c1)
     let _wr1 = mir_append(mut m, ctx.cur_blk, MIR_OP_STORE64(), MIR_TY_VOID(), r_slot, r_nxt, 0)

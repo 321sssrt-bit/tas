@@ -4,12 +4,12 @@
 
 <h1 align="center">
   <img src="assets/tas-icon.png" width="36" height="36" align="absmiddle" alt="TAS">
-  TAS <code>ver0.114.514.3</code>
+  TAS <code>v8.114.514</code>
 </h1>
 
 <p align="center">
   <strong>Zero-overhead is too slow. Skip the frames.</strong><br>
-  100% Pure <code>.tas</code> Self-Hosted Zero-LLVM Native AArch64 · IEEE-754 <code>f64</code> &amp; NEON <code>f64x2</code> · Linux ELF-64 &amp; Self-Signed macOS Mach-O
+  100% Pure <code>.tas</code> Self-Hosted Zero-LLVM Native AArch64 · Fast Incremental <code>--dev</code> · <code>std.simd</code> &amp; <code>VecU32</code> · Linux ELF-64 &amp; Self-Signed macOS Mach-O
 </p>
 
 <p align="center">
@@ -27,7 +27,13 @@
 
 ---
 
-**TAS `ver0.114.514.3`** compiles directly from pure `.tas` to native AArch64 machine code with **zero LLVM, zero C runtime, and zero external linker or `codesign`** — emitting static Linux ELF-64 and self-signed macOS Mach-O binaries from a single `547 KiB` self-hosted compiler (`Stage-2 == Stage-3` byte-identical fixpoint under `PATH=/nonexistent`). Verified with **60/60 C11 + 47/47 zero-toolchain native tests**, live ASan+UBSan, and 3-round adversarial Astra Review (`0 P0 / 0 P1`).
+**TAS `v8.114.514`** compiles directly from pure `.tas` to native AArch64 machine code with **zero LLVM, zero C runtime, and zero external linker or `codesign`** — emitting static Linux ELF-64 and self-signed macOS Mach-O binaries from a single `694 KiB` (`710,702 B`) self-hosted compiler (`Stage-2 == Stage-3` byte-identical fixpoint under `PATH=/nonexistent`).
+
+### What's New in `v8.114.514`
+- **Fast Incremental Dev Loop (`--dev`, `tas test --dev`)**: Single-binary app + test dispatch (`--test` / `TAS_RUN_TESTS=1`), lazy stdlib parsing/typechecking, zero-allocation lexer views, and atomic PID-safe function-slice incremental cache (`cold == warm == --no-cache` byte-identical, cutting 11-round CompilerBench dev loops ~`6.9×`).
+- **AArch64 Codegen & MIR Optimizer**: Inline `str.byte_at` / `Bytes.push` / `Vec.pop`, multi-block small-function inlining + dead private function stripping, 3–5 way branchless `CSEL` `match` lowering, 4×4 NEON `f64x2` matmul microkernel with runtime non-alias guards, ≤32 B small-struct/small-array SROA, extended `while`/reverse/bitmask bounds-check elimination, zero-register `ALLOCA` `[x29, #off]` addressing, and `UBFX`/`SBFX`/range-compare fusion.
+- **High-Throughput Zero-Libc Stdlib**: Bounds-checked compact 32-bit containers (`VecU32` / `VecI32`), safe `std.simd` (`u8x16`/`u32x4` & bulk `Bytes` ops), stable counting sort (`std.sort.counting_u32_*`), `BucketQueue` (Dial's ring queue), single-probe `std.map.add` & zero-allocation slot cursors, 4 KiB BSS buffered `stdin` (`read_line_bytes` ~`69×` faster), 16 KiB initial string slab, and hardware-tuned `std.bigint` ($10^9$ base + `umulh` + Karatsuba), `std.regex` (NEON Glushkov prefilter + compact DFA), `std.json`, `std.csv`, and `std.sha256`.
+- **Verified Soundness**: Full C11 + 11 native test suites + 100+ bounds/invariant traps + ASan/UBSan + adversarial multi-model reviews (`Carbon` & `Astra`, all P0/P1 findings closed with regressions).
 
 ## 17/17 Arena — Power Unit: `1.00× Blood 0.0.28`
 
@@ -90,14 +96,18 @@ make && make test-native
 PATH=/nonexistent ./build/tas-stage2 build bench/tas_codegen/spectral_norm.tas -o /tmp/sn && /tmp/sn
 PATH=/nonexistent ./build/tas-stage2 build --glitchless bench/tas_stdlib/crc32c.tas -o /tmp/crc32c && /tmp/crc32c
 
+# Fast incremental dev loop (single binary + --test dispatch & atomic function-slice cache)
+PATH=/nonexistent ./build/tas-stage2 build --dev main.tas --test-file tests/all_test.tas -o /tmp/app
+PATH=/nonexistent ./build/tas-stage2 test --dev main.tas --test-file tests/all_test.tas -o /tmp/app
+
 # Cross-compile a self-signed macOS ARM64 Mach-O binary from Linux (zero codesign / zero Xcode)
 PATH=/nonexistent ./build/tas-stage2 build compiler/main.tas --target macos-arm64 -o /tmp/tas-macos
 ```
 
 ## Repository Layout
 
-- [`compiler/`](compiler/) — Pure `.tas` self-hosted compiler (lexer, SOA AST, supercompiler, SSA MIR + opts, AArch64 `i64`/`f64`/NEON codegen, ELF-64 &amp; signed Mach-O emitters)
-- [`stdlib/`](stdlib/) — Zero-libc Linux/macOS syscall runtime + 8 native stdlib kernels (`crc32c`, `sha256`, `base64`, `sort`, `map`, `heap`, `json`, `churn`)
+- [`compiler/`](compiler/) — Pure `.tas` self-hosted compiler (lexer, SOA AST, supercompiler, atomic L2 incremental cache, SSA MIR + opts, AArch64 `i64`/`f64`/NEON codegen, ELF-64 &amp; signed Mach-O emitters)
+- [`stdlib/`](stdlib/) — Zero-libc Linux/macOS syscall runtime + native stdlib (`VecU32`/`VecI32`, `std.simd`, `std.sort`, `std.heap`/`BucketQueue`, `std.map`, `std.bigint`, `std.regex`, `std.json`, `std.csv`, `std.sha256`, `std.crc32c`, `std.base64`, buffered `std.io`)
 - [`bootstrap/`](bootstrap/) — `PATH=/nonexistent` 3-stage fixpoint &amp; 47/47 native test verifier
 - [`src/`](src/) — Portable C11 Stage-0 bootstrap seed (`make test`: 60/60 + 4 + ASan/UBSan)
 - [`bench/`](bench/) &amp; [`tests/`](tests/) — 17-workload benchmark suites &amp; RFC/FIPS/IEEE-754/adversarial test suites
