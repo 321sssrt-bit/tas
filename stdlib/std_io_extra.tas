@@ -1,33 +1,107 @@
-// TAS v5 Standard Library — std.io extra helpers (stdin line/all readers & file removal)
+// TAS v5 Standard Library — std.io extra helpers (4 KiB BSS-buffered stdin reader & unlink)
 // Pure general-purpose zero-libc I/O built on rt_os_read / rt_os_unlink.
+//
+// BSS offsets used (inside 16 KiB __tas_rt_bss):
+//   [8192]        stdin_pos: i64
+//   [8200]        stdin_len: i64
+//   [8256..12352) stdin_buf[4096] (64B-aligned for NEON '\n' scan)
+
+use "rt_alloc.tas"
+
+fn io_append_raw(mut out: Bytes, sp: i64, cnt: i64) {
+    if cnt <= 0 { return }
+    let hdr = __tas_addr_of(out)
+    let cur = __tas_load_i64(hdr + 8)
+    let cap = __tas_load_i64(hdr + 16)
+    let need = cur + cnt
+    if need > cap {
+        var nc = cap
+        if nc <= 0 { nc = 64 }
+        while nc < need { nc = nc << 1 }
+        let nd = __tas_realloc(__tas_load_i64(hdr), nc)
+        __tas_store_i64(hdr, nd)
+        __tas_store_i64(hdr + 16, nc)
+    }
+    __tas_memcpy(__tas_load_i64(hdr) + cur, sp, cnt)
+    __tas_store_i64(hdr + 8, need)
+}
 
 pub fn std_io_read_line_bytes(mut out: Bytes) -> bool {
-    let tmp = __tas_alloca(8)
+    let bss = __tas_rt_bss()
+    let buf = bss + 8256
+    var pos = __tas_load_i64(bss + 8192)
+    var blen = __tas_load_i64(bss + 8200)
+    let vnl = __tas_vdup_16b(10)
     var got: i64 = 0
     var pending_cr = false
     while true {
-        let n = rt_os_read(0, tmp, 1)
-        if n <= 0 {
-            if pending_cr {
-                out.push(13)
+        if pos >= blen {
+            let n = rt_os_read(0, buf, 4096)
+            if n <= 0 {
+                __tas_store_i64(bss + 8192, 0)
+                __tas_store_i64(bss + 8200, 0)
+                if pending_cr {
+                    out.push(13)
+                }
+                return got > 0
             }
-            return got > 0
+            pos = 0
+            blen = n
         }
-        got += 1
-        let c = __tas_load_u8(tmp)
-        if c == 10 {
-            // Strip single trailing '\r' before '\n' (CRLF -> LF)
+        var i = pos
+        var nl_pos: i64 = -1
+        while i + 16 <= blen {
+            let m = __tas_vshrn4_u64(__tas_vcmeq_16b(__tas_vload(buf + i), vnl))
+            if m != 0 {
+                nl_pos = i + ushr(ctz(m), 2)
+                break
+            }
+            i += 16
+        }
+        if nl_pos < 0 {
+            while i < blen {
+                if __tas_load_u8(buf + i) == 10 {
+                    nl_pos = i
+                    break
+                }
+                i += 1
+            }
+        }
+        if nl_pos >= 0 {
+            var seg_end = nl_pos
+            if seg_end == pos {
+                // '\n' immediately follows pending '\r' across refill boundary (CRLF -> LF)
+                pending_cr = false
+            } else {
+                if pending_cr {
+                    out.push(13)
+                    pending_cr = false
+                }
+                if __tas_load_u8(buf + seg_end - 1) == 13 {
+                    seg_end -= 1
+                }
+                if seg_end > pos {
+                    io_append_raw(mut out, buf + pos, seg_end - pos)
+                }
+            }
+            __tas_store_i64(bss + 8192, nl_pos + 1)
+            __tas_store_i64(bss + 8200, blen)
             return true
         }
+        got += blen - pos
         if pending_cr {
             out.push(13)
             pending_cr = false
         }
-        if c == 13 {
+        var seg_end = blen
+        if seg_end > pos && __tas_load_u8(buf + seg_end - 1) == 13 {
+            seg_end -= 1
             pending_cr = true
-        } else {
-            out.push(c)
         }
+        if seg_end > pos {
+            io_append_raw(mut out, buf + pos, seg_end - pos)
+        }
+        pos = blen
     }
     got > 0
 }
@@ -41,16 +115,20 @@ pub fn std_io_read_line() -> str {
 }
 
 pub fn std_io_read_stdin() -> Bytes {
+    let bss = __tas_rt_bss()
+    let buf = bss + 8256
+    let pos = __tas_load_i64(bss + 8192)
+    let blen = __tas_load_i64(bss + 8200)
     var out = Bytes.with_capacity(4096)
-    let tmp = __tas_alloca(4096)
+    if pos < blen {
+        io_append_raw(mut out, buf + pos, blen - pos)
+        __tas_store_i64(bss + 8192, 0)
+        __tas_store_i64(bss + 8200, 0)
+    }
     while true {
-        let n = rt_os_read(0, tmp, 4096)
+        let n = rt_os_read(0, buf, 4096)
         if n <= 0 { break }
-        var i: i64 = 0
-        while i < n {
-            out.push(__tas_load_u8(tmp + i))
-            i += 1
-        }
+        io_append_raw(mut out, buf, n)
     }
     out
 }

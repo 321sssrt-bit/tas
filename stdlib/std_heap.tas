@@ -280,6 +280,20 @@ impl BucketQueue {
     pub fn last_dist(self) -> i64 { self.last_dist }
 
     pub fn push(mut self, dist: i64, val: i64) {
+        let mask = self.mask
+        let nslots = mask + 1
+        let hhdr = __tas_addr_of(self.heads)
+        let bhdr = __tas_addr_of(self.bits)
+        let pvhdr = __tas_addr_of(self.pool_val)
+        let pnhdr = __tas_addr_of(self.pool_next)
+        let bad = (mask & nslots) |
+                  (__tas_load_i64(hhdr + 8) ^ (nslots << 2)) |
+                  (self.wmask ^ (ushr(nslots, 6) - 1)) |
+                  (__tas_load_i64(bhdr + 8) ^ (self.wmask + 1)) |
+                  (__tas_load_i64(pnhdr + 8) ^ (__tas_load_i64(pvhdr + 8) << 2))
+        if bad != 0 || ugt(mask - 63, (1 << 25) - 64) || ugt(self.max_delta, mask) {
+            __tas_trap_bounds()
+        }
         if dist < 0 { __tas_trap_bounds() }
         if self.cur_dist < 0 {
             self.cur_dist = dist
@@ -296,6 +310,7 @@ impl BucketQueue {
         var node: i64 = 0
         if self.free_head >= 0 {
             node = self.free_head
+            __tas_bounds(node, self.pool_val.len())
             let pnext_ptr = __tas_load_i64(__tas_addr_of(self.pool_next))
             self.free_head = (__tas_load_u32(pnext_ptr + (node << 2)) << 32) >> 32
             __tas_store_i64(__tas_load_i64(__tas_addr_of(self.pool_val)) + (node << 3), val)
@@ -329,7 +344,21 @@ impl BucketQueue {
 
     pub fn pop(mut self) -> i64 {
         if self.len <= 0 { return -1 }
-        let hptr = __tas_load_i64(__tas_addr_of(self.heads))
+        let mask = self.mask
+        let nslots = mask + 1
+        let hhdr = __tas_addr_of(self.heads)
+        let bhdr = __tas_addr_of(self.bits)
+        let pvhdr = __tas_addr_of(self.pool_val)
+        let pnhdr = __tas_addr_of(self.pool_next)
+        let bad = (mask & nslots) |
+                  (__tas_load_i64(hhdr + 8) ^ (nslots << 2)) |
+                  (self.wmask ^ (ushr(nslots, 6) - 1)) |
+                  (__tas_load_i64(bhdr + 8) ^ (self.wmask + 1)) |
+                  (__tas_load_i64(pnhdr + 8) ^ (__tas_load_i64(pvhdr + 8) << 2))
+        if bad != 0 || ugt(mask - 63, (1 << 25) - 64) {
+            __tas_trap_bounds()
+        }
+        let hptr = __tas_load_i64(hhdr)
         var slot = self.cur_dist & self.mask
         var hp = hptr + (slot << 2)
         var node = (__tas_load_u32(hp) << 32) >> 32
@@ -343,8 +372,9 @@ impl BucketQueue {
                 self.cur_dist += ns - slot
                 slot = ns
             } else {
+                var rem = self.wmask + 1
                 var w = (w0 + 1) & self.wmask
-                while true {
+                while rem > 0 {
                     let bw = __tas_load_i64(bptr + (w << 3))
                     if bw != 0 {
                         let ns = (w << 6) + ctz(bw)
@@ -353,11 +383,14 @@ impl BucketQueue {
                         break
                     }
                     w = (w + 1) & self.wmask
+                    rem -= 1
                 }
+                if rem == 0 { __tas_trap_bounds() }
             }
             hp = hptr + (slot << 2)
             node = (__tas_load_u32(hp) << 32) >> 32
         }
+        __tas_bounds(node, self.pool_val.len())
         let pnext_ptr = __tas_load_i64(__tas_addr_of(self.pool_next))
         let nxt = (__tas_load_u32(pnext_ptr + (node << 2)) << 32) >> 32
         __tas_store_u32(hp, nxt)
@@ -374,7 +407,14 @@ impl BucketQueue {
     }
 
     pub fn clear(mut self) {
-        let hbytes = (self.mask + 1) << 2
+        let mask = self.mask
+        let nslots = mask + 1
+        if ugt(mask - 63, (1 << 25) - 64) || ugt(self.max_delta, mask) || (mask & nslots) != 0 ||
+           self.heads.len() != (nslots << 2) || self.wmask != ushr(nslots, 6) - 1 ||
+           self.bits.len() != self.wmask + 1 || self.pool_next.len() != (self.pool_val.len() << 2) {
+            __tas_trap_bounds()
+        }
+        let hbytes = nslots << 2
         __tas_memset(__tas_load_i64(__tas_addr_of(self.heads)), 255, hbytes)
         let nwords = self.wmask + 1
         __tas_memzero(__tas_load_i64(__tas_addr_of(self.bits)), nwords << 3)

@@ -71,17 +71,41 @@ pub fn std_simd_load_str_u8x16(s: str, off: i64) -> v128 {
 // ---- Elementwise Arithmetic, Bitwise, Compare, Select, Table & Slide ----
 
 pub fn std_simd_add_u8x16(a: v128, b: v128) -> v128 { __tas_vadd_16b(a, b) }
+pub fn std_simd_add3_u8x16(a: v128, b: v128, c: v128) -> v128 {
+    __tas_vadd_16b(__tas_vadd_16b(a, b), c)
+}
+pub fn std_simd_add4_u8x16(a: v128, b: v128, c: v128, d: v128) -> v128 {
+    __tas_vadd_16b(__tas_vadd_16b(a, b), __tas_vadd_16b(c, d))
+}
 pub fn std_simd_sub_u8x16(a: v128, b: v128) -> v128 { __tas_vsub_16b(a, b) }
 pub fn std_simd_qsub_u8x16(a: v128, b: v128) -> v128 { __tas_vqsub_16b(a, b) }
 pub fn std_simd_add_u32x4(a: v128, b: v128) -> v128 { __tas_vadd_4s(a, b) }
+pub fn std_simd_add3_u32x4(a: v128, b: v128, c: v128) -> v128 {
+    __tas_vadd_4s(__tas_vadd_4s(a, b), c)
+}
+pub fn std_simd_add4_u32x4(a: v128, b: v128, c: v128, d: v128) -> v128 {
+    __tas_vadd_4s(__tas_vadd_4s(a, b), __tas_vadd_4s(c, d))
+}
 pub fn std_simd_sub_u32x4(a: v128, b: v128) -> v128 { __tas_vsub_4s(a, b) }
 pub fn std_simd_umin_u32x4(a: v128, b: v128) -> v128 { __tas_vumin_4s(a, b) }
 pub fn std_simd_add_i64x2(a: v128, b: v128) -> v128 { __tas_vadd_2d(a, b) }
 pub fn std_simd_sub_i64x2(a: v128, b: v128) -> v128 { __tas_vsub_2d(a, b) }
 
 pub fn std_simd_and_v128(a: v128, b: v128) -> v128 { __tas_vand(a, b) }
+pub fn std_simd_and3_v128(a: v128, b: v128, c: v128) -> v128 {
+    __tas_vand(__tas_vand(a, b), c)
+}
 pub fn std_simd_or_v128(a: v128, b: v128) -> v128 { __tas_vorr(a, b) }
+pub fn std_simd_or3_v128(a: v128, b: v128, c: v128) -> v128 {
+    __tas_vorr(__tas_vorr(a, b), c)
+}
+pub fn std_simd_or4_v128(a: v128, b: v128, c: v128, d: v128) -> v128 {
+    __tas_vorr(__tas_vorr(a, b), __tas_vorr(c, d))
+}
 pub fn std_simd_xor_v128(a: v128, b: v128) -> v128 { __tas_veor(a, b) }
+pub fn std_simd_xor3_v128(a: v128, b: v128, c: v128) -> v128 {
+    __tas_veor(__tas_veor(a, b), c)
+}
 pub fn std_simd_bic_v128(a: v128, b: v128) -> v128 { __tas_vbic(a, b) }
 pub fn std_simd_select_v128(mask: v128, if_true: v128, if_false: v128) -> v128 {
     __tas_vbsl(mask, if_true, if_false)

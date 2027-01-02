@@ -5,6 +5,7 @@
 
 use "rt_alloc.tas"
 use "rt_vec_bytes.tas"
+use "std_vec32.tas"
 
 fn sort_isort_i64(a: i64, n: i64) {
     var i: i64 = 1
@@ -789,6 +790,260 @@ pub fn std_sort_counting_order(keys: Vec[i64], key_bound: i64) -> Vec[i64] {
         __tas_store_u32(cp, pos + 1)
         __tas_store_i64(odata + (pos << 3), i)
         i += 1
+    }
+
+    if heap_cnt { __tas_free(cnt) }
+    out
+}
+
+// ---- Compact 32-bit Stable Counting Sorts (`VecU32`, supports arbitrary 32-bit n > 2^20) ----
+
+// Stable counting sort of packed u32 values in `vals` by key `ushr(v, key_shift) & key_mask`.
+pub fn std_sort_counting_u32_by_key(mut vals: VecU32, key_shift: i64, key_mask: i64) {
+    if key_shift < 0 || key_shift > 31 || key_mask < 0 || key_mask >= (1 << 24) {
+        __tas_trap_bounds()
+    }
+    let n = vals.len()
+    if n <= 1 || key_mask == 0 { return }
+    if n > 0x7FFFFFFF { __tas_trap_oom() }
+    let nb = key_mask + 1
+    let stack_cnt = __tas_alloca(16384)
+    var cnt = stack_cnt
+    var heap_cnt = false
+    if nb <= 4096 {
+        __tas_memzero(cnt, nb << 2)
+    } else {
+        cnt = __tas_alloc_zeroed(nb << 2)
+        heap_cnt = true
+    }
+
+    let hdr = __tas_addr_of(vals.buf)
+    let data = __tas_load_i64(hdr)
+    let bcap = __tas_load_i64(hdr + 16)
+    let nbytes = n << 2
+    let end = data + nbytes
+    let end8 = end - 8
+    var p = data
+    while p <= end8 {
+        let w = __tas_load_i64(p)
+        let k0 = ushr(w & 4294967295, key_shift) & key_mask
+        let cp0 = cnt + (k0 << 2)
+        __tas_store_u32(cp0, __tas_load_u32(cp0) + 1)
+        let k1 = ushr(ushr(w, 32), key_shift) & key_mask
+        let cp1 = cnt + (k1 << 2)
+        __tas_store_u32(cp1, __tas_load_u32(cp1) + 1)
+        p += 8
+    }
+    while p < end {
+        let k = ushr(__tas_load_u32(p), key_shift) & key_mask
+        let cp = cnt + (k << 2)
+        __tas_store_u32(cp, __tas_load_u32(cp) + 1)
+        p += 4
+    }
+
+    sort_prefix_u32(cnt, nb)
+
+    let tmp = __tas_alloc(nbytes)
+    p = data
+    while p <= end8 {
+        let w = __tas_load_i64(p)
+        let v0 = w & 4294967295
+        let v1 = ushr(w, 32)
+        let cp0 = cnt + ((ushr(v0, key_shift) & key_mask) << 2)
+        let pos0 = __tas_load_u32(cp0)
+        __tas_store_u32(cp0, pos0 + 1)
+        __tas_store_u32(tmp + (pos0 << 2), v0)
+        let cp1 = cnt + ((ushr(v1, key_shift) & key_mask) << 2)
+        let pos1 = __tas_load_u32(cp1)
+        __tas_store_u32(cp1, pos1 + 1)
+        __tas_store_u32(tmp + (pos1 << 2), v1)
+        p += 8
+    }
+    while p < end {
+        let v = __tas_load_u32(p)
+        let cp = cnt + ((ushr(v, key_shift) & key_mask) << 2)
+        let pos = __tas_load_u32(cp)
+        __tas_store_u32(cp, pos + 1)
+        __tas_store_u32(tmp + (pos << 2), v)
+        p += 4
+    }
+
+    if heap_cnt { __tas_free(cnt) }
+    if bcap == nbytes {
+        __tas_free(data)
+        __tas_store_i64(hdr, tmp)
+        __tas_store_i64(hdr + 8, nbytes)
+        __tas_store_i64(hdr + 16, nbytes)
+    } else {
+        __tas_memcpy(data, tmp, nbytes)
+        __tas_store_i64(hdr + 8, nbytes)
+        __tas_free(tmp)
+    }
+}
+
+// Stable counting sort of `keys: VecU32` (`0 <= keys[i] < key_bound`).
+// Returns compact `VecU32` of length `2 * keys.len()` with interleaved `[key_0, idx_0, key_1, idx_1, ...]`.
+// Supports arbitrary 32-bit indices (including n > 2^20) with zero redundant output zeroing.
+pub fn std_sort_counting_u32_pairs(keys: VecU32, key_bound: i64) -> VecU32 {
+    let n = keys.len()
+    if key_bound < 0 || key_bound > (1 << 24) { __tas_trap_bounds() }
+    if n == 0 { return VecU32.new() }
+    if key_bound == 0 { __tas_trap_bounds() }
+    if n > 0x3FFFFFFF { __tas_trap_oom() }
+    let kdata = __tas_load_i64(__tas_addr_of(keys.buf))
+    if n == 1 {
+        let k0 = __tas_load_u32(kdata)
+        if uge(k0, key_bound) { __tas_trap_bounds() }
+        var single = VecU32.with_capacity(2)
+        let shdr = __tas_addr_of(single.buf)
+        __tas_store_i64(__tas_load_i64(shdr), k0)
+        __tas_store_i64(shdr + 8, 8)
+        return single
+    }
+
+    let stack_cnt = __tas_alloca(16384)
+    var cnt = stack_cnt
+    var heap_cnt = false
+    if key_bound <= 4096 {
+        __tas_memzero(cnt, key_bound << 2)
+    } else {
+        cnt = __tas_alloc_zeroed(key_bound << 2)
+        heap_cnt = true
+    }
+
+    var i: i64 = 0
+    while i + 2 <= n {
+        let w = __tas_load_i64(kdata + (i << 2))
+        let k0 = w & 4294967295
+        let k1 = ushr(w, 32)
+        if uge(k0, key_bound) || uge(k1, key_bound) {
+            if heap_cnt { __tas_free(cnt) }
+            __tas_trap_bounds()
+        }
+        let cp0 = cnt + (k0 << 2)
+        __tas_store_u32(cp0, __tas_load_u32(cp0) + 1)
+        let cp1 = cnt + (k1 << 2)
+        __tas_store_u32(cp1, __tas_load_u32(cp1) + 1)
+        i += 2
+    }
+    if i < n {
+        let k = __tas_load_u32(kdata + (i << 2))
+        if uge(k, key_bound) {
+            if heap_cnt { __tas_free(cnt) }
+            __tas_trap_bounds()
+        }
+        let cp = cnt + (k << 2)
+        __tas_store_u32(cp, __tas_load_u32(cp) + 1)
+    }
+
+    sort_prefix_u32(cnt, key_bound)
+
+    var out = VecU32.with_capacity(n << 1)
+    let ohdr = __tas_addr_of(out.buf)
+    let odata = __tas_load_i64(ohdr)
+    __tas_store_i64(ohdr + 8, n << 3)
+    i = 0
+    while i + 2 <= n {
+        let w = __tas_load_i64(kdata + (i << 2))
+        let k0 = w & 4294967295
+        let k1 = ushr(w, 32)
+        let cp0 = cnt + (k0 << 2)
+        let pos0 = __tas_load_u32(cp0)
+        __tas_store_u32(cp0, pos0 + 1)
+        __tas_store_i64(odata + (pos0 << 3), k0 | (i << 32))
+        let cp1 = cnt + (k1 << 2)
+        let pos1 = __tas_load_u32(cp1)
+        __tas_store_u32(cp1, pos1 + 1)
+        __tas_store_i64(odata + (pos1 << 3), k1 | ((i + 1) << 32))
+        i += 2
+    }
+    if i < n {
+        let k = __tas_load_u32(kdata + (i << 2))
+        let cp = cnt + (k << 2)
+        let pos = __tas_load_u32(cp)
+        __tas_store_u32(cp, pos + 1)
+        __tas_store_i64(odata + (pos << 3), k | (i << 32))
+    }
+
+    if heap_cnt { __tas_free(cnt) }
+    out
+}
+
+// Stable index permutation `order: VecU32` (length `keys.len()`) sorted by `0 <= keys[i] < key_bound`.
+pub fn std_sort_counting_u32_order(keys: VecU32, key_bound: i64) -> VecU32 {
+    let n = keys.len()
+    if key_bound < 0 || key_bound > (1 << 24) { __tas_trap_bounds() }
+    if n == 0 { return VecU32.new() }
+    if key_bound == 0 { __tas_trap_bounds() }
+    if n > 0x7FFFFFFF { __tas_trap_oom() }
+    let kdata = __tas_load_i64(__tas_addr_of(keys.buf))
+    if n == 1 {
+        if uge(__tas_load_u32(kdata), key_bound) { __tas_trap_bounds() }
+        return VecU32.zeroed(1)
+    }
+
+    let stack_cnt = __tas_alloca(16384)
+    var cnt = stack_cnt
+    var heap_cnt = false
+    if key_bound <= 4096 {
+        __tas_memzero(cnt, key_bound << 2)
+    } else {
+        cnt = __tas_alloc_zeroed(key_bound << 2)
+        heap_cnt = true
+    }
+
+    var i: i64 = 0
+    while i + 2 <= n {
+        let w = __tas_load_i64(kdata + (i << 2))
+        let k0 = w & 4294967295
+        let k1 = ushr(w, 32)
+        if uge(k0, key_bound) || uge(k1, key_bound) {
+            if heap_cnt { __tas_free(cnt) }
+            __tas_trap_bounds()
+        }
+        let cp0 = cnt + (k0 << 2)
+        __tas_store_u32(cp0, __tas_load_u32(cp0) + 1)
+        let cp1 = cnt + (k1 << 2)
+        __tas_store_u32(cp1, __tas_load_u32(cp1) + 1)
+        i += 2
+    }
+    if i < n {
+        let k = __tas_load_u32(kdata + (i << 2))
+        if uge(k, key_bound) {
+            if heap_cnt { __tas_free(cnt) }
+            __tas_trap_bounds()
+        }
+        let cp = cnt + (k << 2)
+        __tas_store_u32(cp, __tas_load_u32(cp) + 1)
+    }
+
+    sort_prefix_u32(cnt, key_bound)
+
+    var out = VecU32.with_capacity(n)
+    let ohdr = __tas_addr_of(out.buf)
+    let odata = __tas_load_i64(ohdr)
+    __tas_store_i64(ohdr + 8, n << 2)
+    i = 0
+    while i + 2 <= n {
+        let w = __tas_load_i64(kdata + (i << 2))
+        let k0 = w & 4294967295
+        let k1 = ushr(w, 32)
+        let cp0 = cnt + (k0 << 2)
+        let pos0 = __tas_load_u32(cp0)
+        __tas_store_u32(cp0, pos0 + 1)
+        __tas_store_u32(odata + (pos0 << 2), i)
+        let cp1 = cnt + (k1 << 2)
+        let pos1 = __tas_load_u32(cp1)
+        __tas_store_u32(cp1, pos1 + 1)
+        __tas_store_u32(odata + (pos1 << 2), i + 1)
+        i += 2
+    }
+    if i < n {
+        let k = __tas_load_u32(kdata + (i << 2))
+        let cp = cnt + (k << 2)
+        let pos = __tas_load_u32(cp)
+        __tas_store_u32(cp, pos + 1)
+        __tas_store_u32(odata + (pos << 2), i)
     }
 
     if heap_cnt { __tas_free(cnt) }

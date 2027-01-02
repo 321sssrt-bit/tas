@@ -118,12 +118,30 @@ for body in \
     'var v = Vec.zeroed(2); std.sort.counting_by_key(mut v, 64, 15)' \
     'var q = BucketQueue.new(10); q.push(5, 1); q.push(4, 2)' \
     'var q = BucketQueue.new(10); q.push(5, 1); q.push(16, 2)' \
-    'var q = BucketQueue.new(10); q.push(-1, 1)'; do
+    'var q = BucketQueue.new(10); q.push(-1, 1)' \
+    'var v = VecU32 { buf: Bytes.new() }; let unused = v.get(0)' \
+    'var v = VecU32 { buf: Bytes.new() }; v.set(0, 1)' \
+    'var v = VecU32 { buf: Bytes.zeroed(3) }; let unused = v.get(0)' \
+    'var v = VecI32 { buf: Bytes.new() }; let unused = v.get(0)' \
+    'var v = VecI32 { buf: Bytes.new() }; v.set(0, 1)' \
+    'var q = BucketQueue { heads: Bytes.new(), bits: Vec.new(), pool_val: Vec.new(), pool_next: Bytes.new(), mask: 63, wmask: 0, max_delta: 63, cur_dist: 0, last_dist: 0, len: 1, free_head: 0 }; q.push(0, 1)' \
+    'var q = BucketQueue { heads: Bytes.new(), bits: Vec.new(), pool_val: Vec.new(), pool_next: Bytes.new(), mask: 63, wmask: 0, max_delta: 63, cur_dist: 0, last_dist: 0, len: 1, free_head: 0 }; let unused = q.pop()' \
+    'var q = BucketQueue { heads: Bytes.new(), bits: Vec.new(), pool_val: Vec.new(), pool_next: Bytes.new(), mask: 63, wmask: 0, max_delta: 63, cur_dist: 0, last_dist: 0, len: 1, free_head: 0 }; q.clear()' \
+    'var q = BucketQueue.new(63); q.len = 1; let unused = q.pop()' \
+    'var q = BucketQueue.new(63); q.mask = 9223372036854775807; q.push(0, 1)' \
+    'var q = BucketQueue.new(63); q.free_head = 5; q.push(0, 1)' \
+    'var v = VecU32.zeroed(2); std.sort.counting_u32_by_key(mut v, 32, 15)' \
+    'var k = VecU32.filled(2, 5); let unused = std.sort.counting_u32_pairs(k, 5)' \
+    'var k = VecU32.filled(2, 5); let unused = std.sort.counting_u32_order(k, 5)' \
+    'let m = HashMap.new(); let unused = std.map.slot_key(m, 0)' \
+    'let m = HashMap.new(); let unused = std.map.slot_val(m, 0)'; do
     printf 'fn main() -> i64 { %s; 0 }\n' "$body" >"$src"
     "$tas" build --no-pe "$src" -o "$exe"
     reject 'index out of bounds' "$exe"
 done
-echo '  PASS  22 VecU32/VecI32/std.simd/std.sort/BucketQueue bounds traps'
+bad 'unknown field' 'use std.vec32
+fn main() -> i64 { let v = VecU32 { buf: Bytes.new(), len: 10 }; 0 }'
+echo '  PASS  38 VecU32/VecI32/std.simd/std.sort/std.map/BucketQueue bounds & invariant traps'
 
 # Legacy file I/O and JSON documents work without any of the seven extra files.
 mkdir "$tmp/minimal"
@@ -160,7 +178,41 @@ fn main() -> i64 {
 TAS
 "$tas" build "$src" -o "$exe"
 printf 'foo\r\nbar\n\nbaz\r' | "$exe"
-echo '  PASS  lazy v5 modules and stdin line, CRLF, empty line, remainder and EOF'
+cat >"$src" <<'TAS'
+fn main() -> i64 {
+    // 1. Line 1: 4095 'a' + "\r\n" (CRLF split right across 4096-byte buffer refill!)
+    var l1 = Bytes.new()
+    assert(std.io.read_line_bytes(mut l1))
+    assert_eq(l1.len(), 4095)
+    assert_eq(l1[0], 97)
+    assert_eq(l1[4094], 97)
+    // 2. Line 2: 4094 'b' + "\r" at buf[4095] + "x\n" (CR NOT before LF across refill!)
+    var l2 = Bytes.new()
+    assert(std.io.read_line_bytes(mut l2))
+    assert_eq(l2.len(), 4096)
+    assert_eq(l2[0], 98)
+    assert_eq(l2[4093], 98)
+    assert_eq(l2[4094], 13)
+    assert_eq(l2[4095], 120)
+    // 3. Line 3: "\r\r\n" -> preserves first '\r', strips single '\r' before '\n'
+    var l3 = Bytes.new()
+    assert(std.io.read_line_bytes(mut l3))
+    assert_eq(l3.len(), 1)
+    assert_eq(l3[0], 13)
+    // 4. Line 4: 10000 'c' without trailing newline (multi-refill super-long line at EOF)
+    var l4 = Bytes.new()
+    assert(std.io.read_line_bytes(mut l4))
+    assert_eq(l4.len(), 10000)
+    assert_eq(l4[0], 99)
+    assert_eq(l4[9999], 99)
+    // 5. EOF
+    assert(!std.io.read_line_bytes(mut l4))
+    0
+}
+TAS
+"$tas" build "$src" -o "$exe"
+python3 -c 'import sys; sys.stdout.buffer.write(b"a"*4095 + b"\r\n" + b"b"*4094 + b"\rx\n" + b"\r\r\n" + b"c"*10000)' | "$exe"
+echo '  PASS  lazy v5 modules and buffered stdin 4KiB CRLF, multi-refill, remainder and EOF'
 
 # Explicit imports, including unused function bodies, must still typecheck.
 printf 'use "child.tas"\nfn main() -> i64 { 0 }\n' >"$src"

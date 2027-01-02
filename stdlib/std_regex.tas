@@ -511,7 +511,66 @@ pub fn std_regex_compile(pattern: str) -> Vec[i64] {
 }
 
 pub fn std_regex_is_valid(prog: Vec[i64]) -> bool {
-    prog.len() >= 260 && (prog[0] == 1 || prog[0] == 2 || prog[0] == 3)
+    let plen = prog.len()
+    if plen < 260 { return false }
+    let pptr = __tas_load_i64(__tas_addr_of(prog))
+    if pptr == 0 { return false }
+    let mode = __tas_load_i64(pptr)
+    if mode < 1 || mode > 3 { return false }
+    let meta = __tas_load_i64(pptr + 24)
+    if meta < 0 { return false }
+    let m = ushr(meta, 1)
+    if m > 63 || plen < 260 + m { return false }
+    let valid_mask = (1 << m) - 1
+    let invalid_bits = valid_mask ^ -1
+    let first = __tas_load_i64(pptr + 8)
+    let last = __tas_load_i64(pptr + 16)
+    if ((first | last) & invalid_bits) != 0 { return false }
+    let fol_ptr = pptr + 2080
+    var p: i64 = 0
+    while p < m {
+        if (__tas_load_i64(fol_ptr + (p << 3)) & invalid_bits) != 0 { return false }
+        p += 1
+    }
+    if mode == 3 {
+        if (meta & 1) != 0 || m == 0 || plen < 260 + m + 35 { return false }
+        let base_m = pptr + ((260 + m) << 3)
+        let req_byte = __tas_load_i64(base_m)
+        let best_p = __tas_load_i64(base_m + 8)
+        let pflags = __tas_load_i64(base_m + 16)
+        if req_byte < 0 || req_byte > 255 || best_p < 0 || best_p >= m || (pflags & (3 ^ -1)) != 0 {
+            return false
+        }
+    } else if mode == 2 {
+        if (meta & 1) != 0 || m == 0 || plen < 260 + m + 161 { return false }
+        let dfa_base = pptr + ((260 + m) << 3)
+        let k = __tas_load_i64(dfa_base)
+        if k < 1 || k > 64 { return false }
+        let avail_u32 = (plen - (260 + m + 161)) << 1
+        if avail_u32 < k { return false }
+        let max_st_off = (avail_u32 - k) << 2
+        let cls_ptr = dfa_base + 8
+        var ci: i64 = 0
+        while ci < 256 {
+            if __tas_vumaxv_16b(__tas_vload(cls_ptr + ci)) >= k { return false }
+            ci += 16
+        }
+        let start_ptr = cls_ptr + 256
+        var si: i64 = 0
+        while si < 256 {
+            let e = __tas_load_u32(start_ptr + (si << 2))
+            if e > 1 && ((e & 3) != 0 || ugt(e, max_st_off)) { return false }
+            si += 1
+        }
+        let tbl_ptr = start_ptr + 1024
+        var ti: i64 = 0
+        while ti < avail_u32 {
+            let e = __tas_load_u32(tbl_ptr + (ti << 2))
+            if e > 1 && ((e & 3) != 0 || ugt(e, max_st_off)) { return false }
+            ti += 1
+        }
+    }
+    true
 }
 
 pub fn std_regex_match_start(packed: i64) -> i64 {
@@ -551,29 +610,99 @@ fn std_regex_match_at_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64, nul
 }
 
 // Longest suffix match end starting from required atom `pbit` matched at `hit_pos` (-1 if none).
-fn regex_suffix_end(acc_ptr: i64, fol_ptr: i64, last: i64, pbit: i64, tptr: i64, hit_pos: i64, n: i64) -> i64 {
+// When no suffix match exists, sets `next_pos` to the earliest position > hit_pos whose
+// `req_byte` was NOT already subsumed by an active follow superset (strict O(N) on `a.*z`).
+fn regex_suffix_end(acc_ptr: i64, fol_ptr: i64, last: i64, pbit: i64, req_byte: i64,
+                    tptr: i64, hit_pos: i64, n: i64, mut next_pos: i64, mut work: i64) -> i64 {
     var best: i64 = -1
-    var hit = pbit
-    if (hit & last) != 0 { best = hit_pos + 1 }
+    if (pbit & last) != 0 { best = hit_pos + 1 }
+    let fol_p = __tas_load_i64(fol_ptr + (ctz(pbit) << 3))
+    var next = fol_p
+    var first_uncov: i64 = -1
     var j = hit_pos + 1
-    while j < n {
-        var next: i64 = 0
+    while j < n && next != 0 {
+        let ch = __tas_load_u8(tptr + j)
+        let hit = next & __tas_load_i64(acc_ptr + (ch << 3))
+        if hit == 0 { break }
+        if (hit & last) != 0 { best = j + 1 }
+        var nxt: i64 = 0
         if (hit & (hit - 1)) == 0 {
-            next = __tas_load_i64(fol_ptr + (ctz(hit) << 3))
+            nxt = __tas_load_i64(fol_ptr + (ctz(hit) << 3))
         } else {
             var m = hit
             while m != 0 {
-                next = next | __tas_load_i64(fol_ptr + (ctz(m) << 3))
+                nxt = nxt | __tas_load_i64(fol_ptr + (ctz(m) << 3))
                 m = m & (m - 1)
             }
         }
-        if next == 0 { break }
-        hit = next & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + j) << 3))
-        if hit == 0 { break }
-        if (hit & last) != 0 { best = j + 1 }
+        if first_uncov < 0 && ch == req_byte && (nxt & fol_p) != fol_p {
+            first_uncov = j
+        }
+        next = nxt
         j += 1
     }
+    work += j - hit_pos
+    if best < 0 {
+        if first_uncov >= 0 { next_pos = first_uncov } else { next_pos = j }
+    }
     best
+}
+
+fn regex_find_nfa_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
+                      tptr: i64, start: i64, n: i64) -> i64 {
+    var i = start
+    while i < n {
+        while i < n && (first & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + i) << 3))) == 0 {
+            i += 1
+        }
+        if i >= n { return -1 }
+
+        let cand_start = i
+        var hit = first & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + i) << 3))
+        if (hit & last) != 0 {
+            let end = std_regex_match_at_raw(acc_ptr, fol_ptr, first, last, false, tptr, cand_start, n)
+            return (cand_start << 32) | end
+        }
+        var active: i64 = 0
+        var m0 = hit
+        while m0 != 0 {
+            active = active | __tas_load_i64(fol_ptr + (ctz(m0) << 3))
+            m0 = m0 & (m0 - 1)
+        }
+        i += 1
+        while i < n && active != 0 {
+            hit = (active | first) & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + i) << 3))
+            if hit == 0 {
+                active = 0
+                i += 1
+                break
+            }
+            if (hit & last) != 0 {
+                var s = cand_start
+                while s <= i {
+                    if (first & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + s) << 3))) != 0 {
+                        let end = std_regex_match_at_raw(acc_ptr, fol_ptr, first, last, false, tptr, s, n)
+                        if end >= 0 { return (s << 32) | end }
+                    }
+                    s += 1
+                }
+                return -1
+            }
+            var nxt: i64 = 0
+            if (hit & (hit - 1)) == 0 {
+                nxt = __tas_load_i64(fol_ptr + (ctz(hit) << 3))
+            } else {
+                var mm = hit
+                while mm != 0 {
+                    nxt = nxt | __tas_load_i64(fol_ptr + (ctz(mm) << 3))
+                    mm = mm & (mm - 1)
+                }
+            }
+            active = nxt
+            i += 1
+        }
+    }
+    -1
 }
 
 // Check if prefix `tptr[s..hit_pos]` reaches required cut-point atom `pbit` at `hit_pos`.
@@ -618,11 +747,16 @@ fn regex_find_prefilter_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
     let pbit = 1 << best_p
     let p_in_first = pflags & 1
     let is_cut = pflags & 2
-    var pos = start
-    while pos < n {
+    var min_start = start
+    var scan_pos = start
+    var work: i64 = 0
+    while scan_pos < n {
+        if work > ((min_start - start) << 2) + 4096 {
+            return regex_find_nfa_raw(acc_ptr, fol_ptr, first, last, tptr, min_start, n)
+        }
         // Inlined NEON 16B/64B memchr (zero per-anchor function call overhead!)
         var hit_pos: i64 = -1
-        var i = pos
+        var i = scan_pos
         if i + 16 <= n {
             let m = __tas_vshrn4_u64(__tas_vcmeq_16b(__tas_vload(tptr + i), vkey))
             if m != 0 {
@@ -669,18 +803,22 @@ fn regex_find_prefilter_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
         }
         if hit_pos < 0 { return -1 }
         if p_in_first == 0 {
-            if hit_pos == pos || (__tas_load_u8(pre_ptr + __tas_load_u8(tptr + hit_pos - 1)) & 2) == 0 {
-                pos = hit_pos + 1
+            if hit_pos == min_start || (__tas_load_u8(pre_ptr + __tas_load_u8(tptr + hit_pos - 1)) & 2) == 0 {
+                min_start = hit_pos + 1
+                scan_pos = hit_pos + 1
                 continue
             }
         }
-        let suf_end = regex_suffix_end(acc_ptr, fol_ptr, last, pbit, tptr, hit_pos, n)
+        var next_pos = hit_pos + 1
+        let suf_end = regex_suffix_end(acc_ptr, fol_ptr, last, pbit, req_byte, tptr, hit_pos, n, mut next_pos, mut work)
         if suf_end < 0 {
-            pos = hit_pos + 1
+            if next_pos <= hit_pos { next_pos = hit_pos + 1 }
+            min_start = hit_pos + 1
+            scan_pos = next_pos
             continue
         }
         var lo = hit_pos
-        while lo > pos && (__tas_load_u8(pre_ptr + __tas_load_u8(tptr + lo - 1)) & 1) != 0 {
+        while lo > min_start && (__tas_load_u8(pre_ptr + __tas_load_u8(tptr + lo - 1)) & 1) != 0 {
             lo -= 1
         }
         var s = lo
@@ -690,6 +828,7 @@ fn regex_find_prefilter_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
                     if regex_prefix_reaches(acc_ptr, fol_ptr, first, pbit, tptr, s, hit_pos) {
                         return (s << 32) | suf_end
                     }
+                    work += hit_pos - s + 1
                 }
                 s += 1
             }
@@ -698,11 +837,13 @@ fn regex_find_prefilter_raw(acc_ptr: i64, fol_ptr: i64, first: i64, last: i64,
                 if (first & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + s) << 3))) != 0 {
                     let end = std_regex_match_at_raw(acc_ptr, fol_ptr, first, last, false, tptr, s, n)
                     if end >= 0 { return (s << 32) | end }
+                    work += hit_pos - s + 1
                 }
                 s += 1
             }
         }
-        pos = hit_pos + 1
+        min_start = hit_pos + 1
+        scan_pos = hit_pos + 1
     }
     -1
 }
@@ -786,59 +927,7 @@ pub fn std_regex_find_from(prog: Vec[i64], text: Bytes, start: i64) -> i64 {
         return regex_find_dfa_raw(pptr, acc_ptr, fol_ptr, first, last, cls_ptr, start_ptr, tbl_ptr, tptr, start, n)
     }
 
-    var i = start
-    while i < n {
-        while i < n && (first & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + i) << 3))) == 0 {
-            i += 1
-        }
-        if i >= n { return -1 }
-
-        let cand_start = i
-        var hit = first & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + i) << 3))
-        if (hit & last) != 0 {
-            let end = std_regex_match_at_raw(acc_ptr, fol_ptr, first, last, false, tptr, cand_start, n)
-            return (cand_start << 32) | end
-        }
-        var active: i64 = 0
-        var m0 = hit
-        while m0 != 0 {
-            active = active | __tas_load_i64(fol_ptr + (ctz(m0) << 3))
-            m0 = m0 & (m0 - 1)
-        }
-        i += 1
-        while i < n && active != 0 {
-            hit = (active | first) & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + i) << 3))
-            if hit == 0 {
-                active = 0
-                i += 1
-                break
-            }
-            if (hit & last) != 0 {
-                var s = cand_start
-                while s <= i {
-                    if (first & __tas_load_i64(acc_ptr + (__tas_load_u8(tptr + s) << 3))) != 0 {
-                        let end = std_regex_match_at_raw(acc_ptr, fol_ptr, first, last, false, tptr, s, n)
-                        if end >= 0 { return (s << 32) | end }
-                    }
-                    s += 1
-                }
-                return -1
-            }
-            var nxt: i64 = 0
-            if (hit & (hit - 1)) == 0 {
-                nxt = __tas_load_i64(fol_ptr + (ctz(hit) << 3))
-            } else {
-                var mm = hit
-                while mm != 0 {
-                    nxt = nxt | __tas_load_i64(fol_ptr + (ctz(mm) << 3))
-                    mm = mm & (mm - 1)
-                }
-            }
-            active = nxt
-            i += 1
-        }
-    }
-    -1
+    regex_find_nfa_raw(acc_ptr, fol_ptr, first, last, tptr, start, n)
 }
 
 pub fn std_regex_is_match(prog: Vec[i64], text: Bytes) -> bool {

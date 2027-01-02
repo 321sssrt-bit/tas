@@ -156,6 +156,60 @@ test "HashMap and StrMap keys and values snapshot live entries in matching order
     assert(std.str.join(sk, ",") == "cairo,lima,oslo")
 }
 
+test "std.map add, entries, and NEON slot cursor iteration" {
+    var m = HashMap.new()
+    assert_eq(std.map.entries(m).len(), 0)
+    assert_eq(std.map.next_slot(m, 0), -1)
+
+    // Accumulate from empty map across multiple rehashes, negative/zero deltas, and tombstones
+    assert_eq(std.map.add(mut m, 42, 5), 5)
+    assert_eq(std.map.add(mut m, 42, -2), 3)
+    assert_eq(std.map.add(mut m, 42, 0), 3)
+    assert_eq(m.len(), 1)
+    assert_eq(m.get(42), 3)
+
+    for i in 0..300 {
+        let k = (i * 73) % 97
+        let _ = std.map.add(mut m, k, i + 1)
+    }
+    for i in 0..40 {
+        let _ = m.remove(i * 2)
+    }
+    // Re-add into tombstone slots and verify exact match with reference map
+    var ref_m = HashMap.new()
+    ref_m.insert(42, 3)
+    for i in 0..300 {
+        let k = (i * 73) % 97
+        ref_m.insert(k, ref_m.get_or(k, 0) + i + 1)
+    }
+    for i in 0..40 { let _ = ref_m.remove(i * 2) }
+    for i in 0..50 {
+        let k = i * 2
+        let v1 = std.map.add(mut m, k, 7)
+        let v2 = ref_m.get_or(k, 0) + 7
+        ref_m.insert(k, v2)
+        assert_eq(v1, v2)
+    }
+    assert_eq(m.len(), ref_m.len())
+
+    // entries() returns [k0, v0, k1, v1, ...] matching next_slot/slot_key/slot_val and ref_m
+    let kv = std.map.entries(m)
+    assert_eq(kv.len(), m.len() * 2)
+    var slot = std.map.next_slot(m, 0)
+    var idx: i64 = 0
+    while slot >= 0 {
+        let sk = std.map.slot_key(m, slot)
+        let sv = std.map.slot_val(m, slot)
+        assert_eq(kv[idx], sk)
+        assert_eq(kv[idx + 1], sv)
+        assert(ref_m.has(sk))
+        assert_eq(ref_m.get(sk), sv)
+        idx += 2
+        slot = std.map.next_slot(m, slot + 1)
+    }
+    assert_eq(idx, kv.len())
+}
+
 test "std.svg document builder and XML escaping" {
     var doc = Bytes.with_capacity(512)
     std.svg.open(mut doc, 200, 100)
